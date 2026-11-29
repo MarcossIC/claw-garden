@@ -652,6 +652,18 @@ fn version_text(version: &serde_json::Value) -> Option<String> {
     version.as_str().map(|v| hook_log::cut(v, hook_log::VERSION_CHARS))
 }
 
+/// Registers the session of a Cursor conversation with several roots under no
+/// project, so that it, its calls and the saves no other session of its agent
+/// takes are counted. No root is registered, which would guess the project and
+/// wake the model, and nothing is printed for it.
+async fn register_without_project(host: HookClient, agent: &str, base_dir: &Path, input: &HookInput) {
+    let Some(session) = input.session_id.as_deref() else { return };
+    let data_dir = base_dir.to_path_buf();
+    let Some(client) = blocking(move || DaemonClient::from_data_dir(&data_dir)).await.flatten() else { return };
+    let start = SessionEvent { event: "start", source: input.source.as_deref(), client: client_name(host) };
+    let _ = client.register_session(agent, None, session, start).await;
+}
+
 /// Why Cursor's input names no folder: more than one root is not the same as
 /// none.
 fn missing_folder(host: HookClient, input: &HookInput) -> Outcome {
@@ -833,7 +845,11 @@ async fn answer(
 ) -> (Option<String>, Outcome) {
     let language = own.language;
     let Some(dir) = folder(host, input, || std::env::current_dir().ok()) else {
-        return (None, missing_folder(host, input));
+        let outcome = missing_folder(host, input);
+        if outcome == Outcome::SeveralFolders && event == HookEvent::SessionStart {
+            register_without_project(host, agent, base_dir, input).await;
+        }
+        return (None, outcome);
     };
     let data_dir = base_dir.to_path_buf();
     let Some(client) = blocking(move || DaemonClient::from_data_dir(&data_dir)).await.flatten() else {
@@ -1618,7 +1634,21 @@ mod tests {
         assert_eq!(out, serde_json::json!({ "additional_context": SPANISH_LINE }));
         let none: serde_json::Value = serde_json::from_str(&start(cursor_input(&[])).await.expect("the language line")).unwrap();
         assert_eq!(none, out);
-        assert_eq!(got.load(Ordering::SeqCst), 0, "no project or session is registered");
+        assert_eq!(got.load(Ordering::SeqCst), 2, "the session of each start with two roots, and no project");
+    }
+
+    #[tokio::test]
+    async fn a_cursor_session_with_several_roots_is_counted_without_a_project() {
+        let d = daemon_keeping_sessions().await;
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let input = cursor_input(&[a.path(), b.path()]);
+        let (out, run) =
+            respond_with_run(HookEvent::SessionStart, HookClient::Cursor, "cursor", d.dir.path(), input.as_bytes(), HOOK_DEADLINE).await;
+        assert_eq!(out, None, "no context and no language line without a preference");
+        assert_eq!(run.expect("a line").outcome, Outcome::SeveralFolders);
+        let rows = d.metrics.sessions().take().rows;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].project_id.as_deref(), rows[0].agent_id.as_str(), rows[0].client.as_str()), (None, "cursor", "cursor"));
     }
 
     #[tokio::test]

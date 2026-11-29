@@ -860,7 +860,7 @@ pub(super) async fn save_memory(
     let admitted = app.runtime.admit(save).await.map_err(save_refused)?;
     // Read now, not by the worker: a replay after a restart must keep the
     // session the save was accepted in.
-    let session_id = app.sessions.current(admitted.agent_id(), admitted.project_id());
+    let session_id = app.sessions.of_save(admitted.agent_id(), admitted.project_id());
     let saved_in = session_id.clone();
     let saved_as = admitted.memory_type().map_or(UNSPECIFIED, MemoryType::as_str);
     let topic_key = admitted.topic_key().map(str::to_owned);

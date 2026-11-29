@@ -86,6 +86,13 @@ impl SessionRegistry {
         self.lock().by_key.get(&key).map(|(session, _)| session.clone())
     }
 
+    /// The session a save of `agent_id` to `project_id` belongs to: the one
+    /// registered for that project, or else the agent's session without one,
+    /// as a Cursor conversation with several roots registers it.
+    pub fn of_save(&self, agent_id: &str, project_id: Option<&str>) -> Option<String> {
+        self.current(agent_id, project_id).or_else(|| project_id.and_then(|_| self.current(agent_id, None)))
+    }
+
     /// Whether `session_id` is asked for its summary now: true the first
     /// time, which marks it, and false from then on.
     pub fn ask_summary_once(&self, session_id: &str) -> bool {

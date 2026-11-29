@@ -1991,6 +1991,23 @@ async fn a_save_carries_the_registered_session() {
 }
 
 #[tokio::test]
+async fn a_save_with_no_session_in_its_project_falls_to_the_session_without_one() {
+    let h = Harness::start().await;
+    let register = |project: Option<&'static str>, session: &'static str| {
+        h.post_json("/v1/sessions", json!({ "agent_id": "cursor", "project_id": project, "session_id": session }))
+    };
+    assert_eq!(register(None, "several").await.0, 204);
+    let elsewhere = save_id(&h, json!({ "content": "the gateway retries twice", "agent_id": "cursor", "project_id": "p" })).await;
+    assert_eq!(session_of(&h, elsewhere).await.as_deref(), Some("several"));
+
+    assert_eq!(register(Some("q"), "one-root").await.0, 204);
+    let own = save_id(&h, json!({ "content": "the billing job runs at night", "agent_id": "cursor", "project_id": "q" })).await;
+    assert_eq!(session_of(&h, own).await.as_deref(), Some("one-root"), "the session of the save's own project comes first");
+    let other = save_id(&h, json!({ "content": "the docs build on merge", "agent_id": "b", "project_id": "p" })).await;
+    assert_eq!(session_of(&h, other).await, None, "another agent's session is never taken");
+}
+
+#[tokio::test]
 async fn a_queued_save_keeps_its_session_in_the_outbox() {
     let h = Harness::start_without_embedder().await;
     h.post_json("/v1/sessions", json!({ "agent_id": "a", "session_id": "s1" })).await;
@@ -6931,6 +6948,15 @@ async fn a_session_is_asked_for_its_summary_after_its_first_save() {
     assert!(!asks_for_summary(&h, "s-2").await, "only a failure");
     save_typed(&h, "the linter reads its config from the repo root", "semantic_fact").await;
     assert!(asks_for_summary(&h, "s-2").await);
+}
+
+#[tokio::test]
+async fn a_call_without_a_project_counts_in_the_session_without_one() {
+    let h = keeping_sessions().await;
+    hook_event(&h, json!({ "agent_id": "cursor", "session_id": "several", "event": "start", "client": "cursor" })).await;
+    let call = json!({ "agent_id": "cursor", "project_id": Value::Null, "tool": "search_memory", "failed": false });
+    assert_eq!(h.post_json("/v1/sessions/calls", call).await.0, 204);
+    assert_eq!(session_rows(&h, "several")[0].count(CountKind::Call, "search_memory"), 1);
 }
 
 #[tokio::test]

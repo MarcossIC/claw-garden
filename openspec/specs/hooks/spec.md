@@ -171,7 +171,7 @@ Los dos eventos MUST leer la preferencia en cada evento (`language_in`, `hook.rs
 
 ## CU7. La carpeta sale de la entrada
 
-Con `--client cursor`, la carpeta del proyecto MUST ser la única raíz de `workspace_roots`, leída como el puente lee una raíz (BI2 de [`specs/mcp`](../mcp/spec.md), `folder_of`), y MUST NOT salir del directorio actual (`folder`, `crates/clawg-cli/src/hook.rs:227`). En Windows Cursor escribe esa raíz con una barra antes de la unidad y barras entre las partes (`/C:/Users/u/repo`). Con varias raíces, ninguna o una que no nombra una carpeta, el hook MUST NOT registrar ningún proyecto ni sesión y MUST imprimir sólo la línea del idioma, en la salida de Cursor, cuando hay preferencia, y nada si no.
+Con `--client cursor`, la carpeta del proyecto MUST ser la única raíz de `workspace_roots`, leída como el puente lee una raíz (BI2 de [`specs/mcp`](../mcp/spec.md), `folder_of`), y MUST NOT salir del directorio actual (`folder`, `crates/clawg-cli/src/hook.rs:227`). En Windows Cursor escribe esa raíz con una barra antes de la unidad y barras entre las partes (`/C:/Users/u/repo`). Con varias raíces, ninguna o una que no nombra una carpeta, el hook MUST NOT registrar ningún proyecto y MUST imprimir sólo la línea del idioma, en la salida de Cursor, cuando hay preferencia, y nada si no. Con varias raíces y un `session_id`, `session-start` MUST registrar la sesión sin proyecto (`POST /v1/sessions` con `project_id` nulo y el evento `start`; `register_without_project`, `crates/clawg-cli/src/hook.rs`), así la sesión, sus llamadas (SU8 de [`specs/metrics`](../metrics/spec.md)) y los saves que ninguna otra sesión de su agente toma quedan contados. No hay contexto: con varios proyectos no hay uno que elegir sin adivinar. Con ninguna raíz o una que no nombra una carpeta MUST NOT registrar la sesión.
 
 #### Escenario: la raíz como la escribe Cursor en Windows
 - GIVEN un daemon con un save del agente `smoke` en el proyecto de `C:\work\repo`
@@ -181,9 +181,9 @@ Con `--client cursor`, la carpeta del proyecto MUST ser la única raíz de `work
 #### Escenario: dos raíces
 - GIVEN un daemon y una entrada de `sessionStart` con dos raíces
 - WHEN corre `clawg hook session-start --agent smoke --client cursor`
-- THEN stdout está vacío, sale con 0 y el daemon no tiene ningún proyecto
+- THEN stdout está vacío, sale con 0, el daemon no tiene ningún proyecto y la sesión queda registrada sin proyecto
 
-**Tests:** `cursor_reads_the_project_of_its_one_workspace_root`, `cursor_without_one_root_gets_only_the_language_line` (`hook.rs`), `a_root_is_read_as_each_system_reads_it` (`roots.rs`), `a_cursor_session_start_reads_its_one_root_and_not_its_directory` y `a_cursor_session_with_two_roots_registers_no_project` (`tests/binary.rs`, que escriben cada raíz como la escribe Cursor en el sistema que corre). Hasta 0.79.1 la raíz se tomaba tal como llegaba: en Windows `/C:/Users/u/repo` quedaba registrada como `C:Users\u\repo`, un proyecto nuevo y vacío, y el hook no inyectaba la memoria del proyecto.
+**Tests:** `cursor_reads_the_project_of_its_one_workspace_root`, `cursor_without_one_root_gets_only_the_language_line`, `a_cursor_session_with_several_roots_is_counted_without_a_project` (`hook.rs`), `a_root_is_read_as_each_system_reads_it` (`roots.rs`), `a_cursor_session_start_reads_its_one_root_and_not_its_directory` y `a_cursor_session_with_two_roots_registers_no_project` (`tests/binary.rs`, que escriben cada raíz como la escribe Cursor en el sistema que corre). Hasta 0.79.1 la raíz se tomaba tal como llegaba: en Windows `/C:/Users/u/repo` quedaba registrada como `C:Users\u\repo`, un proyecto nuevo y vacío, y el hook no inyectaba la memoria del proyecto.
 
 ## CU8. Un hook de Claude Code que corre Cursor no hace nada
 
