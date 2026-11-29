@@ -1183,7 +1183,7 @@ mod tests {
         assert!(ended.contains(&("s-claude", Some("clear"))) && ended.contains(&("s-cursor", Some("window_close"))), "{ended:?}");
         let after = std::fs::read_to_string(d.dir.path().join(crate::hook_log::FILE)).unwrap_or_default();
         let ends: Vec<(Event, Outcome)> =
-            hook_log::parse_runs(after[before.len()..].as_bytes()).iter().map(|run| (run.event, run.outcome)).collect();
+            hook_log::parse_runs(&after.as_bytes()[before.len()..]).iter().map(|run| (run.event, run.outcome)).collect();
         assert_eq!(
             ends,
             [(Event::SessionEnd, Outcome::Ended), (Event::SessionEnd, Outcome::Ended), (Event::SessionEnd, Outcome::OtherClient)],
