@@ -86,7 +86,7 @@ Sin cambiar:
 
 ## Decisión
 
-**Presupuesto.** Elegido: pedir el contexto con lo que queda de 10.000 después de lo que el hook ya sabe que imprime (encabezado, idioma, reglas, bloque viejo, compactación), menos una reserva fija para las líneas que llegan con la respuesta (modelo que no cargó, síntesis, revisión y como mucho 3 sugerencias), y separar `SESSION_BUDGET` de `DEFAULT_BUDGET`. En el caso común da unos 9.000 bytes en lugar de 8.000. Alternativas:
+**Presupuesto.** Elegido: pedir el contexto con lo que queda de 10.000 después de lo que el hook ya sabe que imprime (encabezado, idioma, reglas, bloque viejo, compactación), menos una reserva fija para las líneas que llegan con la respuesta (modelo que no cargó, síntesis, revisión y como mucho 3 sugerencias), y separar `SESSION_BUDGET` de `DEFAULT_BUDGET`. En el caso común da unos 8.480 bytes en lugar de 8.000. Alternativas:
 - Subir `SESSION_BUDGET` fijo: con el peor caso de hoy el margen es de unos 170 bytes, y H1 falla con más.
 - Subir `DEFAULT_BUDGET`: mueve también el default de `recall_context`, que el golden mide en 8.000 (`openspec/config.yaml`, «recall_context takes a byte budget»).
 
@@ -127,6 +127,11 @@ Después: la suite entera y los dos clippy sobre el último commit, la revisión
 
 - 2026-11-29: plan escrito desde cuatro exploraciones de sólo lectura y la medición en prod.
 - 2026-11-29: plan aprobado. Cursor con varias carpetas se cuenta, sin contexto, y el brazo B se cierra sin cambios por su umbral.
+- Paso 2, desvíos:
+  - La reserva medida para las líneas tardías es de 1.241 bytes en el peor caso, no de unos 1.000 (`the_late_lines_fit_their_reserve`). Queda en 1.250 (`LATE_LINES`). Con sólo la línea del idioma el contexto se pide con unos 8.480 bytes en lugar de 8.000, así que H2 pide 8.450 y no 8.800.
+  - H4 ya se cumplía: `suggestion_note` nombra dos sugerencias y cuenta el resto (`NOTED_SUGGESTIONS`, `crates/clawg-cli/src/mcp/tools.rs:854`), así que no hubo nada que cambiar.
+  - Se sumó un corte de la causa del modelo a 200 bytes (`CAUSE_BYTES`): sin él, la reserva no tenía tope.
+  - `the_rules_come_out_of_the_context_budget` se reescribió para la firma nueva de `context_budget` y conserva lo que afirma: lo que pierde el contexto es lo que ocupan las reglas.
 
 ## Verificación
 

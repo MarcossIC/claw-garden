@@ -15,7 +15,6 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clawg_core::memory::prompt_builder::DEFAULT_BUDGET;
 use clawg_core::memory::ProjectIdentity;
 use clawg_core::paths::Profile;
 use clawg_core::preferences::{self, Lang};
@@ -90,9 +89,19 @@ pub const LANGUAGE_WAIT: Duration = Duration::from_secs(1);
 /// before `user-prompt-submit` says so. Not measured yet.
 pub const SAVE_REMINDER_AFTER: Duration = Duration::from_secs(30 * 60);
 
-/// The bytes the session's context is asked for; what the hook adds stays
-/// small enough for the whole to fit the 10,000 characters a client injects.
-const SESSION_BUDGET: usize = DEFAULT_BUDGET;
+/// What a client injects from a hook: past 10,000 characters Claude Code moves
+/// the output to a file and the agent reads a preview of it. Counted in bytes,
+/// which are never fewer than the characters.
+const CLIENT_LIMIT: usize = 10_000;
+
+/// The most the lines that only the daemon's answer brings can take: the model
+/// that did not load, the synthesis and review nudges and the suggestions.
+/// The context leaves them this room whether they come or not, since it is
+/// asked for before they are known.
+const LATE_LINES: usize = 1_250;
+
+/// The bytes of the embedder's cause a session start repeats.
+const CAUSE_BYTES: usize = 200;
 
 /// What the hook reads of the client's input. Every field is optional and
 /// unknown ones are ignored: the client adds fields over time.
@@ -200,10 +209,18 @@ fn opening_lines(language: Option<Lang>, rules: Option<&str>, notice: Option<&st
 }
 
 /// The bytes of context `session-start` asks the daemon for: what the client
-/// injects has room for the context and what the hook adds, and the rules are
-/// the one thing the hook adds that has no fixed size.
-fn context_budget(rules: Option<&str>) -> usize {
-    SESSION_BUDGET.saturating_sub(rules.map_or(0, str::len))
+/// injects, less what the hook already knows it prints around the context and
+/// the room of the lines the answer may bring ([`LATE_LINES`]).
+fn context_budget(own: Own<'_>, compacted: bool) -> usize {
+    let one_byte = Context { prompt: "x".into(), ..Context::default() };
+    let around = session_start_text(&one_byte, None, compacted, own.language, own.notice, own.rules).map_or(0, |t| t.len() - 1);
+    CLIENT_LIMIT.saturating_sub(around + LATE_LINES)
+}
+
+/// `text` cut to at most `bytes`, at a character's edge.
+fn within_bytes(text: &str, bytes: usize) -> &str {
+    let end = text.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|&end| end <= bytes).last().unwrap_or(0);
+    &text[..end]
 }
 
 /// What `session-start` says in its own voice around the context.
@@ -262,7 +279,7 @@ pub fn session_start_text(
         let retry = health.embedder_retryable == Some(true);
         parts.push(match lang {
             Lang::En => {
-                let cause = health.embedder_error.as_deref().unwrap_or("no cause given");
+                let cause = health.embedder_error.as_deref().map_or("no cause given", |c| within_bytes(c, CAUSE_BYTES));
                 let retry = if retry { ", and clawg retries on its own" } else { "" };
                 format!(
                     "clawg's embedding model did not load ({cause}): search_memory and recall_context cannot \
@@ -270,7 +287,7 @@ pub fn session_start_text(
                 )
             }
             Lang::Es => {
-                let cause = health.embedder_error.as_deref().unwrap_or("sin causa");
+                let cause = health.embedder_error.as_deref().map_or("sin causa", |c| within_bytes(c, CAUSE_BYTES));
                 let retry = if retry { ", y clawg reintenta por su cuenta" } else { "" };
                 format!(
                     "El modelo de embeddings de clawg no cargó ({cause}): search_memory y recall_context no pueden \
@@ -774,9 +791,12 @@ async fn answer(
     };
     match event {
         HookEvent::SessionStart => {
-            let (context, health, ()) =
-                tokio::join!(client.recent_context(agent, Some(&project), context_budget(own.rules), language), client.health(), register);
             let compacted = input.source.as_deref() == Some("compact");
+            let (context, health, ()) = tokio::join!(
+                client.recent_context(agent, Some(&project), context_budget(own, compacted), language),
+                client.health(),
+                register
+            );
             let context = match context {
                 Ok(context) => context,
                 Err(e) => return (None, daemon_failure(&e)),
@@ -2293,13 +2313,62 @@ mod tests {
         assert!(out.starts_with("clawg: the user's language is English.") && rules < evidence, "the rules come before the evidence: {out}");
     }
 
+    fn own<'a>(language: Option<Lang>, rules: Option<&'a str>, notice: Option<&'a str>) -> Own<'a> {
+        Own { language, rules, notice }
+    }
+
     #[tokio::test]
     async fn the_rules_come_out_of_the_context_budget() {
-        assert_eq!(context_budget(None), SESSION_BUDGET);
-        assert_eq!(context_budget(Some("12345")), SESSION_BUDGET - 5);
-        assert_eq!(context_budget(Some(&"x".repeat(SESSION_BUDGET + 1))), 0, "never below nothing");
+        let plain = context_budget(own(None, None, None), false);
+        assert_eq!(context_budget(own(None, Some("12345"), None), false), plain - "12345\n\n".len());
+        assert_eq!(context_budget(own(None, Some(&"x".repeat(CLIENT_LIMIT + 1)), None), false), 0, "never below nothing");
         let block = tool_failures::rules_block(Lang::Es, &[eza_rule()], now_ms());
-        assert!(context_budget(Some(&block)) + block.len() == SESSION_BUDGET, "what the context loses is what the rules take");
+        let with = context_budget(own(Some(Lang::Es), Some(&block), None), false);
+        assert_eq!(context_budget(own(Some(Lang::Es), None, None), false) - with, block.len() + "\n\n".len(), "what the context loses is what the rules take");
+    }
+
+    #[test]
+    fn a_start_with_only_the_language_line_asks_for_more_context() {
+        for language in [Lang::Es, Lang::En] {
+            let budget = context_budget(own(Some(language), None, None), false);
+            assert!(budget >= 8_450, "{language:?}: {budget} bytes of context");
+        }
+    }
+
+    #[test]
+    fn what_the_hook_knows_it_prints_comes_out_of_the_context() {
+        let notice = block_notice(Some(Lang::Es), Some("an old block"), version("0.88.0"), Profile::Prod).expect("a block that differs");
+        let block = tool_failures::rules_block(Lang::Es, &[eza_rule()], now_ms());
+        let printed = |compacted, notice, rules| {
+            session_start_text(&context("x", 0), None, compacted, Some(Lang::Es), notice, rules).unwrap().len()
+        };
+        let plain = context_budget(own(Some(Lang::Es), None, None), false);
+        let with = context_budget(own(Some(Lang::Es), Some(&block), Some(&notice)), true);
+        assert_eq!(plain - with, printed(true, Some(notice.as_str()), Some(block.as_str())) - printed(false, None, None));
+    }
+
+    #[test]
+    fn a_cause_is_cut_at_a_characters_edge() {
+        assert_eq!(within_bytes("€€", 4), "€");
+        assert_eq!(within_bytes("ab", 5), "ab");
+        assert_eq!(within_bytes("€", 2), "");
+    }
+
+    #[test]
+    fn the_late_lines_fit_their_reserve() {
+        let failed = Health { embedder_error: Some("é".repeat(1_000)), ..health("failed") };
+        let suggestion = clawg_core::memory::registry::ListedSuggestion {
+            other_id: format!("{}-1a2b", "n".repeat(40)),
+            other_name: Some("ñ".repeat(80)),
+            reason: "folder_name".into(),
+            created_at: 1,
+        };
+        let late = Context { suggestions: vec![suggestion; 9], conclusions_to_review: 10_000, ..context("x", 10_000) };
+        for language in [Lang::Es, Lang::En] {
+            let without = session_start_text(&context("x", 0), None, false, Some(language), None, None).unwrap().len();
+            let with = session_start_text(&late, Some(&failed), false, Some(language), None, None).unwrap().len();
+            assert!(with - without <= LATE_LINES, "{language:?}: {} bytes of late lines", with - without);
+        }
     }
 
     #[tokio::test]
@@ -2340,9 +2409,11 @@ mod tests {
         for language in [Lang::Es, Lang::En] {
             let block = tool_failures::rules_block(language, &worst, now_ms());
             let without = session_start_text(&full, Some(&failed), true, Some(language), Some(&notice), None).unwrap().len() - "x".len();
-            let with = session_start_text(&full, Some(&failed), true, Some(language), Some(&notice), Some(&block)).unwrap().len() - "x".len();
             assert!(without < 2_000, "{without} bytes added without the rules");
-            assert!(context_budget(Some(&block)) + with <= 10_000, "{language:?}: {with} bytes added with a context of {}", context_budget(Some(&block)));
+            let budget = context_budget(own(Some(language), Some(&block), Some(&notice)), true);
+            let filled = Context { prompt: "y".repeat(budget), ..full.clone() };
+            let total = session_start_text(&filled, Some(&failed), true, Some(language), Some(&notice), Some(&block)).unwrap().len();
+            assert!(total <= CLIENT_LIMIT, "{language:?}: {total} bytes printed with a context of {budget}");
         }
     }
 }
