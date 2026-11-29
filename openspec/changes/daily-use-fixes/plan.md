@@ -132,6 +132,21 @@ Después: la suite entera y los dos clippy sobre el último commit, la revisión
   - H4 ya se cumplía: `suggestion_note` nombra dos sugerencias y cuenta el resto (`NOTED_SUGGESTIONS`, `crates/clawg-cli/src/mcp/tools.rs:854`), así que no hubo nada que cambiar.
   - Se sumó un corte de la causa del modelo a 200 bytes (`CAUSE_BYTES`): sin él, la reserva no tenía tope.
   - `the_rules_come_out_of_the_context_budget` se reescribió para la firma nueva de `context_budget` y conserva lo que afirma: lo que pierde el contexto es lo que ocupan las reglas.
+- Paso 3: el largo va en la frase que abre la sección y no en un punto nuevo, así las siete secciones siguen siendo siete. La frase de LAST SESSION suma que un resumen más largo llega recortado. El contrato del agente no cambió.
+- Paso 4, tests que cambian a propósito:
+  - `a_prompt_records_nothing_and_keeps_the_whole_deadline` pasa a `a_prompt_out_of_time_still_leaves_its_line_by_the_deadline`.
+  - `user_prompt_submit_leaves_no_run` pasa a `every_hook_but_the_tool_ones_leaves_its_line`.
+  - `a_session_end_closes_the_session_and_prints_nothing` pedía que el fin no dejara líneas, y ahora pide las tres que deja.
+  - `a_run_is_one_json_line_with_every_field` suma el campo `event`.
+  - `stop` de Cursor no deja línea, porque `clawg setup cursor` no lo instala; `user-prompt-submit` de Cursor tampoco, como antes.
+  - Un `doctor` de una versión anterior ignora el campo `event` y lista las líneas de los otros hooks como inicios. Pasa sólo después de volver a una versión anterior, y no cambia ningún código de salida.
+- Paso 5: el test que lee un `kind` desconocido ya existía (`a_count_of_a_kind_this_clawg_does_not_know_is_skipped`, `crates/clawg-core/src/metrics/store.rs`), así que no se escribió otro. H19 quedó en `crates/clawg-cli/tests/api.rs` y no en `daemon::api::sessions::tests`, donde están los helpers del registro de sesiones.
+- Paso 6: el filtro vive en `crates/clawg-cli/src/metrics.rs` y usa `review::DEFAULT_AGENT` del mismo crate, así que la constante no pasó a `clawg-core`. El README suma un párrafo sobre `--with-reviews` y `summary_asked`.
+- Paso 7:
+  - H10 es un test nuevo del hook, `a_cursor_session_with_several_roots_is_counted_without_a_project`. `a_cursor_session_with_two_roots_registers_no_project` (`tests/binary.rs`) queda como estaba, porque sigue siendo cierto que no se registra ningún proyecto.
+  - `cursor_without_one_root_gets_only_the_language_line` cuenta ahora los 2 registros de sesión de sus dos arranques con dos raíces, en lugar de 0, y ningún proyecto.
+  - H11 ya pasaba antes del cambio: el daemon contaba una llamada sin proyecto en la sesión sin proyecto, y lo único que faltaba era que el hook la registrara. Queda como test que lo fija.
+  - H12 y H13 están en `a_save_with_no_session_in_its_project_falls_to_the_session_without_one`, que también pide que nunca se tome la sesión de otro agente.
 
 ## Verificación
 
