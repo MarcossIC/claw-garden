@@ -361,9 +361,9 @@ El nombre sale del conjunto cerrado de las herramientas del contrato del agente 
 
 ## SU11. `clawg metrics sessions`
 
-`clawg metrics sessions [--by project|agent|day] [--since Nd|Nh] [--session ID] [--profile P]` MUST abrir `metrics.db` en sólo lectura, sin daemon y sin el lock del store, e imprimir un JSON (`sessions`, `crates/clawg-cli/src/metrics.rs:35`; la agregación pura en `crates/clawg-core/src/metrics/session_report.rs`). No abre `memory.db`.
+`clawg metrics sessions [--by project|agent|day] [--since Nd|Nh] [--session ID] [--with-reviews] [--profile P]` MUST abrir `metrics.db` en sólo lectura, sin daemon y sin el lock del store, e imprimir un JSON (`sessions`, `crates/clawg-cli/src/metrics.rs:35`; la agregación pura en `crates/clawg-core/src/metrics/session_report.rs`). No abre `memory.db`.
 
-Sin `--session`: `by`, `since_ms`, `idle_close_ms` y `groups`, de las filas cuya `last_seen_at_ms` es de `--since` (por defecto `30d`) en adelante. `--by project` (por defecto) agrupa por `project_id`, con `key` nulo para las filas sin proyecto; `--by agent`, por `agent_id`; `--by day`, por la fecha local del comienzo de la fila. Cada grupo trae:
+Sin `--session`: `by`, `since_ms`, `idle_close_ms` y `groups`, de las filas cuya `last_seen_at_ms` es de `--since` (por defecto `30d`) en adelante, sin las de `clawg review` (el agente `cursor-review`, SU13) salvo con `--with-reviews` (test `the_sessions_report_leaves_out_the_reviews_unless_asked`, `crates/clawg-cli/src/metrics.rs`). Una revisión corrida con otro `--agent` se suma igual. `--by project` (por defecto) agrupa por `project_id`, con `key` nulo para las filas sin proyecto; `--by agent`, por `agent_id`; `--by day`, por la fecha local del comienzo de la fila. Cada grupo trae:
 
 - `sessions`, `open` (las que siguen abiertas) y `ended`, cuántas cerraron por cada motivo, `idle` incluido;
 - `duration_ms` (`total`, `mean` y `max`), del comienzo al cierre; de una fila abierta, hasta su última actividad;
@@ -375,7 +375,7 @@ Sin `--session`: `by`, `since_ms`, `idle_close_ms` y `groups`, de las filas cuya
 
 Una fila abierta cuya última actividad tiene 6 horas o más MUST leerse como cerrada con `idle` en esa hora, aunque el archivo todavía la tenga abierta.
 
-Con `--session ID`: `session_id` y `rows`, cada fila de esa sesión entera, de la más vieja a la más nueva, sin importar `--since`. `--session` con `--by` es un error de uso.
+Con `--session ID`: `session_id` y `rows`, cada fila de esa sesión entera, de la más vieja a la más nueva, sin importar `--since`. `--session` con `--by` o con `--with-reviews` es un error de uso.
 
 Sin `metrics.db` MUST salir con 1 diciendo que el daemon lo escribe salvo con `CLAWG_METRICS=off`, sin crearlo.
 
@@ -395,7 +395,7 @@ Sin `metrics.db` MUST salir con 1 diciendo que el daemon lo escribe salvo con `C
 
 ## SU13. La sesión de una revisión
 
-`clawg review` ([`specs/review`](../review/spec.md)) MUST registrar la sesión que nombra el CLI de Cursor con `POST /v1/sessions` (evento `start`, `source` `startup` o `resume`, cliente `cursor`), para su agente y el proyecto de la carpeta donde corre, y MUST cerrarla con `POST /v1/sessions/end`, `completed` o `error`, con su `usage`, su modelo y su veredicto. Las llamadas del puente del revisor se cuentan en esa fila como las de cualquier puente (SU8).
+`clawg review` ([`specs/review`](../review/spec.md)) MUST registrar la sesión que nombra el CLI de Cursor con `POST /v1/sessions` (evento `start`, `source` `startup` o `resume`, cliente `cursor`), para su agente y el proyecto de la carpeta donde corre, y MUST cerrarla con `POST /v1/sessions/end`, `completed` o `error`, con su `usage`, su modelo y su veredicto. Las llamadas del puente del revisor se cuentan en esa fila como las de cualquier puente (SU8). `clawg metrics sessions` deja esas filas afuera salvo con `--with-reviews` (SU11).
 
 **Tests:** `a_review_runs_the_cursor_cli_and_records_its_session`, `a_review_whose_cursor_fails_ends_its_session_as_error`, `a_resumed_review_starts_as_resume` en `crates/clawg-cli/tests/binary.rs`.
 

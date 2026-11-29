@@ -23,16 +23,27 @@ pub fn command(lang: Lang, base_dir: &Path, action: &MetricsAction, now_ms: i64)
             report(lang, base_dir, metric, labels, *by, *since, now_ms)
         }
         MetricsAction::Report { since, .. } => events(lang, base_dir, *since, now_ms),
-        MetricsAction::Sessions { by, since, session, .. } => sessions(lang, base_dir, *by, *since, session.as_deref(), now_ms),
+        MetricsAction::Sessions { by, since, session, with_reviews, .. } => {
+            sessions(lang, base_dir, *by, *since, session.as_deref(), *with_reviews, now_ms)
+        }
     }
     .map_err(CliError::Failed)
 }
 
 /// The sessions `base_dir`'s `metrics.db` holds, as pretty JSON: those heard
-/// of since `since` ago summed by `by`, or with `session` every row of that
-/// one. Projects are named by id; the file has no names and `memory.db` is
-/// not opened for them.
-pub fn sessions(lang: Lang, base_dir: &Path, by: SessionsBy, since: Duration, session: Option<&str>, now_ms: i64) -> Result<String, String> {
+/// of since `since` ago summed by `by`, without the sessions of `clawg review`
+/// unless `with_reviews`, or with `session` every row of that one. Projects
+/// are named by id; the file has no names and `memory.db` is not opened for
+/// them.
+pub fn sessions(
+    lang: Lang,
+    base_dir: &Path,
+    by: SessionsBy,
+    since: Duration,
+    session: Option<&str>,
+    with_reviews: bool,
+    now_ms: i64,
+) -> Result<String, String> {
     let (db, failed) = open(lang, base_dir)?;
     let printed = match session {
         Some(session_id) => {
@@ -46,7 +57,8 @@ pub fn sessions(lang: Lang, base_dir: &Path, by: SessionsBy, since: Duration, se
                 SessionsBy::Day => GroupBy::Day,
             };
             let since_ms = now_ms.saturating_sub(i64::try_from(since.as_millis()).unwrap_or(i64::MAX));
-            let rows = db.sessions_since(since_ms).map_err(&failed)?;
+            let mut rows = db.sessions_since(since_ms).map_err(&failed)?;
+            rows.retain(|row| with_reviews || row.agent_id != crate::review::DEFAULT_AGENT);
             serde_json::to_string_pretty(&session_report::report(&rows, by, since_ms, now_ms))
         }
     };
@@ -322,7 +334,7 @@ mod tests {
         seeded_sessions(dir.path());
         let week = Duration::from_secs(7 * 86_400);
         let asked = |by: SessionsBy, since: Duration| -> Value {
-            let action = MetricsAction::Sessions { by, since, session: None, profile: ProfileArg::default() };
+            let action = MetricsAction::Sessions { by, since, session: None, with_reviews: false, profile: ProfileArg::default() };
             serde_json::from_str(&command(Lang::En, dir.path(), &action, NOW).unwrap()).unwrap()
         };
 
@@ -344,7 +356,7 @@ mod tests {
 
         let empty = tempfile::tempdir().unwrap();
         for (lang, said) in [(Lang::En, "CLAWG_METRICS=off"), (Lang::Es, "no existe")] {
-            let err = sessions(lang, empty.path(), SessionsBy::Project, week, None, NOW).unwrap_err();
+            let err = sessions(lang, empty.path(), SessionsBy::Project, week, None, false, NOW).unwrap_err();
             assert!(err.contains(said), "{err}");
         }
         assert!(!empty.path().join(METRICS_FILE).exists(), "reading creates nothing");
@@ -353,7 +365,39 @@ mod tests {
     }
 
     fn asked_in(dir: &Path, since: Duration) -> Value {
-        serde_json::from_str(&sessions(Lang::En, dir, SessionsBy::Project, since, None, NOW).unwrap()).unwrap()
+        serde_json::from_str(&sessions(Lang::En, dir, SessionsBy::Project, since, None, false, NOW).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_sessions_report_leaves_out_the_reviews_unless_asked() {
+        use clawg_core::metrics::sessions::{Pending, SessionRow};
+        let dir = tempfile::tempdir().unwrap();
+        let row = |session: &str, agent: &str| SessionRow {
+            session_id: session.into(),
+            started_at_ms: NOW - 60_000,
+            agent_id: agent.into(),
+            project_id: Some("p".into()),
+            client: "cursor".into(),
+            utc_offset_s: 0,
+            last_seen_at_ms: NOW - 30_000,
+            last_save_at_ms: None,
+            ended_at_ms: None,
+            end_reason: None,
+            prompts: 0,
+            empty_searches: 0,
+            counts: Default::default(),
+        };
+        let mut db = MetricsDb::open(&dir.path().join(METRICS_FILE), NOW).unwrap();
+        let rows = vec![row("work", "cursor"), row("review", crate::review::DEFAULT_AGENT)];
+        db.write_sessions(&Pending { changes: Vec::new(), rows }).unwrap();
+        drop(db);
+        let day = Duration::from_secs(86_400);
+        let counted = |with_reviews| -> Value {
+            let text = sessions(Lang::En, dir.path(), SessionsBy::Day, day, None, with_reviews, NOW).unwrap();
+            serde_json::from_str::<Value>(&text).unwrap()["groups"][0]["sessions"].clone()
+        };
+        assert_eq!(counted(false), 1, "the work session alone");
+        assert_eq!(counted(true), 2);
     }
 
     #[test]
@@ -361,7 +405,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         seeded_sessions(dir.path());
         let one = |id: &str| -> Value {
-            serde_json::from_str(&sessions(Lang::En, dir.path(), SessionsBy::Project, Duration::from_secs(3600), Some(id), NOW).unwrap()).unwrap()
+            serde_json::from_str(&sessions(Lang::En, dir.path(), SessionsBy::Project, Duration::from_secs(3600), Some(id), false, NOW).unwrap()).unwrap()
         };
 
         let listed = one("s-1");

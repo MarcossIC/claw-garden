@@ -748,6 +748,10 @@ pub enum MetricsAction {
         /// whole, however old.
         #[arg(long, value_name = "ID", conflicts_with = "by")]
         session: Option<String>,
+        /// Also sum the sessions of `clawg review`, which are left out so
+        /// that the totals are those of the work sessions.
+        #[arg(long, conflicts_with = "session")]
+        with_reviews: bool,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -1952,7 +1956,12 @@ mod tests {
             panic!("metrics sessions")
         };
         assert_eq!(session.as_deref(), Some("2f1c9e9a"));
-        for refused in [&["--session", "s", "--by", "agent"][..], &["--by", "version"], &["--since", "soon"]] {
+        let Command::Metrics { action: MetricsAction::Sessions { with_reviews, .. } } = parse(&["clawg", "metrics", "sessions", "--with-reviews"]).command
+        else {
+            panic!("metrics sessions")
+        };
+        assert!(with_reviews);
+        for refused in [&["--session", "s", "--by", "agent"][..], &["--by", "version"], &["--since", "soon"], &["--session", "s", "--with-reviews"]] {
             let args = [&["clawg", "metrics", "sessions"][..], refused].concat();
             assert!(Cli::try_parse_from(args).is_err(), "{refused:?}");
         }
