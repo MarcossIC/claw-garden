@@ -23,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::cli::{HookClient, HookEvent};
 use crate::client::{ClientError, Context, DaemonClient, Health, ListArgs, SessionEvent};
-use crate::hook_log::{self, Outcome, Run};
+use crate::hook_log::{self, Event, Outcome, Run};
 use crate::mcp::roots::folder_of;
 use crate::mcp::tools::{review_nudge, suggestion_note, synthesis_nudge};
 use crate::setup::{self, Freshness};
@@ -427,13 +427,9 @@ pub async fn respond_and_record(
     profile: Option<Profile>,
 ) -> Option<String> {
     let end = tokio::time::Instant::now() + deadline;
-    let to_answer = match event {
-        HookEvent::SessionStart => deadline.saturating_sub(RECORD_RESERVE),
-        HookEvent::UserPromptSubmit
-        | HookEvent::SessionEnd
-        | HookEvent::PostToolUse
-        | HookEvent::PostToolUseFailure
-        | HookEvent::Stop => deadline,
+    let to_answer = match recorded(event) {
+        Some(_) => deadline.saturating_sub(RECORD_RESERVE),
+        None => deadline,
     };
     let (out, run) = respond_checking(event, host, agent, base_dir, input, to_answer, profile).await;
     if let Some(run) = run {
@@ -508,18 +504,23 @@ async fn respond_reading(
     if host == HookClient::Cursor && event == HookEvent::UserPromptSubmit {
         return (None, None);
     }
-    if event == HookEvent::SessionEnd {
-        let _ = tokio::time::timeout(deadline, end_session(host, base_dir, input)).await;
-        return (None, None);
-    }
     if matches!(event, HookEvent::PostToolUse | HookEvent::PostToolUseFailure) {
         return (after_tool(event, host, base_dir, input, tokio::time::Instant::now() + deadline).await, None);
     }
-    if event == HookEvent::Stop {
-        return (ask_for_summary(host, base_dir, input, tokio::time::Instant::now() + deadline).await, None);
-    }
     let started = std::time::Instant::now();
     let at_ms = now_ms();
+    if event == HookEvent::SessionEnd {
+        let read = Read::default();
+        let outcome = tokio::time::timeout(deadline, end_session(host, base_dir, input, &read)).await.unwrap_or(Outcome::TimedOut);
+        return (None, Some(run_of(Event::SessionEnd, host, agent, at_ms, started, outcome, None, &read.take())));
+    }
+    if event == HookEvent::Stop {
+        let read = Read::default();
+        let (printed, outcome) = ask_for_summary(host, base_dir, input, tokio::time::Instant::now() + deadline, &read).await;
+        let run = (host == HookClient::ClaudeCode)
+            .then(|| run_of(Event::Stop, host, agent, at_ms, started, outcome, printed.as_deref(), &read.take()));
+        return (printed, run);
+    }
     let now = tokio::time::Instant::now();
     let deadline = now + deadline;
     let wait = deadline.min(now + LANGUAGE_WAIT);
@@ -572,13 +573,60 @@ async fn respond_reading(
         ) => answered,
     };
     let printed = text.map(|t| envelope(host, event, &t));
-    let run = (event == HookEvent::SessionStart).then(|| Run {
+    let run = recorded(event).map(|recorded| run_of(recorded, host, agent, at_ms, started, outcome, printed.as_deref(), &raw));
+    (printed, run)
+}
+
+/// The hook a run of `event` leaves its line as; none for the hooks after a
+/// tool call.
+fn recorded(event: HookEvent) -> Option<Event> {
+    match event {
+        HookEvent::SessionStart => Some(Event::SessionStart),
+        HookEvent::UserPromptSubmit => Some(Event::UserPromptSubmit),
+        HookEvent::Stop => Some(Event::Stop),
+        HookEvent::SessionEnd => Some(Event::SessionEnd),
+        HookEvent::PostToolUse | HookEvent::PostToolUseFailure => None,
+    }
+}
+
+/// The input a step read for itself, kept for the run's line: the step may be
+/// cut off by the deadline after reading it.
+#[derive(Default)]
+struct Read(std::sync::Mutex<Option<Vec<u8>>>);
+
+impl Read {
+    fn keep(&self, bytes: &[u8]) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bytes.to_vec());
+    }
+
+    fn take(&self) -> Option<Vec<u8>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+}
+
+/// The line of a run: what it printed and how long it took, and of the input
+/// only its field names, the number of roots, the source, the folder as it
+/// arrived and Cursor's version.
+#[expect(clippy::too_many_arguments, reason = "each is one field of the line, and they come from different steps of the run")]
+fn run_of(
+    event: Event,
+    host: HookClient,
+    agent: &str,
+    at_ms: i64,
+    started: std::time::Instant,
+    outcome: Outcome,
+    printed: Option<&str>,
+    raw: &Option<Vec<u8>>,
+) -> Run {
+    let parsed = raw.as_deref().and_then(HookInput::parse);
+    Run {
         at_ms,
+        event,
         client: client_name(host).into(),
         agent: hook_log::cut(agent, hook_log::AGENT_CHARS),
         source: parsed.as_ref().and_then(|i| i.source.as_deref()).map(|s| hook_log::cut(s, hook_log::SOURCE_CHARS)),
         outcome,
-        bytes: printed.as_ref().map_or(0, String::len),
+        bytes: printed.map_or(0, str::len),
         elapsed_ms: started.elapsed().as_millis() as u64,
         roots: parsed.as_ref().and_then(|i| i.workspace_roots.as_ref()).map(Vec::len),
         folder: parsed
@@ -588,8 +636,7 @@ async fn respond_reading(
             .map(|f| hook_log::cut(&f, hook_log::FOLDER_CHARS)),
         cursor_version: parsed.as_ref().and_then(|i| i.cursor_version.as_ref()).and_then(version_text),
         input_keys: raw.as_deref().map(hook_log::input_keys).unwrap_or_default(),
-    });
-    (printed, run)
+    }
 }
 
 fn client_name(host: HookClient) -> &'static str {
@@ -641,15 +688,20 @@ async fn read_input(input: impl AsyncRead + Unpin) -> Option<Vec<u8>> {
 /// Tells the daemon that the session the client's input names ended, and
 /// why. Nothing else: no folder is read and no project registered, which
 /// would wake the model, and nothing is printed, since the session is over.
-async fn end_session(host: HookClient, base_dir: &Path, input: impl AsyncRead + Unpin) {
-    let Some(input) = read_input(input).await.as_deref().and_then(HookInput::parse) else { return };
+async fn end_session(host: HookClient, base_dir: &Path, input: impl AsyncRead + Unpin, read: &Read) -> Outcome {
+    let Some(raw) = read_input(input).await else { return Outcome::BadInput };
+    read.keep(&raw);
+    let Some(input) = HookInput::parse(&raw) else { return Outcome::BadInput };
     if host == HookClient::ClaudeCode && input.cursor_version.is_some() {
-        return;
+        return Outcome::OtherClient;
     }
-    let Some(session) = input.session_id.as_deref() else { return };
+    let Some(session) = input.session_id.as_deref() else { return Outcome::BadInput };
     let data_dir = base_dir.to_path_buf();
-    let Some(client) = blocking(move || DaemonClient::from_data_dir(&data_dir)).await.flatten() else { return };
-    let _ = client.end_session(session, input.reason.as_deref()).await;
+    let Some(client) = blocking(move || DaemonClient::from_data_dir(&data_dir)).await.flatten() else { return Outcome::NoDaemon };
+    match client.end_session(session, input.reason.as_deref()).await {
+        Ok(()) => Outcome::Ended,
+        Err(_) => Outcome::DaemonError,
+    }
 }
 
 /// What the end of a turn says: `{"decision": "block", "reason": …}`, which
@@ -664,21 +716,36 @@ async fn ask_for_summary(
     base_dir: &Path,
     input: impl AsyncRead + Unpin,
     deadline: tokio::time::Instant,
-) -> Option<String> {
+    read: &Read,
+) -> (Option<String>, Outcome) {
     if host == HookClient::Cursor {
-        return None;
+        return (None, Outcome::SummaryNotDue);
     }
-    let raw = tokio::time::timeout_at(deadline, read_input(input)).await.ok().flatten()?;
-    let input = HookInput::parse(&raw)?;
-    if input.cursor_version.is_some() || input.stop_hook_active == Some(true) {
-        return None;
+    let raw = match tokio::time::timeout_at(deadline, read_input(input)).await {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return (None, Outcome::BadInput),
+        Err(_) => return (None, Outcome::TimedOut),
+    };
+    read.keep(&raw);
+    let Some(input) = HookInput::parse(&raw) else { return (None, Outcome::BadInput) };
+    if input.cursor_version.is_some() {
+        return (None, Outcome::OtherClient);
     }
-    let session = input.session_id?;
+    if input.stop_hook_active == Some(true) {
+        return (None, Outcome::SummaryNotDue);
+    }
+    let Some(session) = input.session_id else { return (None, Outcome::BadInput) };
     let (data_dir, preferences_dir) = (base_dir.to_path_buf(), base_dir.to_path_buf());
-    let client = read_by(deadline, move || DaemonClient::from_data_dir(&data_dir)).await?;
+    let Some(client) = read_by(deadline, move || DaemonClient::from_data_dir(&data_dir)).await else {
+        return (None, Outcome::NoDaemon);
+    };
     let language = read_by(deadline, move || preferences::language_in(&preferences_dir)).await;
-    let ask = tokio::time::timeout_at(deadline, client.summary_due(&session)).await.ok()?.ok()?;
-    ask.then(|| stop_block(summary_request(language.unwrap_or(Lang::En))))
+    match tokio::time::timeout_at(deadline, client.summary_due(&session)).await {
+        Ok(Ok(true)) => (Some(stop_block(summary_request(language.unwrap_or(Lang::En)))), Outcome::SummaryAsked),
+        Ok(Ok(false)) => (None, Outcome::SummaryNotDue),
+        Ok(Err(_)) => (None, Outcome::DaemonError),
+        Err(_) => (None, Outcome::TimedOut),
+    }
 }
 
 /// The answer to a stop that has the agent go on with `reason`.
@@ -1099,7 +1166,13 @@ mod tests {
         assert_eq!(ended.len(), 2, "a hook installed for Claude Code that Cursor runs does nothing: {ended:?}");
         assert!(ended.contains(&("s-claude", Some("clear"))) && ended.contains(&("s-cursor", Some("window_close"))), "{ended:?}");
         let after = std::fs::read_to_string(d.dir.path().join(crate::hook_log::FILE)).unwrap_or_default();
-        assert_eq!(after, before, "only a session start leaves a line in the record");
+        let ends: Vec<(Event, Outcome)> =
+            hook_log::parse_runs(after[before.len()..].as_bytes()).iter().map(|run| (run.event, run.outcome)).collect();
+        assert_eq!(
+            ends,
+            [(Event::SessionEnd, Outcome::Ended), (Event::SessionEnd, Outcome::Ended), (Event::SessionEnd, Outcome::OtherClient)],
+            "each end leaves its line"
+        );
     }
 
     /// Runs `stop` of Claude Code with `input` against the data directory `dir`.
@@ -1126,6 +1199,23 @@ mod tests {
 
         let out: serde_json::Value = serde_json::from_str(&out.expect("the request")).unwrap();
         assert_eq!(out, serde_json::json!({ "decision": "block", "reason": summary_request(Lang::En) }));
+    }
+
+    #[tokio::test]
+    async fn a_stop_names_whether_it_asked() {
+        let d = daemon_keeping_sessions().await;
+        session_that_saved(&d, "s-1", &["semantic_fact"]).await;
+        let outcome = |input: serde_json::Value| {
+            let dir = d.dir.path().to_path_buf();
+            async move {
+                let (_, run) = respond_with_run(HookEvent::Stop, HookClient::ClaudeCode, "a", &dir, input.to_string().as_bytes(), STOP_DEADLINE).await;
+                run.expect("a line").outcome
+            }
+        };
+        assert_eq!(outcome(serde_json::json!({ "session_id": "s-1" })).await, Outcome::SummaryAsked);
+        assert_eq!(outcome(serde_json::json!({ "session_id": "s-1" })).await, Outcome::SummaryNotDue, "it asks once");
+        assert_eq!(outcome(serde_json::json!({ "session_id": "s-1", "stop_hook_active": true })).await, Outcome::SummaryNotDue);
+        assert_eq!(outcome(serde_json::json!({ "stop_hook_active": false })).await, Outcome::BadInput, "no session to ask about");
     }
 
     #[tokio::test]
@@ -1635,14 +1725,15 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_prompt_records_nothing_and_keeps_the_whole_deadline() {
+    async fn a_prompt_out_of_time_still_leaves_its_line_by_the_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let (_writer, silent) = tokio::io::duplex(64);
         let started = tokio::time::Instant::now();
         let out = respond_and_record(HookEvent::UserPromptSubmit, HookClient::ClaudeCode, "a", dir.path(), silent, HOOK_DEADLINE, None).await;
         assert_eq!(out, None);
-        assert!(started.elapsed() >= HOOK_DEADLINE, "{:?}", started.elapsed());
-        assert_eq!(hook_log::read_runs(dir.path()), []);
+        assert!(started.elapsed() <= HOOK_DEADLINE + Duration::from_millis(500), "{:?}", started.elapsed());
+        let runs = hook_log::read_runs(dir.path());
+        assert_eq!(runs.iter().map(|r| (r.event, r.outcome)).collect::<Vec<_>>(), [(Event::UserPromptSubmit, Outcome::TimedOut)]);
     }
 
     #[tokio::test]
@@ -1953,13 +2044,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn user_prompt_submit_leaves_no_run() {
+    async fn every_hook_but_the_tool_ones_leaves_its_line() {
         let dir = tempfile::tempdir().unwrap();
-        for host in [HookClient::ClaudeCode, HookClient::Cursor] {
-            let input = if host == HookClient::Cursor { cursor_input(&[dir.path()]) } else { hook_input(dir.path()) };
-            let (_, run) = respond_with_run(HookEvent::UserPromptSubmit, host, "a", dir.path(), input.as_bytes(), HOOK_DEADLINE).await;
-            assert_eq!(run, None, "{host:?}");
+        let input = hook_input(dir.path());
+        let cases = [
+            (HookEvent::SessionStart, Some(Event::SessionStart)),
+            (HookEvent::UserPromptSubmit, Some(Event::UserPromptSubmit)),
+            (HookEvent::Stop, Some(Event::Stop)),
+            (HookEvent::SessionEnd, Some(Event::SessionEnd)),
+            (HookEvent::PostToolUse, None),
+            (HookEvent::PostToolUseFailure, None),
+        ];
+        for (event, recorded) in cases {
+            let (_, run) = respond_with_run(event, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), deadline_of(event)).await;
+            assert_eq!(run.map(|run| run.event), recorded, "{event:?}");
         }
+        let cursor = cursor_input(&[dir.path()]);
+        let (_, run) = respond_with_run(HookEvent::UserPromptSubmit, HookClient::Cursor, "a", dir.path(), cursor.as_bytes(), HOOK_DEADLINE).await;
+        assert_eq!(run, None, "Cursor's prompt hook does nothing");
+        let (_, run) = respond_with_run(HookEvent::Stop, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), STOP_DEADLINE).await;
+        let run = run.expect("a line");
+        assert!(run.input_keys.contains(&"session_id".to_string()) && run.folder.is_some(), "{run:?}");
     }
 
     #[tokio::test]

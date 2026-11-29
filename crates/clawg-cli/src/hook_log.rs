@@ -1,7 +1,9 @@
-//! The record of `clawg hook session-start`: one JSON line per run in
-//! `<data>/hook-runs.jsonl`, so that a session that starts without memory
-//! leaves evidence of whether the hook ran, what the client sent and why
-//! nothing was injected.
+//! The record of the hooks: one JSON line per run of `session-start`,
+//! `user-prompt-submit`, `stop` and `session-end` in `<data>/hook-runs.jsonl`,
+//! so that a session that starts without memory leaves evidence of whether the
+//! hook ran, what the client sent and why nothing was injected, and every
+//! other hook what it did and how long it took. The hooks after a tool call
+//! leave no line: they make no call to the daemon and have 300 ms.
 //!
 //! The client runs the hook and reads its stdout, so nothing here may
 //! disturb it: every failure is swallowed. A line holds the names of the
@@ -36,7 +38,7 @@ pub fn cut(text: &str, chars: usize) -> String {
 }
 
 /// What happened to the memory in a run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// A context with text was printed.
@@ -55,12 +57,33 @@ pub enum Outcome {
     BadInput,
     /// A hook installed for Claude Code that Cursor runs.
     OtherClient,
+    /// `stop` had the agent go on with the request for the session's summary.
+    SummaryAsked,
+    /// `stop` let the agent finish: the daemon said no, or the agent already
+    /// went on from a stop.
+    SummaryNotDue,
+    /// `session-end` told the daemon the session ended.
+    Ended,
 }
 
-/// One run of `session-start`.
+/// The hook a run is of. A line written before runs named their hook is a
+/// `session-start`, the only one that left a line then.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Event {
+    #[default]
+    SessionStart,
+    UserPromptSubmit,
+    Stop,
+    SessionEnd,
+}
+
+/// One run of a hook.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
     pub at_ms: i64,
+    #[serde(default)]
+    pub event: Event,
     pub client: String,
     pub agent: String,
     pub source: Option<String>,
@@ -165,6 +188,7 @@ mod tests {
             folder: Some("/c:/work/repo".into()),
             cursor_version: Some("3.28.0".into()),
             input_keys: vec!["conversation_id".into(), "workspace_roots".into()],
+            event: Event::SessionStart,
         }
     }
 
@@ -177,7 +201,7 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "at_ms", "client", "agent", "source", "outcome", "bytes", "elapsed_ms", "roots", "folder",
+                "at_ms", "event", "client", "agent", "source", "outcome", "bytes", "elapsed_ms", "roots", "folder",
                 "cursor_version", "input_keys"
             ]
         );
@@ -198,10 +222,32 @@ mod tests {
             (Outcome::TimedOut, "timed_out"),
             (Outcome::BadInput, "bad_input"),
             (Outcome::OtherClient, "other_client"),
+            (Outcome::SummaryAsked, "summary_asked"),
+            (Outcome::SummaryNotDue, "summary_not_due"),
+            (Outcome::Ended, "ended"),
         ];
         for (outcome, name) in named {
             assert_eq!(serde_json::to_value(outcome).unwrap(), name);
         }
+        let events = [
+            (Event::SessionStart, "session_start"),
+            (Event::UserPromptSubmit, "user_prompt_submit"),
+            (Event::Stop, "stop"),
+            (Event::SessionEnd, "session_end"),
+        ];
+        for (event, name) in events {
+            assert_eq!(serde_json::to_value(event).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn a_line_without_an_event_is_a_session_start() {
+        let mut value = serde_json::to_value(run(Outcome::Injected)).unwrap();
+        value.as_object_mut().unwrap().remove("event");
+        let read = parse_runs(format!("{value}
+").as_bytes());
+        assert_eq!(read, [run(Outcome::Injected)]);
+        assert_eq!(read[0].event, Event::SessionStart);
     }
 
     #[test]
