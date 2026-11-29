@@ -132,7 +132,7 @@ mueve con `to_project_path` o `clear_project`.
 ## Resumen de sesión
 
 Al final de una sesión larga, o antes de que se compacte el contexto, guarda un
-`session_summary` con estas secciones:
+`session_summary` de 2.500 caracteres como mucho con estas secciones:
 
 - Objetivo: lo que pidió la persona.
 - Instrucciones: lo que dijo la persona sobre cómo hacerlo.
@@ -144,7 +144,8 @@ Al final de una sesión larga, o antes de que se compacte el contexto, guarda un
 - Validación: el comando exacto que comprueba el trabajo.
 
 El resumen más nuevo del proyecto abre el contexto de la sesión siguiente,
-bajo LAST SESSION, pregunte lo que pregunte primero esa sesión.
+bajo LAST SESSION, pregunte lo que pregunte primero esa sesión; uno más
+largo llega recortado.
 
 Las decisiones y las preferencias van también en sus propios saves: un
 resumen se desvanece rápido y nunca entra en un conflicto.

@@ -1202,6 +1202,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_summary_request_gives_the_summary_a_length() {
+        assert!(summary_request(Lang::En).contains("at most 2,500 characters"), "{}", summary_request(Lang::En));
+        assert!(summary_request(Lang::Es).contains("2.500 caracteres como mucho"), "{}", summary_request(Lang::Es));
+    }
+
     /// The names of the sections of `## {heading}` in `protocol`.
     fn summary_sections(protocol: &str, heading: &str) -> Vec<String> {
         let protocol = protocol.replace("\r\n", "\n");
