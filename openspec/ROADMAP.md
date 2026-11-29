@@ -41,7 +41,7 @@ Se publica lo anterior y se instalan los hooks de Claude Code en un repositorio 
 - `clawg doctor` no da errores y `ingest.failed` queda en 0;
 - una memoria guardada desde Cursor aparece en Claude Code y al revés, en el proyecto correcto (sale del piloto: Cursor tuvo 0 sesiones en tres semanas);
 - ninguna ventana se abre sola;
-- la RAM es aceptable: esta semana decide el brazo B de ram-footprint-gates, porque cada evento de hook despierta el modelo.
+- la RAM es aceptable: el brazo B de ram-footprint-gates se cerró sin cambio el 2026-11-29, porque ningún día de la semana medida pasó su umbral (máximo 48 % de cargas por un `wake` sin usar; [daily-use-fixes](changes/daily-use-fixes/plan.md)).
 
 ## En la nube mientras corre el piloto
 
