@@ -6934,6 +6934,19 @@ async fn a_session_is_asked_for_its_summary_after_its_first_save() {
 }
 
 #[tokio::test]
+async fn a_summary_asked_for_is_counted_once() {
+    let h = keeping_sessions().await;
+    in_session(&h, "s-1").await;
+    assert!(!asks_for_summary(&h, "s-1").await);
+    let asked = |h: &Harness| session_rows(h, "s-1").iter().map(|row| row.count(CountKind::SummaryAsked, "stop")).sum::<u64>();
+    assert_eq!(asked(&h), 0, "a no is not counted");
+    save_typed(&h, "the release job runs on tuesdays", "semantic_fact").await;
+    assert!(asks_for_summary(&h, "s-1").await);
+    assert!(!asks_for_summary(&h, "s-1").await);
+    assert_eq!(asked(&h), 1, "the one yes");
+}
+
+#[tokio::test]
 async fn the_summary_question_answers_no_for_an_unknown_session() {
     let h = keeping_sessions().await;
     assert!(!asks_for_summary(&h, "never-seen").await);

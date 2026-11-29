@@ -105,10 +105,13 @@ pub enum CountKind {
     Model,
     /// The runs of each verdict of [`VERDICTS`].
     Verdict,
+    /// The requests for the session's summary that `stop` made, under
+    /// `stop`: one at most per session.
+    SummaryAsked,
 }
 
 impl CountKind {
-    pub const ALL: [CountKind; 7] = [
+    pub const ALL: [CountKind; 8] = [
         CountKind::Start,
         CountKind::Call,
         CountKind::FailedCall,
@@ -116,6 +119,7 @@ impl CountKind {
         CountKind::Tokens,
         CountKind::Model,
         CountKind::Verdict,
+        CountKind::SummaryAsked,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -127,6 +131,7 @@ impl CountKind {
             CountKind::Tokens => "tokens",
             CountKind::Model => "model",
             CountKind::Verdict => "verdict",
+            CountKind::SummaryAsked => "summary_asked",
         }
     }
 
@@ -203,6 +208,8 @@ pub enum Activity {
     /// An accepted save, by its memory type.
     Save(&'static str),
     EmptySearch,
+    /// `stop` asked the agent for the session's summary.
+    SummaryAsked,
 }
 
 /// What happened to a project whose sessions the stored rows must follow.
@@ -388,6 +395,7 @@ impl SessionLog {
                 row.last_save_at_ms = Some(row.last_seen_at_ms);
             }
             Activity::EmptySearch => row.empty_searches += 1,
+            Activity::SummaryAsked => row.add(CountKind::SummaryAsked, "stop"),
         }
     }
 

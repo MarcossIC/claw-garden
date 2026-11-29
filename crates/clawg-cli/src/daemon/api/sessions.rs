@@ -170,6 +170,9 @@ pub(super) async fn summary(State(app): State<Arc<AppCtx>>, Json(body): Json<Sum
     check_session_id(&body.session_id).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let due = app.runtime.metrics.sessions().saves(&body.session_id).is_some_and(|saves| summary_due(&saves));
     let ask = due && app.sessions.ask_summary_once(&body.session_id);
+    if ask {
+        app.runtime.metrics.sessions().activity(&body.session_id, now_ms() as i64, Activity::SummaryAsked);
+    }
     Ok(Json(SummaryBody { ask }))
 }
 
