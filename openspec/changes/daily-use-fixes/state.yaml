@@ -1,0 +1,11 @@
+change: daily-use-fixes
+objective: "1"
+depends_on: []
+phase: apply
+artifacts:
+  exploration: skipped  # la medición en prod y cuatro exploraciones de sólo lectura van en el plan, bajo Problema
+  plan: done  # aprobado el 2026-11-29
+  apply: pending
+  verify: pending
+  archive: pending
+updated: 2026-11-29
