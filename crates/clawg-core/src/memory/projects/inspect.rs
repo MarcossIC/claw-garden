@@ -472,14 +472,20 @@ fn outbox(c: &Connection) -> rusqlite::Result<OutboxFacts> {
 
 /// One live save per key in a project, whoever saved it: the pieces of a long
 /// save share the key and are one version, so rows are grouped by save before
-/// they are counted. Two agents the sharing policy hides from each other may
-/// hold one key each, which this cannot tell from a fault without the policy.
+/// they are counted. A revision keeps the rows of the pieces it did not change,
+/// so one row can sit in an old save and in the save that revised it; it counts
+/// with the newest save that holds it and still has its first piece. Two agents
+/// the sharing policy hides from each other may hold one key each, which this
+/// cannot tell from a fault without the policy.
 fn topic_versions(c: &Connection, has: &Has) -> rusqlite::Result<Vec<TopicVersions>> {
-    let save = if has.table("memory_piece") {
-        "COALESCE((SELECT 's' || MIN(p.save_id) FROM memory_piece p WHERE p.memory_id = m.id), 'r' || m.id)"
-    } else {
-        "'r' || m.id"
-    };
+    let newest_save = format!(
+        "COALESCE((SELECT 's' || MAX(p.save_id) FROM memory_piece p \
+             JOIN memory_piece f ON f.save_id = p.save_id AND f.piece = 1 \
+             JOIN memory h ON h.id = f.memory_id \
+             WHERE p.memory_id = m.id AND h.{LIVE}), \
+             (SELECT 's' || MIN(p.save_id) FROM memory_piece p WHERE p.memory_id = m.id), 'r' || m.id)"
+    );
+    let save = if has.table("memory_piece") { newest_save.as_str() } else { "'r' || m.id" };
     let mut stmt = c.prepare(&format!(
         "SELECT MIN(agent_id), project_id, topic_key, MIN(id) FROM ( \
              SELECT m.id, m.agent_id, m.project_id, m.topic_key, {save} AS save FROM memory m \
@@ -773,6 +779,38 @@ mod tests {
         .await;
         assert_eq!(found.topic_versions.len(), 1);
         assert_eq!(found.topic_versions[0].saves, [1, 4], "the three pieces count once, by their first row");
+    }
+
+    #[tokio::test]
+    async fn a_piece_a_newer_save_reuses_counts_with_the_newer() {
+        let found = invariants_of(|c| {
+            let key = Some("guide/setup");
+            let old_head = insert(c, &Row { topic: key, status: "superseded", superseded_by: Some(4), cause: Some("revision"), ..row("old head") });
+            let kept = insert(c, &Row { topic: key, ..row("unchanged middle") });
+            let old_tail = insert(c, &Row { topic: key, status: "superseded", superseded_by: Some(4), cause: Some("revision"), ..row("old tail") });
+            let new_head = insert(c, &Row { topic: key, ..row("new head") });
+            let new_tail = insert(c, &Row { topic: key, ..row("new tail") });
+            assert_eq!((old_head, kept, old_tail, new_head, new_tail), (1, 2, 3, 4, 5));
+            for (piece, id) in [(1, old_head), (2, kept), (3, old_tail)] {
+                link(c, 7, piece, id, "");
+            }
+            for (piece, id) in [(1, new_head), (2, kept), (3, new_tail)] {
+                link(c, 8, piece, id, "");
+            }
+
+            let other = Some("guide/other");
+            let live_head = insert(c, &Row { topic: other, ..row("live head") });
+            let shared = insert(c, &Row { topic: other, ..row("shared with a deleted save") });
+            let gone_head = insert(c, &Row { topic: other, deleted: true, ..row("deleted head") });
+            for (piece, id) in [(1, live_head), (2, shared)] {
+                link(c, 9, piece, id, "");
+            }
+            for (piece, id) in [(1, gone_head), (2, shared)] {
+                link(c, 10, piece, id, "");
+            }
+        })
+        .await;
+        assert_eq!(found.topic_versions, [], "a piece belongs to the newest live save that holds it");
     }
 
     #[tokio::test]

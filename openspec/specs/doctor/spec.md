@@ -206,7 +206,7 @@ Cada chequeo de `checks.rs` y `mcp.rs` MUST recibir el idioma del comando, que `
 
 ## R6. Invariantes del estado de `memory`
 
-Una fila está viva cuando `deleted_at IS NULL AND status <> 'superseded'`. Un save es el conjunto de filas de un mismo `save_id` de `memory_piece`, o la fila sola cuando no tiene vínculo. Cada invariante MUST ser una consulta de sólo lectura, y cada violación MUST nombrar ids:
+Una fila está viva cuando `deleted_at IS NULL AND status <> 'superseded'`. Un save es el conjunto de filas de un mismo `save_id` de `memory_piece`, o la fila sola cuando no tiene vínculo. Una revisión conserva las filas de los pedazos que no cambió, así que una fila puede estar en dos saves: para el invariante 1 MUST contar con el save más nuevo que la tiene y cuyo primer pedazo está vivo (`topic_versions`, `crates/clawg-core/src/memory/projects/inspect.rs`; test `a_piece_a_newer_save_reuses_counts_with_the_newer`). Cada invariante MUST ser una consulta de sólo lectura, y cada violación MUST nombrar ids:
 
 | # | `check_id` | Violación | Severidad | `reason_code` |
 |---|---|---|---|---|
