@@ -2342,6 +2342,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1, "the pre-migration snapshot is the way back");
 
         let undone = crate::memory::portability::undo::undo_import(&store, &crate::memory::portability::RunningImports::default(), &backups, 1, false).await.unwrap();
+        store.conn.clone().close().await.unwrap();
         assert_eq!(undone.removed, vec![20, 21], "the rows it inserted go");
         assert_eq!(undone.restored, vec![10], "the row it replaced comes back");
         assert_eq!(undone.unfilled, vec![12], "the link it filled is emptied");
