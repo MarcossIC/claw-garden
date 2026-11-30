@@ -52,7 +52,7 @@ En `crates/clawg-cli/tests/binary.rs` (el binario, con el CLI de prueba):
 
 Además:
 
-- No cambia nada fuera de `review.rs`, `binary.rs`, `crates/clawg-core/src/paths.rs` (sale `test_env`, que sólo usaba el `mcp.json` del revisor), `openspec/specs/review/spec.md`, `docs/reference/commands.md` y `.claude/skills/change-workflow/SKILL.md`.
+- No cambia nada fuera de `review.rs`, `crates/clawg-cli/src/cli.rs` (la ayuda de `clawg review`), `binary.rs`, `crates/clawg-core/src/paths.rs` (sale `test_env`, que sólo usaba el `mcp.json` del revisor), `openspec/specs/review/spec.md`, `openspec/specs/metrics/spec.md` (SU13), `docs/reference/commands.md` y `.claude/skills/change-workflow/SKILL.md`.
 - No se afloja ni se borra ningún test existente, fuera de los dos que H1 y H2 reemplazan.
 
 ## Decisión
@@ -77,6 +77,13 @@ La suite completa y los dos clippy corren una vez, en el último commit.
 - Paso 4: también cambió `openspec/specs/metrics/spec.md` (SU13). Decía que las llamadas del puente del revisor se cuentan en su fila, y el revisor ya no tiene puente.
 
 ## Verificación
+
+Cierre, sobre b8016615 con `--target-dir target-test` en Windows: `cargo test --workspace --no-fail-fast` salió con 0 y pasó la suite entera; `cargo clippy --workspace --all-targets -- -D warnings` y `cargo clippy -p clawg-cli -- -D warnings`, los dos con 0.
+
+Revisión, ronda 1: `clawg review` con `grok-4.7-high`, porque el modelo preferido estaba sin cupo. Corrió con una copia del build de test, `CLAWG_TEST_HOME` temporal y perfil `dev`, así que ya revisó a ciegas. Veredicto `WARNINGS`, H1 a H10 cumplidos. Guardó su informe como `memory #1` en ese perfil temporal: es la primera prueba del guardado con el CLI real.
+
+- El plan no nombraba `openspec/specs/metrics/spec.md` entre los archivos que cambian. Arreglado: está en la lista de Hecho.
+- La ayuda de `clawg review` (`crates/clawg-cli/src/cli.rs`) seguía diciendo que revisa con la memoria y que `--agent` es con quién lee. Arreglado, junto al comentario de `DEFAULT_AGENT`.
 
 Pendiente en local, después de publicar una versión con el cambio:
 

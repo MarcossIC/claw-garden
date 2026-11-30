@@ -32,7 +32,7 @@ use crate::cli::{ReviewOpts, SetReviewModel};
 use crate::client::{DaemonClient, EndedRun, ProcessSpawner, SaveArgs, SaveOutcome, SessionEvent};
 use crate::error::CliError;
 
-/// The agent id the reviewer reads memories as, unless told another.
+/// The agent id a review is recorded as, unless told another.
 pub const DEFAULT_AGENT: &str = "cursor-review";
 
 /// The commands a reviewer may run unless told others: enough to read the

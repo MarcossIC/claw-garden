@@ -318,10 +318,11 @@ pub enum Command {
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Have the Cursor CLI review a change with this profile's memory, able
-    /// to read but not to write, and record its session: the instructions
-    /// come from a file, the message from stdin, and the report goes to
-    /// stdout with a line on the session.
+    /// Have the Cursor CLI review a change blind to this profile's memory,
+    /// able to read the code but not to write, record its session and save
+    /// its report as unverified findings: the instructions come from a file,
+    /// the message from stdin, and the report goes to stdout with a line on
+    /// the session.
     Review(ReviewOpts),
     /// Add or remove a directory on the user PATH (Windows). The installer
     /// runs this so `clawg` works from any new terminal.
@@ -351,7 +352,7 @@ pub struct ReviewOpts {
     /// words. The default lets it read the history.
     #[arg(long = "allow", value_name = "COMMAND", default_values_t = crate::review::DEFAULT_ALLOW.map(String::from))]
     pub allow: Vec<String>,
-    /// The agent id the reviewer reads memories as.
+    /// The agent id the review's session and saved report are recorded as.
     #[arg(long, value_parser = parse_agent, default_value = crate::review::DEFAULT_AGENT)]
     pub agent: String,
     /// The Cursor CLI to run. Without it, where its installer puts it.
