@@ -29,7 +29,7 @@ use clawg_core::preferences::{self, Lang};
 use serde_json::{json, Value};
 
 use crate::cli::{ReviewOpts, SetReviewModel};
-use crate::client::{DaemonClient, EndedRun, ProcessSpawner, SessionEvent};
+use crate::client::{DaemonClient, EndedRun, ProcessSpawner, SaveArgs, SaveOutcome, SessionEvent};
 use crate::error::CliError;
 
 /// The agent id the reviewer reads memories as, unless told another.
@@ -238,6 +238,10 @@ pub fn summary_line(
     }
 }
 
+/// The importance of a saved report: below the default, so an unverified
+/// finding never outranks what a session confirmed.
+const REPORT_IMPORTANCE: f64 = 3.0;
+
 /// What a review that ran gives the memory it leaves.
 #[derive(Debug, Clone, Copy)]
 pub struct Reviewed<'a> {
@@ -366,18 +370,82 @@ pub async fn run(opts: ReviewOpts, profile: Profile, base_dir: &Path) -> Result<
     let outcome = ran.outcome.unwrap_or_else(|| Outcome { is_error: true, ..Outcome::default() });
     let completed = ran.succeeded && !outcome.is_error;
     let said = verdict(&outcome.report);
+    // Saved before the session closes, so the daemon ties the memory to it.
+    let saved = if completed && !outcome.report.trim().is_empty() {
+        let reviewed = Reviewed { session_id: &session_id, model: &model, verdict: said, message: &message, report: &outcome.report };
+        save_report(&client, &opts.agent, project.as_deref(), lang, &reviewed).await
+    } else {
+        None
+    };
     let ended = EndedRun { usage: outcome.usage, model: &model, verdict: said };
     if let Err(e) = client.end_session_with(&session_id, if completed { "completed" } else { "error" }, &ended).await {
         log::warn!("the review's session could not be closed in the daemon: {e}");
     }
     println!("{}", outcome.report.trim_end());
     println!();
-    println!("{}", summary_line(lang, &session_id, &model, said, seconds, &outcome.usage, None));
+    println!("{}", summary_line(lang, &session_id, &model, said, seconds, &outcome.usage, saved));
     if !completed {
         eprint!("{}", ran.stderr);
         return Ok(ExitCode::from(EXIT_FAILURE));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Saves the review's report in `project` as `agent`, and gives the id of
+/// its first piece. A review without a project saves nothing: a memory of no
+/// project would reach every project. A failure is said on stderr, and the
+/// review still ends as it ran.
+async fn save_report(
+    client: &DaemonClient,
+    agent: &str,
+    project: Option<&str>,
+    lang: Lang,
+    reviewed: &Reviewed<'_>,
+) -> Option<i64> {
+    let why = match project {
+        None => match lang {
+            Lang::En => "the daemon gave this folder no project".to_string(),
+            Lang::Es => "el daemon no le dio un proyecto a esta carpeta".to_string(),
+        },
+        Some(project) => {
+            let args = SaveArgs {
+                content: report_memory(lang, reviewed),
+                agent_id: agent.to_string(),
+                project_id: Some(project.to_string()),
+                memory_type: Some("semantic_fact".into()),
+                importance: Some(REPORT_IMPORTANCE),
+                derived_from: Vec::new(),
+                topic_key: None,
+                user_stated: false,
+            };
+            match client.save(args).await {
+                Ok(SaveOutcome::Saved { memories, .. } | SaveOutcome::Queued { memories, .. }) if !memories.is_empty() => {
+                    return memories.first().map(|m| m.id);
+                }
+                Ok(SaveOutcome::Queued { reason, operation_id, .. }) => {
+                    let reason = reason.unwrap_or_default();
+                    let operation = operation_id.unwrap_or_default();
+                    match lang {
+                        Lang::En => format!("the daemon queued it ({reason}, operation {operation})"),
+                        Lang::Es => format!("el daemon lo dejó en cola ({reason}, operación {operation})"),
+                    }
+                }
+                Ok(SaveOutcome::Saved { .. }) => match lang {
+                    Lang::En => "the daemon stored nothing".to_string(),
+                    Lang::Es => "el daemon no guardó nada".to_string(),
+                },
+                Err(e) => e.to_string(),
+            }
+        }
+    };
+    eprintln!(
+        "clawg: {}: {why}",
+        match lang {
+            Lang::En => "the report was not saved",
+            Lang::Es => "el informe no se guardó",
+        }
+    );
+    None
 }
 
 /// The Cursor CLI: `explicit`, or where its installer puts it.
