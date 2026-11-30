@@ -2014,7 +2014,7 @@ async fn an_ended_session_takes_no_later_save() {
     hook_event(&h, json!({ "agent_id": "cursor", "project_id": "q", "session_id": "one-root", "event": "start", "client": "cursor" })).await;
     assert_eq!(h.post_json("/v1/sessions/end", json!({ "session_id": "several", "reason": "user_close" })).await.0, 204);
     assert_eq!(h.post_json("/v1/sessions/end", json!({ "session_id": "one-root", "reason": "user_close" })).await.0, 204);
-    session_rows(&h, "several");
+    h.ctx.runtime.metrics.sessions().take();
 
     let elsewhere = save_id(&h, json!({ "content": "the gateway retries twice", "agent_id": "cursor", "project_id": "p" })).await;
     let everywhere = save_id(&h, json!({ "content": "the user writes in spanish", "agent_id": "cursor" })).await;
@@ -2022,7 +2022,8 @@ async fn an_ended_session_takes_no_later_save() {
     for id in [elsewhere, everywhere, own] {
         assert_eq!(session_of(&h, id).await, None, "a session its client ended stamps nothing");
     }
-    assert!(session_rows(&h, "several").is_empty() && session_rows(&h, "one-root").is_empty(), "no row opens again");
+    let reopened: Vec<String> = h.ctx.runtime.metrics.sessions().take().rows.into_iter().map(|row| row.session_id).collect();
+    assert!(!reopened.iter().any(|id| id == "several" || id == "one-root"), "no row opens again: {reopened:?}");
 }
 
 #[tokio::test]

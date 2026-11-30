@@ -868,22 +868,28 @@ pub(crate) fn suggestion_note(lang: Lang, suggestions: &[ListedSuggestion]) -> O
     }
     let mut others: Vec<String> = suggestions
         .iter()
-        .take(NOTED_SUGGESTIONS)
         .map(|s| match &s.other_name {
             Some(name) => format!("{name} ({})", s.other_id),
             None => s.other_id.clone(),
         })
         .filter(|named| named.len() <= NOTED_BYTES)
+        .take(NOTED_SUGGESTIONS)
         .collect();
     let more = suggestions.len() - others.len();
     if others.is_empty() {
+        let others = match (lang, more) {
+            (Lang::En, 1) => "another project".to_string(),
+            (Lang::En, n) => format!("{n} other projects"),
+            (Lang::Es, 1) => "otro proyecto".to_string(),
+            (Lang::Es, n) => format!("otros {n} proyectos"),
+        };
         return Some(match lang {
             Lang::En => format!(
-                "This project may be the same as {more} other projects. Ask the user, and record their answer with \
+                "This project may be the same as {others}. Ask the user, and record their answer with \
                  `answer_suggestion`; `recall_context` says which and why."
             ),
             Lang::Es => format!(
-                "Este proyecto puede ser el mismo que otros {more} proyectos. Pregúntale a la persona y registra su \
+                "Este proyecto puede ser el mismo que {others}. Pregúntale a la persona y registra su \
                  respuesta con `answer_suggestion`; `recall_context` dice cuáles y por qué."
             ),
         });
@@ -2715,10 +2721,14 @@ mod tests {
         };
         let long = "ñ".repeat(255);
         let note = suggestion_note(Lang::En, &[named("notas"), named(&long), named("api")]).unwrap();
-        assert!(note.contains("notas (notas-1a2b), 2 more."), "{note}");
+        assert!(note.contains("notas (notas-1a2b), api (api-1a2b), 1 more."), "the one that fits is named in its place: {note}");
         let note = suggestion_note(Lang::Es, &[named(&long), named(&long)]).unwrap();
         assert!(note.starts_with("Este proyecto puede ser el mismo que otros 2 proyectos."), "{note}");
         assert!(!note.contains('ñ'), "{note}");
+        let note = suggestion_note(Lang::En, &[named(&long)]).unwrap();
+        assert!(note.starts_with("This project may be the same as another project."), "{note}");
+        let note = suggestion_note(Lang::Es, &[named(&long)]).unwrap();
+        assert!(note.starts_with("Este proyecto puede ser el mismo que otro proyecto."), "{note}");
     }
 
     #[test]
