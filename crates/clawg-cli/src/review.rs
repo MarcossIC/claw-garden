@@ -22,6 +22,7 @@ use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+use clawg_core::memory::save::MAX_CONTENT_BYTES;
 use clawg_core::metrics::sessions::Usage;
 use clawg_core::paths::Profile;
 use clawg_core::preferences::{self, Lang};
@@ -209,17 +210,84 @@ pub fn missing_cursor(lang: Lang) -> String {
 }
 
 /// The line after a report: what to quote of the session for the next round.
-pub fn summary_line(lang: Lang, session_id: &str, model: &str, verdict: &str, seconds: u64, usage: &Usage) -> String {
+pub fn summary_line(
+    lang: Lang,
+    session_id: &str,
+    model: &str,
+    verdict: &str,
+    seconds: u64,
+    usage: &Usage,
+    saved: Option<i64>,
+) -> String {
     let verdict = verdict.to_ascii_uppercase();
     match lang {
+        Lang::En => {
+            let memory = saved.map_or_else(|| "memory not saved".to_string(), |id| format!("memory #{id}"));
+            format!(
+                "clawg review: session {session_id} · model {model} · verdict {verdict} · {seconds} s · tokens {} in, {} out, {} cache read · {memory} · next round: --resume {session_id}",
+                usage.input, usage.output, usage.cache_read
+            )
+        }
+        Lang::Es => {
+            let memory = saved.map_or_else(|| "memoria sin guardar".to_string(), |id| format!("memoria #{id}"));
+            format!(
+                "clawg review: sesión {session_id} · modelo {model} · veredicto {verdict} · {seconds} s · tokens {} de entrada, {} de salida, {} de caché · {memory} · próxima ronda: --resume {session_id}",
+                usage.input, usage.output, usage.cache_read
+            )
+        }
+    }
+}
+
+/// What a review that ran gives the memory it leaves.
+#[derive(Debug, Clone, Copy)]
+pub struct Reviewed<'a> {
+    pub session_id: &'a str,
+    pub model: &'a str,
+    pub verdict: &'a str,
+    /// What the review was asked to look at.
+    pub message: &'a str,
+    pub report: &'a str,
+}
+
+/// The memory a review leaves in its project: a first line that names it
+/// as unverified findings, the warning that each is a suspicion, what was
+/// reviewed and the report, cut to fit a save. A finding stays a suspicion
+/// until whoever launched the review checks it, and some turn out false, so
+/// the memory never reads as a confirmed bug.
+pub fn report_memory(lang: Lang, reviewed: &Reviewed<'_>) -> String {
+    let Reviewed { session_id, model, message, report, .. } = *reviewed;
+    let verdict = reviewed.verdict.to_ascii_uppercase();
+    let (message, report) = (message.trim(), report.trim());
+    let text = match lang {
         Lang::En => format!(
-            "clawg review: session {session_id} · model {model} · verdict {verdict} · {seconds} s · tokens {} in, {} out, {} cache read · next round: --resume {session_id}",
-            usage.input, usage.output, usage.cache_read
+            "Unverified findings of a clawg review: verdict {verdict}, model {model}, session {session_id}\n\n\
+             A reviewer that did not read the memory reported them. Each finding is a suspicion until it is checked \
+             against the code; whoever launched the review decides which to fix.\n\n\
+             What was reviewed:\n{message}\n\nReport:\n{report}"
         ),
         Lang::Es => format!(
-            "clawg review: sesión {session_id} · modelo {model} · veredicto {verdict} · {seconds} s · tokens {} de entrada, {} de salida, {} de caché · próxima ronda: --resume {session_id}",
-            usage.input, usage.output, usage.cache_read
+            "Hallazgos sin verificar de una revisión de clawg review: veredicto {verdict}, modelo {model}, sesión {session_id}\n\n\
+             Los reportó un revisor que no leyó la memoria. Cada hallazgo es una sospecha hasta comprobarlo contra el \
+             código; quien lanzó la revisión decide cuáles arreglar.\n\n\
+             Qué se revisó:\n{message}\n\nInforme:\n{report}"
         ),
+    };
+    if text.len() <= MAX_CONTENT_BYTES {
+        return text;
+    }
+    let note = cut_note(lang);
+    let mut end = MAX_CONTENT_BYTES - note.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{note}", &text[..end])
+}
+
+/// What ends a report cut to fit a save.
+fn cut_note(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "\n\n[the report was cut to fit a memory]",
+        Lang::Es => "\n\n[el informe se cortó para entrar en una memoria]",
     }
 }
 
@@ -304,7 +372,7 @@ pub async fn run(opts: ReviewOpts, profile: Profile, base_dir: &Path) -> Result<
     }
     println!("{}", outcome.report.trim_end());
     println!();
-    println!("{}", summary_line(lang, &session_id, &model, said, seconds, &outcome.usage));
+    println!("{}", summary_line(lang, &session_id, &model, said, seconds, &outcome.usage, None));
     if !completed {
         eprint!("{}", ran.stderr);
         return Ok(ExitCode::from(EXIT_FAILURE));
@@ -592,6 +660,64 @@ mod tests {
         let refused = conclude(Ok("auto".into()), dir.path(), Lang::En, None).unwrap_err();
         assert!(refused.to_string().ends_with("nothing was changed"), "{refused}");
         assert_eq!(std::fs::read_to_string(prefs::file_in(dir.path())).unwrap(), "{ broken");
+    }
+
+    fn reviewed<'a>(message: &'a str, report: &'a str) -> Reviewed<'a> {
+        Reviewed { session_id: "rev-1", model: "grok-4.7-high", verdict: "warnings", message, report }
+    }
+
+    #[test]
+    fn the_saved_report_opens_with_what_it_is() {
+        let text = report_memory(Lang::En, &reviewed("Range: a..b", "Findings: one.\nWARNINGS"));
+        assert_eq!(
+            text.lines().next(),
+            Some("Unverified findings of a clawg review: verdict WARNINGS, model grok-4.7-high, session rev-1")
+        );
+    }
+
+    #[test]
+    fn the_saved_report_says_its_findings_are_unverified() {
+        let text = report_memory(Lang::En, &reviewed("Range: a..b", "Findings: one.\nWARNINGS"));
+        let (unverified, message, report) =
+            (text.find("suspicion until it is checked against the code"), text.find("Range: a..b"), text.find("Findings: one.\nWARNINGS"));
+        assert!(unverified.is_some() && message.is_some() && report.is_some(), "{text}");
+        assert!(unverified < message && message < report, "the warning, what was reviewed, then the report: {text}");
+    }
+
+    #[test]
+    fn the_saved_report_speaks_the_profiles_language() {
+        let text = report_memory(Lang::Es, &reviewed("Rango: a..b", "Hallazgos: uno.\nWARNINGS"));
+        assert_eq!(
+            text.lines().next(),
+            Some("Hallazgos sin verificar de una revisión de clawg review: veredicto WARNINGS, modelo grok-4.7-high, sesión rev-1")
+        );
+        assert!(text.contains("sospecha hasta comprobarlo contra el código"), "{text}");
+    }
+
+    #[test]
+    fn a_long_report_is_cut_to_fit_a_save() {
+        let report = "é".repeat(MAX_CONTENT_BYTES);
+        for lang in [Lang::En, Lang::Es] {
+            let text = report_memory(lang, &reviewed("Range: a..b", &report));
+            assert!(text.len() <= MAX_CONTENT_BYTES, "{}", text.len());
+            assert!(text.len() > MAX_CONTENT_BYTES - 200, "only what does not fit is cut: {}", text.len());
+            assert!(text.ends_with(cut_note(lang)), "{lang:?}");
+        }
+        let short = report_memory(Lang::En, &reviewed("Range: a..b", "WARNINGS"));
+        assert!(!short.contains(cut_note(Lang::En)), "{short}");
+    }
+
+    #[test]
+    fn the_summary_line_names_the_saved_memory() {
+        let usage = Usage::default();
+        let en = summary_line(Lang::En, "rev-1", "m", "clean", 3, &usage, Some(42));
+        assert!(en.contains(" · memory #42 · next round: --resume rev-1"), "{en}");
+        let en = summary_line(Lang::En, "rev-1", "m", "clean", 3, &usage, None);
+        assert!(en.contains(" · memory not saved · next round: --resume rev-1"), "{en}");
+        let es = summary_line(Lang::Es, "rev-1", "m", "clean", 3, &usage, Some(42));
+        assert!(es.contains(" · memoria #42 · próxima ronda: --resume rev-1"), "{es}");
+        let es = summary_line(Lang::Es, "rev-1", "m", "clean", 3, &usage, None);
+        assert!(es.contains(" · memoria sin guardar · próxima ronda: --resume rev-1"), "{es}");
     }
 
     #[test]
