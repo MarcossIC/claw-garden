@@ -2008,6 +2008,24 @@ async fn a_save_with_no_session_in_its_project_falls_to_the_session_without_one(
 }
 
 #[tokio::test]
+async fn an_ended_session_takes_no_later_save() {
+    let h = keeping_sessions().await;
+    hook_event(&h, json!({ "agent_id": "cursor", "session_id": "several", "event": "start", "client": "cursor" })).await;
+    hook_event(&h, json!({ "agent_id": "cursor", "project_id": "q", "session_id": "one-root", "event": "start", "client": "cursor" })).await;
+    assert_eq!(h.post_json("/v1/sessions/end", json!({ "session_id": "several", "reason": "user_close" })).await.0, 204);
+    assert_eq!(h.post_json("/v1/sessions/end", json!({ "session_id": "one-root", "reason": "user_close" })).await.0, 204);
+    session_rows(&h, "several");
+
+    let elsewhere = save_id(&h, json!({ "content": "the gateway retries twice", "agent_id": "cursor", "project_id": "p" })).await;
+    let everywhere = save_id(&h, json!({ "content": "the user writes in spanish", "agent_id": "cursor" })).await;
+    let own = save_id(&h, json!({ "content": "the billing job runs at night", "agent_id": "cursor", "project_id": "q" })).await;
+    for id in [elsewhere, everywhere, own] {
+        assert_eq!(session_of(&h, id).await, None, "a session its client ended stamps nothing");
+    }
+    assert!(session_rows(&h, "several").is_empty() && session_rows(&h, "one-root").is_empty(), "no row opens again");
+}
+
+#[tokio::test]
 async fn a_queued_save_keeps_its_session_in_the_outbox() {
     let h = Harness::start_without_embedder().await;
     h.post_json("/v1/sessions", json!({ "agent_id": "a", "session_id": "s1" })).await;

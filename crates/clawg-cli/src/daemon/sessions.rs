@@ -93,6 +93,13 @@ impl SessionRegistry {
         self.current(agent_id, project_id).or_else(|| project_id.and_then(|_| self.current(agent_id, None)))
     }
 
+    /// Forgets `session_id` wherever it is registered, once its client says it
+    /// ended: a save or a call made after that belongs to no session until
+    /// another one registers, instead of to one that is over.
+    pub fn forget(&self, session_id: &str) {
+        self.lock().by_key.retain(|_, (session, _)| session != session_id);
+    }
+
     /// Whether `session_id` is asked for its summary now: true the first
     /// time, which marks it, and false from then on.
     pub fn ask_summary_once(&self, session_id: &str) -> bool {

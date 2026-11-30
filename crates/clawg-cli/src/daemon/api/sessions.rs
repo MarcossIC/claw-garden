@@ -142,6 +142,7 @@ pub(super) async fn register_session(
 pub(super) async fn end_session(State(app): State<Arc<AppCtx>>, Json(body): Json<SessionEndRequest>) -> ApiResult<StatusCode> {
     check_session_id(&body.session_id).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let reason = body.reason.as_deref().map_or(OTHER, |reason| label(&END_REASONS, reason));
+    app.sessions.forget(&body.session_id);
     let sessions = app.runtime.metrics.sessions();
     if body.usage.is_none() && body.model.is_none() && body.verdict.is_none() {
         sessions.end(&body.session_id, now_ms() as i64, reason);
