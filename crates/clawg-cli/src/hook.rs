@@ -71,9 +71,9 @@ pub fn deadline_of(event: HookEvent) -> Duration {
     }
 }
 
-/// What a session start keeps of its deadline for the record: a run that used
+/// What a recorded run keeps of its deadline for the record: a run that used
 /// up its time still leaves its line, which is what tells why that session
-/// started without memory. Three times the worst write measured, 15 ms on
+/// started without memory, or why a prompt, a stop or an end did nothing. Three times the worst write measured, 15 ms on
 /// Windows with every core busy; an idle machine takes about 1 ms.
 pub const RECORD_RESERVE: Duration = Duration::from_millis(50);
 
@@ -412,8 +412,8 @@ pub async fn respond(
 
 /// [`respond`], with the run written to the record by the time it returns, so
 /// that a print that fails still leaves the evidence. The whole takes `deadline`
-/// at most: a session start answers within all of it but [`RECORD_RESERVE`], and
-/// a write still held up when it ends is left behind. With a `profile`, a
+/// at most: every hook that leaves a line answers within all of it but
+/// [`RECORD_RESERVE`], and a write still held up when it ends is left behind. With a `profile`, a
 /// `session-start` of Claude Code also reads the protocol block of the user's
 /// `CLAUDE.md` and says when it is not the one this clawg writes
 /// ([`block_notice`]), naming the command that rewrites it for that profile.
@@ -438,8 +438,9 @@ pub async fn respond_and_record(
     out
 }
 
-/// [`respond`], and what the run leaves in the record: a `session-start` that
-/// read its input. Nothing is written here; [`respond_and_record`] does.
+/// [`respond`], and what the run leaves in the record: none for the hooks
+/// after a tool call and for Cursor's `user-prompt-submit` and `stop`. Nothing
+/// is written here; [`respond_and_record`] does.
 pub async fn respond_with_run(
     event: HookEvent,
     host: HookClient,
@@ -1166,7 +1167,7 @@ mod tests {
             run(HookEvent::SessionStart, HookClient::ClaudeCode, start).await;
         }
         let projects = d.metrics.sessions().take().rows.len();
-        let before = std::fs::read_to_string(d.dir.path().join(crate::hook_log::FILE)).unwrap_or_default();
+        let before = std::fs::read_to_string(d.dir.path().join(crate::hook_log::EVENTS_FILE)).unwrap_or_default();
 
         // No folder at all: an end is found by the session's own id.
         let end = serde_json::json!({ "session_id": "s-claude", "reason": "clear", "hook_event_name": "SessionEnd" });
@@ -1181,7 +1182,7 @@ mod tests {
         assert_eq!(projects, 3);
         assert_eq!(ended.len(), 2, "a hook installed for Claude Code that Cursor runs does nothing: {ended:?}");
         assert!(ended.contains(&("s-claude", Some("clear"))) && ended.contains(&("s-cursor", Some("window_close"))), "{ended:?}");
-        let after = std::fs::read_to_string(d.dir.path().join(crate::hook_log::FILE)).unwrap_or_default();
+        let after = std::fs::read_to_string(d.dir.path().join(crate::hook_log::EVENTS_FILE)).unwrap_or_default();
         let ends: Vec<(Event, Outcome)> =
             hook_log::parse_runs(&after.as_bytes()[before.len()..]).iter().map(|run| (run.event, run.outcome)).collect();
         assert_eq!(
@@ -1649,6 +1650,11 @@ mod tests {
         let rows = d.metrics.sessions().take().rows;
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!((rows[0].project_id.as_deref(), rows[0].agent_id.as_str(), rows[0].client.as_str()), (None, "cursor", "cursor"));
+
+        let client = DaemonClient::from_data_dir(d.dir.path()).expect("the daemon");
+        client.report_call("cursor", None, "search_memory", false).await.unwrap();
+        let rows = d.metrics.sessions().take().rows;
+        assert_eq!(rows[0].count(clawg_core::metrics::sessions::CountKind::Call, "search_memory"), 1, "the bridge's call counts in it");
     }
 
     #[tokio::test]
@@ -1756,14 +1762,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_prompt_out_of_time_still_leaves_its_line_by_the_deadline() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_writer, silent) = tokio::io::duplex(64);
-        let started = tokio::time::Instant::now();
-        let out = respond_and_record(HookEvent::UserPromptSubmit, HookClient::ClaudeCode, "a", dir.path(), silent, HOOK_DEADLINE, None).await;
-        assert_eq!(out, None);
-        assert!(started.elapsed() <= HOOK_DEADLINE + Duration::from_millis(500), "{:?}", started.elapsed());
-        let runs = hook_log::read_runs(dir.path());
-        assert_eq!(runs.iter().map(|r| (r.event, r.outcome)).collect::<Vec<_>>(), [(Event::UserPromptSubmit, Outcome::TimedOut)]);
+        for (event, recorded) in
+            [(HookEvent::UserPromptSubmit, Event::UserPromptSubmit), (HookEvent::Stop, Event::Stop), (HookEvent::SessionEnd, Event::SessionEnd)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (_writer, silent) = tokio::io::duplex(64);
+            let started = tokio::time::Instant::now();
+            let deadline = deadline_of(event);
+            let out = respond_and_record(event, HookClient::ClaudeCode, "a", dir.path(), silent, deadline, None).await;
+            assert_eq!(out, None);
+            assert!(started.elapsed() < deadline, "{event:?}: the answer leaves time to write, took {:?}", started.elapsed());
+            let runs = hook_log::read_runs(dir.path());
+            assert_eq!(runs.iter().map(|r| (r.event, r.outcome)).collect::<Vec<_>>(), [(recorded, Outcome::TimedOut)], "{event:?}");
+        }
     }
 
     #[tokio::test]
@@ -2087,8 +2098,15 @@ mod tests {
         ];
         for (event, recorded) in cases {
             let (_, run) = respond_with_run(event, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), deadline_of(event)).await;
-            assert_eq!(run.map(|run| run.event), recorded, "{event:?}");
+            assert_eq!(run.as_ref().map(|run| run.event), recorded, "{event:?}");
+            if let Some(run) = run {
+                assert_eq!(run.outcome, Outcome::NoDaemon, "{event:?}: no daemon in this directory");
+            }
         }
+        let prompt = serde_json::json!({ "cwd": dir.path(), "session_id": "s", "prompt": "the-secret-marker" }).to_string();
+        let (_, run) = respond_with_run(HookEvent::UserPromptSubmit, HookClient::ClaudeCode, "a", dir.path(), prompt.as_bytes(), HOOK_DEADLINE).await;
+        let line = hook_log::line(&run.expect("a line"));
+        assert!(line.contains("\"prompt\"") && !line.contains("the-secret-marker"), "the name of the field and never its value: {line}");
         let cursor = cursor_input(&[dir.path()]);
         let (_, run) = respond_with_run(HookEvent::UserPromptSubmit, HookClient::Cursor, "a", dir.path(), cursor.as_bytes(), HOOK_DEADLINE).await;
         assert_eq!(run, None, "Cursor's prompt hook does nothing");

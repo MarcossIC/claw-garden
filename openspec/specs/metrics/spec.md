@@ -229,7 +229,7 @@ Cada uno de estos MUST registrarse como un evento (R2) que el escritor guarda en
 `metrics.db` lleva, además de las tablas de R3, dos más (R3 dice cómo las recibe un archivo anterior y cómo se lee uno de un esquema más nuevo):
 
 - `session`: `session_id`, `started_at_ms`, `agent_id`, `project_id` (puede ser nulo), `client`, `utc_offset_s`, `last_seen_at_ms`, `last_save_at_ms`, `ended_at_ms`, `end_reason`, `prompts` y `empty_searches`, con clave (`session_id`, `started_at_ms`);
-- `session_count`: `session_id`, `started_at_ms`, `kind`, `name` y `count`, con clave (`session_id`, `started_at_ms`, `kind`, `name`). `kind` es `start`, `call`, `failed_call`, `save`, `tokens`, `model`, `verdict` o `summary_asked`. `tokens`, `model` y `verdict` los escribe sólo el fin de una revisión (SU13), y `summary_asked` (con `name` `stop`) la respuesta que sí de `POST /v1/sessions/summary`, una vez por sesión como mucho (test `a_summary_asked_for_is_counted_once`, `crates/clawg-cli/tests/api.rs`). Ninguno cambia el esquema: un clawg anterior los salta al leer (`store.rs`, la lectura de `session_count`), y uno que reescribe una fila abierta que los tenía los pierde.
+- `session_count`: `session_id`, `started_at_ms`, `kind`, `name` y `count`, con clave (`session_id`, `started_at_ms`, `kind`, `name`). `kind` es `start`, `call`, `failed_call`, `save`, `tokens`, `model`, `verdict` o `summary_asked`. `tokens`, `model` y `verdict` los escribe sólo el fin de una revisión (SU13), y `summary_asked` (con `name` `stop`) la respuesta que sí de `POST /v1/sessions/summary`, una vez por sesión y vida del daemon como mucho, porque el daemon recuerda en memoria a quién ya le pidió (test `a_summary_asked_for_is_counted_once`, `crates/clawg-cli/tests/api.rs`). Ninguno cambia el esquema: un clawg anterior los salta al leer (`store.rs`, la lectura de `session_count`), y uno que reescribe una fila abierta que los tenía los pierde.
 
 `memory.db` MUST NOT cambiar: ni su esquema, ni sus migraciones, ni lo que se guarda en él.
 
@@ -371,7 +371,7 @@ Sin `--session`: `by`, `since_ms`, `idle_close_ms` y `groups`, de las filas cuya
 - `prompts`, `empty_searches`, `starts` por `source`, `calls` por herramienta (`count` y `failed`) y `saves` por tipo;
 - `tokens` por tipo, `models` y `verdicts`, sumados, vacíos donde ninguna fila los tiene;
 - `with_summary` y `with_summary_pct`: las filas que guardaron un `session_summary`;
-- `summary_asked`: las filas a las que `stop` les pidió el resumen (test `a_report_counts_the_summaries_asked_for`). Cada fila de `--session` lo trae también.
+- `summary_asked`: cuántas veces `stop` pidió el resumen, una por sesión y vida del daemon (test `a_report_counts_the_summaries_asked_for`). Cada fila de `--session` lo trae también.
 
 Una fila abierta cuya última actividad tiene 6 horas o más MUST leerse como cerrada con `idle` en esa hora, aunque el archivo todavía la tenga abierta.
 

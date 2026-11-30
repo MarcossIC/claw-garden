@@ -106,7 +106,8 @@ pub enum CountKind {
     /// The runs of each verdict of [`VERDICTS`].
     Verdict,
     /// The requests for the session's summary that `stop` made, under
-    /// `stop`: one at most per session.
+    /// `stop`: one at most per session and daemon run, since the daemon keeps
+    /// in memory whom it already asked.
     SummaryAsked,
 }
 

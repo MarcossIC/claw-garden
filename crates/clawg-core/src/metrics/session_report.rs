@@ -57,7 +57,8 @@ pub struct RowView {
     pub tokens: BTreeMap<String, u64>,
     pub models: BTreeMap<String, u64>,
     pub verdicts: BTreeMap<String, u64>,
-    /// How many times `stop` asked this session for its summary.
+    /// How many times `stop` asked this session for its summary: once at
+    /// most per daemon run.
     pub summary_asked: u64,
 }
 
@@ -148,7 +149,8 @@ pub struct Group {
     /// The sessions that saved a `session_summary`.
     pub with_summary: u64,
     pub with_summary_pct: f64,
-    /// The sessions `stop` asked for their summary.
+    /// How many times `stop` asked the group's sessions for their summary,
+    /// once at most per session and daemon run.
     pub summary_asked: u64,
 }
 
