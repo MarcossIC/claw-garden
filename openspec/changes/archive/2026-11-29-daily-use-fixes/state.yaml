@@ -1,11 +1,12 @@
 change: daily-use-fixes
 objective: "1"
 depends_on: []
-phase: verify
+phase: archived
+release: "0.97.0"
 artifacts:
   exploration: skipped  # la medición en prod y cuatro exploraciones de sólo lectura van en el plan, bajo Problema
   plan: done  # aprobado el 2026-11-29
   apply: done  # ocho pasos y los arreglos de la primera ronda de revisión
-  verify: pending
-  archive: pending
+  verify: done  # dos rondas de dos change-reviewer, porque el CLI de Cursor llegó a su límite de uso: BLOCKED y BLOCKED, después CLEAN y WARNINGS
+  archive: done
 updated: 2026-11-29

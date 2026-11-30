@@ -4,7 +4,7 @@ Corre en: local · Necesita a la persona: para aprobar el plan, y después de pu
 
 ## Problema
 
-La primera semana de la meta de la etapa ([ROADMAP.md](../../ROADMAP.md), «La meta de esta etapa») se midió en prod el 2026-11-29, en sólo lectura sobre `metrics.db`, `memory.db` y `hook-runs.jsonl`:
+La primera semana de la meta de la etapa ([ROADMAP.md](../../../ROADMAP.md), «La meta de esta etapa») se midió en prod el 2026-11-29, en sólo lectura sobre `metrics.db`, `memory.db` y `hook-runs.jsonl`:
 
 1. **El resumen de la sesión anterior se recorta al arrancar.** Con 0.94.2 (2026-11-24 a 11-26), 36 de 36 contextos de arranque lo trajeron entero; con 0.96.0 (11-26 a 11-29), 45 de 59 (76 %; la meta pide 95). Entre 0.94.2 y 0.96.0 ningún commit tocó el armado del contexto: lo que cambió es el tamaño de los `session_summary`, con una mediana de 2,7 KB hasta el 11-25 y de 4,2 a 5,6 KB desde el 11-26.
    - El arranque pide el contexto con `SESSION_BUDGET`, que es el mismo `DEFAULT_BUDGET` de 8.000 bytes de `recall_context` (`crates/clawg-cli/src/hook.rs:95`, `crates/clawg-core/src/memory/retrieval/prompt_builder.rs:62`), menos lo que ocupan las reglas (`context_budget`, `hook.rs:205-207`).
@@ -169,7 +169,16 @@ Primera ronda, hallazgos de los dos revisores y qué se hizo:
 - «Uno más largo llega recortado» no es siempre cierto (uno): ahora dice «puede llegar».
 - Sin cambio: la carrera de dos renombres a la vez en `append_rolled` y que `fit_to_budget` pase el presupuesto cuando `workspace.md` sólo ya lo pasa son anteriores al cambio; `LIVE` en la subconsulta de `topic_versions` es correcto hoy.
 
+Segunda ronda, sobre `30a16bc5..263e9f97`, con los dos mismos revisores: uno CLEAN y otro WARNINGS.
+- `suggestion_note` tomaba las dos primeras sugerencias antes de dejar afuera las largas, así que nombraba una sola aunque la tercera entrara (los dos): el filtro va antes, test `a_project_too_long_to_name_is_counted_with_the_rest`.
+- Con un solo proyecto largo decía «1 other projects» y «otros 1 proyectos» (los dos): ahora dice «another project» y «otro proyecto».
+- La mitad de la última aserción de `an_ended_session_takes_no_later_save` no podía fallar, porque `take()` vacía las filas (uno): se toman una vez.
+- Olvidar la sesión en cada cierre deja sin contar lo que haga una conversación de Cursor después de un `sessionEnd`, porque Cursor registra su sesión sólo al empezar (uno). En `metrics.db` de prod, leído en sólo lectura el 2026-11-29, las 4 sesiones de Cursor cerraron con `user_close` y ninguna tiene una segunda fila. Queda escrito como límite en el README, y en el uso real se mira si aparece.
+
+Comprobaciones de cierre sobre `e0064fb6`, el último commit de código: `cargo test --workspace --no-fail-fast --target-dir target-test`, `cargo clippy --workspace --all-targets --target-dir target-test -- -D warnings` y `cargo clippy -p clawg-cli --target-dir target-test -- -D warnings` salieron con 0.
+
 Pendiente en local, después de publicar:
 - Correr `clawg setup claude-code --profile prod` y `clawg setup cursor --profile prod`. El paso 3 cambia el texto del protocolo, así que cada bloque instalado queda viejo hasta reescribirlo, y cada arranque suma su aviso, de unos 290 bytes.
 - A los tres días: la medición de arriba.
+- Una conversación de Cursor con varias carpetas: que su sesión aparezca en `clawg metrics sessions` con `key` nulo y que sus saves queden sellados con ella.
 - La prueba a mano de Cursor y Claude Code en un mismo proyecto (sale del piloto: «una memoria guardada desde Cursor aparece en Claude Code y al revés»), con una guía en `docs/completed-impl/`.
