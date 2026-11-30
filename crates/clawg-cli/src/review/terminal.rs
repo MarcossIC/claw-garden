@@ -180,9 +180,12 @@ mod platform {
 
     /// `termios` for an input read key by key: no line to wait for, no echo,
     /// and Ctrl-C as a key, so that leaving always passes through the
-    /// restore. A read returns as soon as one byte is there.
+    /// restore. Ctrl-S does not freeze the frames, and Enter arrives as the
+    /// `\r` the key sends, as on a Windows console. A read returns as soon as
+    /// one byte is there.
     pub fn raw_termios(mut termios: libc::termios) -> libc::termios {
         termios.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
+        termios.c_iflag &= !(libc::IXON | libc::ICRNL);
         termios.c_cc[libc::VMIN] = 1;
         termios.c_cc[libc::VTIME] = 0;
         termios
@@ -263,11 +266,15 @@ mod tests {
         // SAFETY: a termios is integers and an array of them; all zeros is one.
         let mut cooked: libc::termios = unsafe { std::mem::zeroed() };
         cooked.c_lflag = libc::ICANON | libc::ECHO | libc::ISIG | libc::ECHOE;
+        cooked.c_iflag = libc::IXON | libc::ICRNL | libc::BRKINT;
         cooked.c_cc[libc::VMIN] = 0;
         cooked.c_cc[libc::VTIME] = 7;
         let raw = platform::raw_termios(cooked);
         assert_eq!(raw.c_lflag & (libc::ICANON | libc::ECHO | libc::ISIG), 0, "no line, no echo, Ctrl-C as a key");
+        assert_eq!(raw.c_iflag & libc::IXON, 0, "Ctrl-S does not stop the output");
+        assert_eq!(raw.c_iflag & libc::ICRNL, 0, "Enter arrives as the \\r it sends");
         assert_ne!(raw.c_lflag & libc::ECHOE, 0, "what it does not need stays as it was");
+        assert_ne!(raw.c_iflag & libc::BRKINT, 0, "what it does not need stays as it was");
         assert_eq!((raw.c_cc[libc::VMIN], raw.c_cc[libc::VTIME]), (1, 0), "a read returns with one byte");
     }
 }
