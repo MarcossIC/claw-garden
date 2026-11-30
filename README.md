@@ -621,7 +621,7 @@ clawg metrics sessions --by agent      # por agente (--by day: por día)
 clawg metrics sessions --session <id>  # una sesión, fila por fila
 ```
 
-El reporte deja afuera las sesiones de `clawg review`, para que los totales sean los del trabajo; `--with-reviews` las suma. Cada grupo dice también a cuántas sesiones el hook `stop` les pidió el resumen (`summary_asked`).
+El reporte deja afuera las sesiones de `clawg review`, para que los totales sean los del trabajo; `--with-reviews` las suma. Cada grupo dice también cuántas veces el hook `stop` pidió el resumen (`summary_asked`): a lo sumo una por sesión mientras corre el mismo daemon, así que una sesión que sigue después de reiniciarlo puede sumar otra.
 
 Una sesión termina cuando el cliente lo avisa (salir, `/clear`, cerrar el chat), con su motivo, o después de 6 horas sin actividad, con motivo `idle` y con el fin en su última actividad. Una sesión cerrada no se reabre: si se la retoma, lo que sigue va en una fila nueva con el mismo id. El reporte nombra los proyectos por id (`clawg projects list` dice el nombre de cada uno) y lee el archivo con el daemon corriendo o parado; el daemon lo escribe una vez por minuto.
 
