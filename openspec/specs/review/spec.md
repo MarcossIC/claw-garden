@@ -75,11 +75,11 @@ La memoria MUST estar en el idioma de la preferencia del perfil (inglés sin pre
 3. El mensaje de la revisión: qué se revisó.
 4. El informe.
 
-Una memoria de más de `MAX_CONTENT_BYTES` MUST cortarse en el borde de un carácter, con una nota que dice que el informe se cortó.
+Una memoria de más de `MAX_CONTENT_BYTES` MUST cortarse en el borde de un carácter, sin tocar la primera línea ni la advertencia. Primero se corta el mensaje, que conserva a lo sumo un cuarto del lugar salvo que el informe le deje más, con una nota que dice que se cortó; después, si todavía no entra, el informe, con una nota que dice que el informe se cortó. Un mensaje largo nunca deja afuera los hallazgos.
 
 Una sesión `error` MUST NOT guardar nada. Sin proyecto para la carpeta tampoco se guarda, porque una memoria sin proyecto llega a todos. Un guardado que falla, o que el daemon deja en cola sin ninguna pieza guardada, MUST decirse en stderr, y MUST NOT cambiar el código de salida.
 
-**Tests:** `the_saved_report_opens_with_what_it_is`, `the_saved_report_says_its_findings_are_unverified`, `the_saved_report_speaks_the_profiles_language`, `a_long_report_is_cut_to_fit_a_save` en `review.rs`; `a_review_saves_its_report_in_the_project`, `a_review_whose_cursor_fails_ends_its_session_as_error` en `binary.rs`.
+**Tests:** `the_saved_report_opens_with_what_it_is`, `the_saved_report_says_its_findings_are_unverified`, `the_saved_report_speaks_the_profiles_language`, `a_long_report_is_cut_to_fit_a_save`, `a_long_message_leaves_room_for_the_report` en `review.rs`; `a_review_saves_its_report_in_the_project`, `a_review_whose_cursor_fails_ends_its_session_as_error` en `binary.rs`.
 
 ## Límites conocidos
 

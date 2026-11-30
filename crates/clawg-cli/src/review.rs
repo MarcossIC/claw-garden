@@ -259,10 +259,36 @@ pub struct Reviewed<'a> {
 /// until whoever launched the review checks it, and some turn out false, so
 /// the memory never reads as a confirmed bug.
 pub fn report_memory(lang: Lang, reviewed: &Reviewed<'_>) -> String {
-    let Reviewed { session_id, model, message, report, .. } = *reviewed;
+    let (message, report) = (reviewed.message.trim(), reviewed.report.trim());
+    let room = MAX_CONTENT_BYTES - compose(lang, reviewed, "", "").len();
+    if message.len() + report.len() <= room {
+        return compose(lang, reviewed, message, report);
+    }
+    // The findings are what the memory is for: what was reviewed keeps at
+    // most a quarter of the room, unless the report leaves it more.
+    let message = fit(message, room.saturating_sub(report.len()).max(room / 4), message_cut_note(lang));
+    let report = fit(report, room - message.len(), cut_note(lang));
+    compose(lang, reviewed, &message, &report)
+}
+
+/// `text`, or as much of it as fits in `room` bytes with `note` after it,
+/// cut at a character's edge.
+fn fit(text: &str, room: usize, note: &str) -> String {
+    if text.len() <= room {
+        return text.to_string();
+    }
+    let mut end = room.saturating_sub(note.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{note}", &text[..end])
+}
+
+/// The text of [`report_memory`] around `message` and `report`.
+fn compose(lang: Lang, reviewed: &Reviewed<'_>, message: &str, report: &str) -> String {
+    let Reviewed { session_id, model, .. } = *reviewed;
     let verdict = reviewed.verdict.to_ascii_uppercase();
-    let (message, report) = (message.trim(), report.trim());
-    let text = match lang {
+    match lang {
         Lang::En => format!(
             "Unverified findings of a clawg review: verdict {verdict}, model {model}, session {session_id}\n\n\
              A reviewer that did not read the memory reported them. Each finding is a suspicion until it is checked \
@@ -275,16 +301,7 @@ pub fn report_memory(lang: Lang, reviewed: &Reviewed<'_>) -> String {
              código; quien lanzó la revisión decide cuáles arreglar.\n\n\
              Qué se revisó:\n{message}\n\nInforme:\n{report}"
         ),
-    };
-    if text.len() <= MAX_CONTENT_BYTES {
-        return text;
     }
-    let note = cut_note(lang);
-    let mut end = MAX_CONTENT_BYTES - note.len();
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{note}", &text[..end])
 }
 
 /// What ends a report cut to fit a save.
@@ -292,6 +309,14 @@ fn cut_note(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "\n\n[the report was cut to fit a memory]",
         Lang::Es => "\n\n[el informe se cortó para entrar en una memoria]",
+    }
+}
+
+/// What ends a message cut to fit a save.
+fn message_cut_note(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "\n\n[what was reviewed was cut to fit a memory]",
+        Lang::Es => "\n\n[lo que se revisó se cortó para entrar en una memoria]",
     }
 }
 
@@ -773,6 +798,24 @@ mod tests {
         }
         let short = report_memory(Lang::En, &reviewed("Range: a..b", "WARNINGS"));
         assert!(!short.contains(cut_note(Lang::En)), "{short}");
+    }
+
+    #[test]
+    fn a_long_message_leaves_room_for_the_report() {
+        let message = "é".repeat(MAX_CONTENT_BYTES);
+        for (lang, warning) in [(Lang::En, "suspicion until it is checked"), (Lang::Es, "sospecha hasta comprobarlo")] {
+            let text = report_memory(lang, &reviewed(&message, "Findings: one.\nWARNINGS"));
+            assert!(text.len() <= MAX_CONTENT_BYTES, "{}", text.len());
+            assert!(text.contains(warning), "{lang:?}");
+            assert!(text.contains(message_cut_note(lang)), "{lang:?}");
+            assert!(text.ends_with("Findings: one.\nWARNINGS"), "the whole report is kept: {lang:?}");
+
+            let both = report_memory(lang, &reviewed(&message, &message));
+            assert!(both.len() <= MAX_CONTENT_BYTES, "{}", both.len());
+            let report_starts = both.find(message_cut_note(lang)).unwrap();
+            assert!(both.len() - report_starts > MAX_CONTENT_BYTES / 2, "the report keeps most of the room: {lang:?}");
+            assert!(both.ends_with(cut_note(lang)), "{lang:?}");
+        }
     }
 
     #[test]
