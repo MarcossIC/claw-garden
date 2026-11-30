@@ -1,6 +1,6 @@
 # review — Especificación
 
-Fuente de verdad del comportamiento actual de `clawg review`: el CLI de Cursor revisa un cambio a ciegas, sin la memoria del perfil, puede leer el código pero no escribir, la corrida queda registrada como una sesión y su informe queda guardado como una memoria de hallazgos sin verificar (`crates/clawg-cli/src/review.rs`). Quien la lanza, el orquestador, lee el informe y decide qué hacer con él.
+Fuente de verdad del comportamiento actual de `clawg review`: el CLI de Cursor revisa un cambio a ciegas, sin la memoria del perfil, y lee el código con una configuración que le niega la herramienta `Write`. Eso no hace de la revisión una de sólo lectura: un comando de `--allow` puede escribir por otro camino, y los hooks del repo revisado corren (ver Límites conocidos). La corrida queda registrada como una sesión, y el informe de una revisión `completed` queda guardado como una memoria de hallazgos sin verificar cuando la carpeta tiene un proyecto y el guardado sale bien (RV5) (`crates/clawg-cli/src/review.rs`). Quien la lanza, el orquestador, lee el informe y decide qué hacer con él.
 
 **Origen:**
 - [cursor-review](../../changes/archive/2026-11-26-cursor-review/plan.md), archivado el 2026-11-26, sale en 0.96.0.
