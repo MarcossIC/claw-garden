@@ -1,11 +1,11 @@
-//! `clawg review`: the Cursor CLI reviews a change with this profile's
+//! `clawg review`: the Cursor CLI reviews a change blind to this profile's
 //! memory, and the run is recorded as a session of its own.
 //!
 //! The CLI runs with its home in `<data>/review/cursor`, whose `.cursor` this
-//! module writes on every run: an `mcp.json` that pins the bridge to the
-//! reviewer's agent and this profile, a `cli-config.json` that lets it read
-//! and run only the commands it is given, and a `hooks.json` with none, so
-//! the user's own Cursor setup neither runs nor changes. The prompt goes in
+//! module writes on every run: an `mcp.json` with no server, a
+//! `cli-config.json` that lets it read and run only the commands it is given,
+//! and a `hooks.json` with none, so the user's own Cursor setup neither runs
+//! nor changes. The prompt goes in
 //! on stdin, and the CLI's `stream-json` lines come back on stdout: the
 //! first names the session, which is registered before any tool is called,
 //! and the last carries the report and what it spent.
@@ -37,10 +37,6 @@ pub const DEFAULT_AGENT: &str = "cursor-review";
 /// The commands a reviewer may run unless told others: enough to read the
 /// change and its history.
 pub const DEFAULT_ALLOW: [&str; 3] = ["git diff", "git log", "git show"];
-
-/// The bridge's tools the reviewer may call: those that read. It saves,
-/// changes and settles nothing; what it learns comes back in its report.
-pub const READ_TOOLS: [&str; 6] = ["search_memory", "recall_context", "read_memory", "list_memories", "search_project", "memory_status"];
 
 /// The client a review's session is recorded under.
 const CLIENT: &str = "cursor";
@@ -134,40 +130,10 @@ pub fn read_line(line: &str) -> Line {
     }
 }
 
-/// What the files of the reviewer's `.cursor` are made from.
-#[derive(Debug, Clone)]
-pub struct CursorSetup<'a> {
-    /// The profile's server name, as `mcp.json` lists it.
-    pub server: &'a str,
-    /// The clawg the bridge runs.
-    pub exe: &'a Path,
-    pub profile: Profile,
-    pub agent: &'a str,
-    /// The user's home, which the bridge gets back.
-    pub home: &'a Path,
-    pub allow: &'a [String],
-    /// The variables a test build is pointed with, passed on to the bridge.
-    pub test_env: &'a [(&'static str, OsString)],
-}
-
-/// The reviewer's `.cursor/mcp.json`: this profile's bridge alone, pinned
-/// to the reviewer's agent, with the user's home given back to it, since
-/// the CLI runs with another one.
-pub fn mcp_file(setup: &CursorSetup<'_>) -> String {
-    let home = setup.home.to_string_lossy();
-    let mut env = serde_json::Map::new();
-    env.insert("HOME".into(), json!(home));
-    env.insert("USERPROFILE".into(), json!(home));
-    for (var, value) in setup.test_env {
-        env.insert((*var).into(), json!(value.to_string_lossy()));
-    }
-    let server = json!({
-        "type": "stdio",
-        "command": setup.exe.to_string_lossy(),
-        "args": ["mcp", "--profile", setup.profile.as_str(), "--agent", setup.agent],
-        "env": env,
-    });
-    pretty(&json!({ "mcpServers": { setup.server: server } }))
+/// The reviewer's `.cursor/mcp.json`: no server. The review is blind to the
+/// memory, which holds the reasoning of the sessions that wrote the change.
+pub fn mcp_file() -> String {
+    pretty(&json!({ "mcpServers": {} }))
 }
 
 /// What the reviewer may never do, whatever it is allowed: write a file,
@@ -175,12 +141,11 @@ pub fn mcp_file(setup: &CursorSetup<'_>) -> String {
 /// `git show` take to truncate and write the file it names.
 pub const DENY: [&str; 2] = ["Write(**)", "Shell(* --output*)"];
 
-/// The reviewer's `.cursor/cli-config.json`: the bridge's tools that read,
-/// the commands it was allowed, and [`DENY`].
-pub fn config_file(server: &str, allow: &[String]) -> String {
-    let tools = READ_TOOLS.iter().map(|tool| format!("Mcp({server}:{tool})"));
-    let commands = allow.iter().map(|command| format!("Shell({})", command.trim()));
-    let allowed: Vec<String> = tools.chain(commands).collect();
+/// The reviewer's `.cursor/cli-config.json`: the commands it was allowed,
+/// no MCP tool (a server the reviewed repository registers is refused), and
+/// [`DENY`].
+pub fn config_file(allow: &[String]) -> String {
+    let allowed: Vec<String> = allow.iter().map(|command| format!("Shell({})", command.trim())).collect();
     pretty(&json!({ "version": 1, "permissions": { "allow": allowed, "deny": DENY } }))
 }
 
@@ -291,7 +256,6 @@ pub async fn run(opts: ReviewOpts, profile: Profile, base_dir: &Path) -> Result<
     let chosen = prefs::load(base_dir).map_err(|e| CliError::Failed(e.to_string()))?;
     let instructions = std::fs::read_to_string(&opts.instructions)?;
     let cursor = cursor_cli(opts.cursor.as_deref()).ok_or_else(|| CliError::Failed(missing_cursor(lang)))?;
-    let home = clawg_core::paths::home_dir().ok_or(clawg_core::paths::PathsError::NoHome)?;
     let workspace = std::env::current_dir()?;
 
     let spawner = ProcessSpawner { base_dir: base_dir.to_path_buf() };
@@ -303,13 +267,8 @@ pub async fn run(opts: ReviewOpts, profile: Profile, base_dir: &Path) -> Result<
     let dot_cursor = review_home.join(".cursor");
     clawg_core::private_dir::ensure_private_dir(&review_home)?;
     clawg_core::private_dir::ensure_private_dir(&dot_cursor)?;
-    let exe = crate::setup::current_exe()?;
-    let server = profile.mcp_server_name();
-    let test_env = clawg_core::paths::test_env();
-    let setup =
-        CursorSetup { server, exe: &exe, profile, agent: &opts.agent, home: &home, allow: &opts.allow, test_env: &test_env };
-    std::fs::write(dot_cursor.join("mcp.json"), mcp_file(&setup))?;
-    std::fs::write(dot_cursor.join("cli-config.json"), config_file(server, &opts.allow))?;
+    std::fs::write(dot_cursor.join("mcp.json"), mcp_file())?;
+    std::fs::write(dot_cursor.join("cli-config.json"), config_file(&opts.allow))?;
     std::fs::write(dot_cursor.join("hooks.json"), hooks_file())?;
 
     let started = std::time::Instant::now();
@@ -698,51 +657,17 @@ mod tests {
         }
     }
 
-    fn setup<'a>(exe: &'a Path, home: &'a Path, allow: &'a [String], test_env: &'a [(&'static str, OsString)]) -> CursorSetup<'a> {
-        CursorSetup { server: "clawg-dev", exe, profile: Profile::Dev, agent: "cursor-review", home, allow, test_env }
+    #[test]
+    fn the_cursor_mcp_file_has_no_server() {
+        let file: Value = serde_json::from_str(&mcp_file()).unwrap();
+        assert_eq!(file, json!({ "mcpServers": {} }), "the reviewer reads no memory");
     }
 
     #[test]
-    fn the_cursor_mcp_file_pins_the_bridge() {
-        let (exe, home) = (Path::new("/opt/clawg/clawg"), Path::new("/home/u"));
-        let allow = DEFAULT_ALLOW.map(String::from);
-        let file: Value = serde_json::from_str(&mcp_file(&setup(exe, home, &allow, &[]))).unwrap();
-        let servers = file["mcpServers"].as_object().unwrap();
-        assert_eq!(servers.keys().collect::<Vec<_>>(), ["clawg-dev"], "this profile's bridge alone");
-        let server = &servers["clawg-dev"];
-        assert_eq!(server["command"], "/opt/clawg/clawg");
-        assert_eq!(server["args"], json!(["mcp", "--profile", "dev", "--agent", "cursor-review"]));
-        assert_eq!(server["env"], json!({ "HOME": "/home/u", "USERPROFILE": "/home/u" }));
-
-        let test_env = [("CLAWG_TEST_HOME", OsString::from("/tmp/t")), ("CLAWG_TEST_EMBEDDER", OsString::from("fake"))];
-        let file: Value = serde_json::from_str(&mcp_file(&setup(exe, home, &allow, &test_env))).unwrap();
-        assert_eq!(
-            file["mcpServers"]["clawg-dev"]["env"],
-            json!({ "HOME": "/home/u", "USERPROFILE": "/home/u", "CLAWG_TEST_HOME": "/tmp/t", "CLAWG_TEST_EMBEDDER": "fake" })
-        );
-    }
-
-    #[test]
-    fn the_cursor_config_allows_only_reading() {
-        let file: Value = serde_json::from_str(&config_file("clawg", &["git diff".into(), " git log ".into()])).unwrap();
-        assert_eq!(
-            file["permissions"]["allow"],
-            json!([
-                "Mcp(clawg:search_memory)",
-                "Mcp(clawg:recall_context)",
-                "Mcp(clawg:read_memory)",
-                "Mcp(clawg:list_memories)",
-                "Mcp(clawg:search_project)",
-                "Mcp(clawg:memory_status)",
-                "Shell(git diff)",
-                "Shell(git log)"
-            ])
-        );
+    fn the_cursor_config_allows_no_memory_tool() {
+        let file: Value = serde_json::from_str(&config_file(&["git diff".into(), " git log ".into()])).unwrap();
+        assert_eq!(file["permissions"]["allow"], json!(["Shell(git diff)", "Shell(git log)"]));
         assert_eq!(file["permissions"]["deny"], json!(["Write(**)", "Shell(* --output*)"]));
-        assert!(READ_TOOLS.iter().all(|tool| crate::daemon::sessions::TOOLS.contains(tool)), "each is a tool of the bridge");
-        for writes in ["save_memory", "delete_memory", "restore_memory", "update_memory", "resolve_conflict", "answer_suggestion", "synthesize"] {
-            assert!(!READ_TOOLS.contains(&writes), "{writes} is not allowed");
-        }
     }
 
     #[test]

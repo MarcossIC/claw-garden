@@ -1091,8 +1091,10 @@ async fn a_review_runs_the_cursor_cli_and_records_its_session() {
     #[cfg(unix)]
     assert_eq!(mode_of(&review_home), 0o700);
     let mcp: Value = serde_json::from_str(&read_text(&review_home.join(".cursor").join("mcp.json"))).unwrap();
-    assert_eq!(mcp["mcpServers"]["clawg-dev"]["args"], json!(["mcp", "--profile", "dev", "--agent", "cursor-review"]));
-    assert_eq!(mcp["mcpServers"]["clawg-dev"]["env"]["CLAWG_TEST_EMBEDDER"], "fake", "a test build passes its stand-ins on");
+    assert_eq!(mcp, json!({ "mcpServers": {} }), "the reviewer is given no memory");
+    let config: Value = serde_json::from_str(&read_text(&review_home.join(".cursor").join("cli-config.json"))).unwrap();
+    let allowed = config["permissions"]["allow"].as_array().expect("allow");
+    assert!(allowed.iter().all(|rule| !rule.as_str().unwrap_or_default().starts_with("Mcp(")), "{config}");
 
     stop(&sandbox, &daemon).await;
     let report = sessions_report(&sandbox, &["--session", "rev-1"]);
