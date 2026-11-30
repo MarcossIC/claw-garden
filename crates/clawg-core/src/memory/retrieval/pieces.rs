@@ -700,6 +700,7 @@ mod tests {
         let texts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let plan = crate::memory::upkeep::maintenance::ReInferPlan::new(std::sync::Arc::new(Recorder(texts.clone())));
         crate::memory::upkeep::maintenance::reembed_all(&store, crate::memory::upkeep::maintenance::ReembedMode::ReInfer(plan)).await;
+        store.conn.clone().close().await.unwrap();
         let texts = texts.lock().unwrap();
         for p in pieces {
             assert!(texts.iter().any(|t| t == p), "{p} is re-embedded from its own text");

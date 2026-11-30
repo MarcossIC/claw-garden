@@ -1098,7 +1098,7 @@ mod tests {
         assert!(found.facts.expect("read beside the daemon").invariants.is_empty());
         assert_eq!(std::fs::read(live.path().join("memory.db")).unwrap(), db_before);
         assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
-        drop(store);
+        store.conn.clone().close().await.unwrap();
     }
 
     #[tokio::test]

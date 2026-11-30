@@ -744,7 +744,7 @@ mod tests {
         let found = scan(dir.path()).unwrap();
 
         assert_eq!(found.memories, vec![Flagged { id, kinds: vec![SecretKind::GithubToken], deleted: false }]);
-        drop(store);
+        store.conn.clone().close().await.unwrap();
     }
 
     const SECRET: &str = "the vault passphrase is zebra-quokka-7741";
