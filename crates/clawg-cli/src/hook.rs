@@ -98,7 +98,7 @@ const CLIENT_LIMIT: usize = 10_000;
 /// that did not load, the synthesis and review nudges and the suggestions.
 /// The context leaves them this room whether they come or not, since it is
 /// asked for before they are known.
-const LATE_LINES: usize = 1_250;
+const LATE_LINES: usize = 1_100;
 
 /// The bytes of the embedder's cause a session start repeats.
 const CAUSE_BYTES: usize = 200;
@@ -2472,7 +2472,7 @@ mod tests {
     fn a_start_with_only_the_language_line_asks_for_more_context() {
         for language in [Lang::Es, Lang::En] {
             let budget = context_budget(own(Some(language), None, None), false);
-            assert!(budget >= 8_450, "{language:?}: {budget} bytes of context");
+            assert!(budget >= 8_600, "{language:?}: {budget} bytes of context");
         }
     }
 
@@ -2498,13 +2498,17 @@ mod tests {
     #[test]
     fn the_late_lines_fit_their_reserve() {
         let failed = Health { embedder_error: Some("é".repeat(1_000)), ..health("failed") };
-        let suggestion = clawg_core::memory::registry::ListedSuggestion {
-            other_id: format!("{}-1a2b", "n".repeat(40)),
-            other_name: Some("ñ".repeat(80)),
+        let named = |name: String, id: String| clawg_core::memory::registry::ListedSuggestion {
+            other_id: id,
+            other_name: Some(name),
             reason: "folder_name".into(),
             created_at: 1,
         };
-        let late = Context { suggestions: vec![suggestion; 9], conclusions_to_review: 10_000, ..context("x", 10_000) };
+        let longest = named("ñ".repeat(255), format!("{}-1a2b", "n".repeat(255)));
+        let fitting = named("ñ".repeat(40), format!("{}-1a2b", "n".repeat(38)));
+        let mut suggestions = vec![fitting.clone(), fitting];
+        suggestions.extend(std::iter::repeat_n(longest, 10_000));
+        let late = Context { suggestions, conclusions_to_review: 10_000, ..context("x", 10_000) };
         for language in [Lang::Es, Lang::En] {
             let without = session_start_text(&context("x", 0), None, false, Some(language), None, None).unwrap().len();
             let with = session_start_text(&late, Some(&failed), false, Some(language), None, None).unwrap().len();

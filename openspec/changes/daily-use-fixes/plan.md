@@ -42,9 +42,10 @@ Fuera de alcance:
 
 Presupuesto del arranque (`crates/clawg-cli/src/hook.rs`):
 - H1. Dado el peor caso de cada línea que el hook suma (el de `what_the_hook_adds_stays_small`), cuando se arma el arranque, entonces el texto entero MUST ocupar como mucho 10.000 bytes en español y en inglés → `hook::tests::what_the_hook_adds_stays_small`, reescrito para medir el total y no `context_budget + with`.
-- H2. Dado un arranque que sólo suma la línea del idioma, entonces el contexto MUST pedirse con al menos 8.800 bytes → `hook::tests::a_start_with_only_the_language_line_asks_for_more_context`
+- H2. Dado un arranque que sólo suma la línea del idioma, entonces el contexto MUST pedirse con al menos 8.600 bytes → `hook::tests::a_start_with_only_the_language_line_asks_for_more_context` (era 8.800; corregido con aprobación el 2026-11-29, ver Registro)
 - H3. Dado un arranque con aviso de compactación, bloque viejo o reglas, entonces el contexto MUST pedirse con lo que esas líneas dejan, sin bajar del caso de H1 → `hook::tests::what_the_hook_knows_it_prints_comes_out_of_the_context`
-- H4. Dadas más de 3 sugerencias de proyecto, entonces el arranque MUST nombrar 3 y decir cuántas más hay → `hook::tests::a_start_names_three_suggestions_and_counts_the_rest`
+- H4. Dadas más de 2 sugerencias de proyecto, entonces el arranque MUST nombrar 2 y decir cuántas más hay, y una cuyo nombre e id pasan de 128 bytes MUST contarse sin nombrarse → `a_project_too_long_to_name_is_counted_with_the_rest` (`crates/clawg-cli/src/mcp/tools.rs`) (era 3; corregido con aprobación el 2026-11-29)
+- H4b. Dada una causa del modelo de cualquier largo, entonces el arranque MUST repetir como mucho 200 bytes de ella, cortados en el borde de un carácter → `hook::tests::a_cause_is_cut_at_a_characters_edge` y `the_late_lines_fit_their_reserve`
 - H5. `recall_context` sin presupuesto MUST seguir pidiendo 8.000 → el test que ya lo fija en `daemon/api/memories.rs`, sin tocarlo.
 
 Largo del resumen:
