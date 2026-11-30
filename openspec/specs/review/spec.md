@@ -4,7 +4,7 @@ Fuente de verdad del comportamiento actual de `clawg review`: el CLI de Cursor r
 
 **Origen:**
 - [cursor-review](../../changes/archive/2026-11-26-cursor-review/plan.md), archivado el 2026-11-26, sale en 0.96.0.
-- [review-memory](../../changes/review-memory/plan.md): la revisión a ciegas (RV2) y el informe guardado (RV5).
+- [review-memory](../../changes/archive/2026-11-30-review-memory/plan.md), archivado el 2026-11-30, sale en 0.98.0: la revisión a ciegas (RV2) y el informe guardado (RV5).
 
 ## Definiciones
 
