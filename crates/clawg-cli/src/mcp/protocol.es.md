@@ -145,7 +145,7 @@ Al final de una sesión larga, o antes de que se compacte el contexto, guarda un
 
 El resumen más nuevo del proyecto abre el contexto de la sesión siguiente,
 bajo LAST SESSION, pregunte lo que pregunte primero esa sesión; uno más
-largo llega recortado.
+largo puede llegar recortado.
 
 Las decisiones y las preferencias van también en sus propios saves: un
 resumen se desvanece rápido y nunca entra en un conflicto.
