@@ -1,0 +1,11 @@
+change: review-memory
+objective: "4"
+depends_on: []
+phase: apply
+artifacts:
+  exploration: skipped  # la medición de prod y el código que se toca van en el plan, bajo Problema
+  plan: done
+  apply: pending
+  verify: pending
+  archive: pending
+updated: 2026-11-30
