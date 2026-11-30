@@ -101,7 +101,7 @@ Sin cambiar:
 
 **Brazo B.** Elegido: cerrarlo sin cambio por su umbral, con la medición escrita. Alternativa: B1, `wake: false` en `user-prompt-submit` (un campo nuevo en `RegisterRequest`, `crates/clawg-cli/src/daemon/api/projects.rs:25-44`). Ahorra unas 6 cargas por día, y a cambio la primera búsqueda después de 10 minutos quietos paga de 0,5 a 2 s.
 
-**Reviews fuera del reporte.** Elegido: dejar afuera, por omisión, las sesiones del agente de `clawg review` (`DEFAULT_AGENT`, que pasa a `clawg-core`), con `--with-reviews` para sumarlas. Alternativas:
+**Reviews fuera del reporte.** Elegido: dejar afuera, por omisión, las sesiones del agente de `clawg review` (`DEFAULT_AGENT`, de `crates/clawg-cli/src/review.rs`), con `--with-reviews` para sumarlas. Alternativas:
 - Reconocerlas por tener modelo o veredicto: una revisión que murió antes de cerrar no tiene ninguno.
 - Reconocerlas por cliente: las de Cursor de trabajo también son `cursor`.
 
@@ -109,7 +109,7 @@ Límite conocido: una revisión corrida con otro `--agent` se suma.
 
 ## Datos y vuelta atrás
 
-`memory.db` no cambia. `metrics.db` gana un tipo de conteo, `summary_asked`, en `session_count.kind`, sin cambiar el esquema. Una versión anterior que lea un `kind` que no conoce tiene que saltearlo, y eso se verifica en el paso 5, antes de escribir el conteo. `hook-runs.jsonl` gana un campo `event` con valor por omisión y resultados nuevos: el `doctor` de una versión anterior saltea las líneas que no lee (`runs_are_read_back_and_a_line_that_is_not_a_run_is_skipped`, `hook_log.rs:216`). Para volver atrás se instala la versión anterior; ningún archivo hay que tocar a mano.
+`memory.db` no cambia de esquema, y un save sólo puede quedar con otro `source_session_id` cuando su agente no tiene sesión en su proyecto y sí una sin proyecto (paso 7), que ahora se olvida al cerrar. `metrics.db` gana un tipo de conteo, `summary_asked`, en `session_count.kind`, sin cambiar el esquema: una versión anterior lo saltea al leer (`a_count_of_a_kind_this_clawg_does_not_know_is_skipped`, `crates/clawg-core/src/metrics/store.rs`), y lo pierde de una fila que reescribe. Los renglones de `user-prompt-submit`, `stop` y `session-end` van a `hook-events.jsonl`, que una versión anterior no lee, así su `doctor` sigue listando sólo los inicios de `hook-runs.jsonl`. Para volver atrás se instala la versión anterior; ningún archivo hay que tocar a mano.
 
 ## Pasos
 
@@ -149,7 +149,25 @@ Después: la suite entera y los dos clippy sobre el último commit, la revisión
   - H11 ya pasaba antes del cambio: el daemon contaba una llamada sin proyecto en la sesión sin proyecto, y lo único que faltaba era que el hook la registrara. Queda como test que lo fija.
   - H12 y H13 están en `a_save_with_no_session_in_its_project_falls_to_the_session_without_one`, que también pide que nunca se tome la sesión de otro agente.
 
+- Primera ronda de revisión: `clawg review` no corrió, porque el CLI de Cursor contestó que el equipo llegó a su límite de uso hasta el 2026-12-01. En su lugar corrieron dos `change-reviewer` independientes, como pide el flujo sin el CLI de Cursor, y los dos dieron BLOCKED. Lo que se hizo con cada hallazgo está en Verificación.
+- H2 y H4 se corrigieron con la aprobación de la persona el 2026-11-29. H2 pide 8.600, lo que dio la reserva medida de nuevo (1.081 bytes, `LATE_LINES` 1.100) con la sugerencia larga contada en lugar de nombrada; H4 pide las dos que ya se nombraban.
+
 ## Verificación
+
+Comprobaciones de cierre sobre `30a16bc5` (primera ronda): `cargo test --workspace --no-fail-fast --target-dir target-test` salió con 0. Una corrida anterior falló una vez en `a_reader_waits_for_a_journal_its_writer_is_removing` (`crates/clawg-core/src/metrics/store.rs`, que este cambio no toca), con el error 32 de Windows; solo pasó 5 de 5, y la suite repetida pasó. `cargo clippy --workspace --all-targets --target-dir target-test -- -D warnings` y `cargo clippy -p clawg-cli --target-dir target-test -- -D warnings` salieron con 0 después de arreglar un `sliced_string_as_bytes` en un test.
+
+Primera ronda, hallazgos de los dos revisores y qué se hizo:
+- H2 y H4 no se cumplían como estaban escritos (los dos): corregidos con aprobación (Registro).
+- Una sesión cerrada se quedaba con los saves que caían en la sesión sin proyecto, y les abría una fila fantasma, porque el registro de sesiones nunca la olvidaba (los dos): `POST /v1/sessions/end` la olvida (`SessionRegistry::forget`), test `an_ended_session_takes_no_later_save`. Queda documentado el límite de dos sesiones del mismo agente a la vez, una con proyecto y otra sin.
+- El arranque podía pasar los 10.000 bytes con nombres de carpeta largos en las sugerencias (los dos): una sugerencia cuyo nombre e id pasan de 128 bytes se cuenta y no se nombra, y `the_late_lines_fit_their_reserve` usa nombres de 255 caracteres.
+- El registro de los hooks pasaba a guardar menos de un día de inicios (los dos): los otros hooks escriben en `hook-events.jsonl`, test `the_other_hooks_keep_a_record_of_their_own`.
+- El test del plazo del prompt dejaba 500 ms de margen y `stop` y `session-end` no tenían el suyo (los dos): el test pide menos que el plazo para los tres.
+- `docs/reference/commands.md` y `data-profiles.md` describían la conducta anterior (los dos), y también HR4 y R3 de la spec de hooks, la entrada de `/v1/sessions/summary` en `daemon.md` y tres comentarios de `hook.rs` (uno): corregidos.
+- `CAUSE_BYTES` estaba fuera del plan (los dos): entra como H4b.
+- `summary_asked` decía «filas» y «una vez por sesión» (los dos): ahora dice cuántas veces, una por sesión y vida del daemon.
+- H11 pasaba antes del cambio y H15 no probaba lo que dice (uno y los dos): `a_cursor_session_with_several_roots_is_counted_without_a_project` sigue la cadena entera hasta la llamada del puente, y `every_hook_but_the_tool_ones_leaves_its_line` pide el resultado de cada evento y que el texto del prompt no llegue a la línea. Que `folder` guarde el `cwd` es como ya lo hacía `session-start` (HR3).
+- «Uno más largo llega recortado» no es siempre cierto (uno): ahora dice «puede llegar».
+- Sin cambio: la carrera de dos renombres a la vez en `append_rolled` y que `fit_to_budget` pase el presupuesto cuando `workspace.md` sólo ya lo pasa son anteriores al cambio; `LIVE` en la subconsulta de `topic_versions` es correcto hoy.
 
 Pendiente en local, después de publicar:
 - Correr `clawg setup claude-code --profile prod` y `clawg setup cursor --profile prod`. El paso 3 cambia el texto del protocolo, así que cada bloque instalado queda viejo hasta reescribirlo, y cada arranque suma su aviso, de unos 290 bytes.
