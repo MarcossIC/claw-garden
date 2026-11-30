@@ -442,6 +442,18 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_section_gives_the_summary_a_length() {
+        for (language, heading, length) in
+            [(None, "Session summary", "at most 2,500 characters"), (Some(Lang::Es), "Resumen de sesión", "2.500 caracteres como mucho")]
+        {
+            for protocol in [text(language).into_owned(), lean(language), short(language)] {
+                let words = section(&protocol, heading).split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(words.contains(length), "{language:?}: {words}");
+            }
+        }
+    }
+
+    #[test]
     fn no_opening_waits_for_a_conflict_block_to_ask() {
         for language in LANGUAGES {
             let opening = opening(&text(language));

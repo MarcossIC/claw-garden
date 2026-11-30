@@ -1,11 +1,11 @@
-//! `clawg review`: the Cursor CLI reviews a change with this profile's
+//! `clawg review`: the Cursor CLI reviews a change blind to this profile's
 //! memory, and the run is recorded as a session of its own.
 //!
 //! The CLI runs with its home in `<data>/review/cursor`, whose `.cursor` this
-//! module writes on every run: an `mcp.json` that pins the bridge to the
-//! reviewer's agent and this profile, a `cli-config.json` that lets it read
-//! and run only the commands it is given, and a `hooks.json` with none, so
-//! the user's own Cursor setup neither runs nor changes. The prompt goes in
+//! module writes on every run: an `mcp.json` with no server, a
+//! `cli-config.json` that lets it read and run only the commands it is given,
+//! and a `hooks.json` with none, so the user's own Cursor setup neither runs
+//! nor changes. The prompt goes in
 //! on stdin, and the CLI's `stream-json` lines come back on stdout: the
 //! first names the session, which is registered before any tool is called,
 //! and the last carries the report and what it spent.
@@ -13,32 +13,31 @@
 //! Everything that decides is a pure function over text and paths; [`run`]
 //! is the only part that reads, writes or starts anything.
 
+mod picker;
 pub mod prefs;
+mod terminal;
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+use clawg_core::memory::save::MAX_CONTENT_BYTES;
 use clawg_core::metrics::sessions::Usage;
 use clawg_core::paths::Profile;
 use clawg_core::preferences::{self, Lang};
 use serde_json::{json, Value};
 
 use crate::cli::{ReviewOpts, SetReviewModel};
-use crate::client::{DaemonClient, EndedRun, ProcessSpawner, SessionEvent};
+use crate::client::{DaemonClient, EndedRun, ProcessSpawner, SaveArgs, SaveOutcome, SessionEvent};
 use crate::error::CliError;
 
-/// The agent id the reviewer reads memories as, unless told another.
+/// The agent id a review is recorded as, unless told another.
 pub const DEFAULT_AGENT: &str = "cursor-review";
 
 /// The commands a reviewer may run unless told others: enough to read the
 /// change and its history.
 pub const DEFAULT_ALLOW: [&str; 3] = ["git diff", "git log", "git show"];
-
-/// The bridge's tools the reviewer may call: those that read. It saves,
-/// changes and settles nothing; what it learns comes back in its report.
-pub const READ_TOOLS: [&str; 6] = ["search_memory", "recall_context", "read_memory", "list_memories", "search_project", "memory_status"];
 
 /// The client a review's session is recorded under.
 const CLIENT: &str = "cursor";
@@ -132,40 +131,10 @@ pub fn read_line(line: &str) -> Line {
     }
 }
 
-/// What the files of the reviewer's `.cursor` are made from.
-#[derive(Debug, Clone)]
-pub struct CursorSetup<'a> {
-    /// The profile's server name, as `mcp.json` lists it.
-    pub server: &'a str,
-    /// The clawg the bridge runs.
-    pub exe: &'a Path,
-    pub profile: Profile,
-    pub agent: &'a str,
-    /// The user's home, which the bridge gets back.
-    pub home: &'a Path,
-    pub allow: &'a [String],
-    /// The variables a test build is pointed with, passed on to the bridge.
-    pub test_env: &'a [(&'static str, OsString)],
-}
-
-/// The reviewer's `.cursor/mcp.json`: this profile's bridge alone, pinned
-/// to the reviewer's agent, with the user's home given back to it, since
-/// the CLI runs with another one.
-pub fn mcp_file(setup: &CursorSetup<'_>) -> String {
-    let home = setup.home.to_string_lossy();
-    let mut env = serde_json::Map::new();
-    env.insert("HOME".into(), json!(home));
-    env.insert("USERPROFILE".into(), json!(home));
-    for (var, value) in setup.test_env {
-        env.insert((*var).into(), json!(value.to_string_lossy()));
-    }
-    let server = json!({
-        "type": "stdio",
-        "command": setup.exe.to_string_lossy(),
-        "args": ["mcp", "--profile", setup.profile.as_str(), "--agent", setup.agent],
-        "env": env,
-    });
-    pretty(&json!({ "mcpServers": { setup.server: server } }))
+/// The reviewer's `.cursor/mcp.json`: no server. The review is blind to the
+/// memory, which holds the reasoning of the sessions that wrote the change.
+pub fn mcp_file() -> String {
+    pretty(&json!({ "mcpServers": {} }))
 }
 
 /// What the reviewer may never do, whatever it is allowed: write a file,
@@ -173,12 +142,11 @@ pub fn mcp_file(setup: &CursorSetup<'_>) -> String {
 /// `git show` take to truncate and write the file it names.
 pub const DENY: [&str; 2] = ["Write(**)", "Shell(* --output*)"];
 
-/// The reviewer's `.cursor/cli-config.json`: the bridge's tools that read,
-/// the commands it was allowed, and [`DENY`].
-pub fn config_file(server: &str, allow: &[String]) -> String {
-    let tools = READ_TOOLS.iter().map(|tool| format!("Mcp({server}:{tool})"));
-    let commands = allow.iter().map(|command| format!("Shell({})", command.trim()));
-    let allowed: Vec<String> = tools.chain(commands).collect();
+/// The reviewer's `.cursor/cli-config.json`: the commands it was allowed,
+/// no MCP tool (a server the reviewed repository registers is refused), and
+/// [`DENY`].
+pub fn config_file(allow: &[String]) -> String {
+    let allowed: Vec<String> = allow.iter().map(|command| format!("Shell({})", command.trim())).collect();
     pretty(&json!({ "version": 1, "permissions": { "allow": allowed, "deny": DENY } }))
 }
 
@@ -242,17 +210,113 @@ pub fn missing_cursor(lang: Lang) -> String {
 }
 
 /// The line after a report: what to quote of the session for the next round.
-pub fn summary_line(lang: Lang, session_id: &str, model: &str, verdict: &str, seconds: u64, usage: &Usage) -> String {
+pub fn summary_line(
+    lang: Lang,
+    session_id: &str,
+    model: &str,
+    verdict: &str,
+    seconds: u64,
+    usage: &Usage,
+    saved: Option<i64>,
+) -> String {
     let verdict = verdict.to_ascii_uppercase();
     match lang {
+        Lang::En => {
+            let memory = saved.map_or_else(|| "memory not saved".to_string(), |id| format!("memory #{id}"));
+            format!(
+                "clawg review: session {session_id} · model {model} · verdict {verdict} · {seconds} s · tokens {} in, {} out, {} cache read · {memory} · next round: --resume {session_id}",
+                usage.input, usage.output, usage.cache_read
+            )
+        }
+        Lang::Es => {
+            let memory = saved.map_or_else(|| "memoria sin guardar".to_string(), |id| format!("memoria #{id}"));
+            format!(
+                "clawg review: sesión {session_id} · modelo {model} · veredicto {verdict} · {seconds} s · tokens {} de entrada, {} de salida, {} de caché · {memory} · próxima ronda: --resume {session_id}",
+                usage.input, usage.output, usage.cache_read
+            )
+        }
+    }
+}
+
+/// The importance of a saved report: below the default, so an unverified
+/// finding never outranks what a session confirmed.
+const REPORT_IMPORTANCE: f64 = 3.0;
+
+/// What a review that ran gives the memory it leaves.
+#[derive(Debug, Clone, Copy)]
+pub struct Reviewed<'a> {
+    pub session_id: &'a str,
+    pub model: &'a str,
+    pub verdict: &'a str,
+    /// What the review was asked to look at.
+    pub message: &'a str,
+    pub report: &'a str,
+}
+
+/// The memory a review leaves in its project: a first line that names it
+/// as unverified findings, the warning that each is a suspicion, what was
+/// reviewed and the report, cut to fit a save. A finding stays a suspicion
+/// until whoever launched the review checks it, and some turn out false, so
+/// the memory never reads as a confirmed bug.
+pub fn report_memory(lang: Lang, reviewed: &Reviewed<'_>) -> String {
+    let (message, report) = (reviewed.message.trim(), reviewed.report.trim());
+    let room = MAX_CONTENT_BYTES - compose(lang, reviewed, "", "").len();
+    if message.len() + report.len() <= room {
+        return compose(lang, reviewed, message, report);
+    }
+    // The findings are what the memory is for: what was reviewed keeps at
+    // most a quarter of the room, unless the report leaves it more.
+    let message = fit(message, room.saturating_sub(report.len()).max(room / 4), message_cut_note(lang));
+    let report = fit(report, room - message.len(), cut_note(lang));
+    compose(lang, reviewed, &message, &report)
+}
+
+/// `text`, or as much of it as fits in `room` bytes with `note` after it,
+/// cut at a character's edge.
+fn fit(text: &str, room: usize, note: &str) -> String {
+    if text.len() <= room {
+        return text.to_string();
+    }
+    let mut end = room.saturating_sub(note.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{note}", &text[..end])
+}
+
+/// The text of [`report_memory`] around `message` and `report`.
+fn compose(lang: Lang, reviewed: &Reviewed<'_>, message: &str, report: &str) -> String {
+    let Reviewed { session_id, model, .. } = *reviewed;
+    let verdict = reviewed.verdict.to_ascii_uppercase();
+    match lang {
         Lang::En => format!(
-            "clawg review: session {session_id} · model {model} · verdict {verdict} · {seconds} s · tokens {} in, {} out, {} cache read · next round: --resume {session_id}",
-            usage.input, usage.output, usage.cache_read
+            "Unverified findings of a clawg review: verdict {verdict}, model {model}, session {session_id}\n\n\
+             A reviewer that did not read the memory reported them. Each finding is a suspicion until it is checked \
+             against the code; whoever launched the review decides which to fix.\n\n\
+             What was reviewed:\n{message}\n\nReport:\n{report}"
         ),
         Lang::Es => format!(
-            "clawg review: sesión {session_id} · modelo {model} · veredicto {verdict} · {seconds} s · tokens {} de entrada, {} de salida, {} de caché · próxima ronda: --resume {session_id}",
-            usage.input, usage.output, usage.cache_read
+            "Hallazgos sin verificar de una revisión de clawg review: veredicto {verdict}, modelo {model}, sesión {session_id}\n\n\
+             Los reportó un revisor que no leyó la memoria. Cada hallazgo es una sospecha hasta comprobarlo contra el \
+             código; quien lanzó la revisión decide cuáles arreglar.\n\n\
+             Qué se revisó:\n{message}\n\nInforme:\n{report}"
         ),
+    }
+}
+
+/// What ends a report cut to fit a save.
+fn cut_note(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "\n\n[the report was cut to fit a memory]",
+        Lang::Es => "\n\n[el informe se cortó para entrar en una memoria]",
+    }
+}
+
+/// What ends a message cut to fit a save.
+fn message_cut_note(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "\n\n[what was reviewed was cut to fit a memory]",
+        Lang::Es => "\n\n[lo que se revisó se cortó para entrar en una memoria]",
     }
 }
 
@@ -289,7 +353,6 @@ pub async fn run(opts: ReviewOpts, profile: Profile, base_dir: &Path) -> Result<
     let chosen = prefs::load(base_dir).map_err(|e| CliError::Failed(e.to_string()))?;
     let instructions = std::fs::read_to_string(&opts.instructions)?;
     let cursor = cursor_cli(opts.cursor.as_deref()).ok_or_else(|| CliError::Failed(missing_cursor(lang)))?;
-    let home = clawg_core::paths::home_dir().ok_or(clawg_core::paths::PathsError::NoHome)?;
     let workspace = std::env::current_dir()?;
 
     let spawner = ProcessSpawner { base_dir: base_dir.to_path_buf() };
@@ -301,13 +364,8 @@ pub async fn run(opts: ReviewOpts, profile: Profile, base_dir: &Path) -> Result<
     let dot_cursor = review_home.join(".cursor");
     clawg_core::private_dir::ensure_private_dir(&review_home)?;
     clawg_core::private_dir::ensure_private_dir(&dot_cursor)?;
-    let exe = crate::setup::current_exe()?;
-    let server = profile.mcp_server_name();
-    let test_env = clawg_core::paths::test_env();
-    let setup =
-        CursorSetup { server, exe: &exe, profile, agent: &opts.agent, home: &home, allow: &opts.allow, test_env: &test_env };
-    std::fs::write(dot_cursor.join("mcp.json"), mcp_file(&setup))?;
-    std::fs::write(dot_cursor.join("cli-config.json"), config_file(server, &opts.allow))?;
+    std::fs::write(dot_cursor.join("mcp.json"), mcp_file())?;
+    std::fs::write(dot_cursor.join("cli-config.json"), config_file(&opts.allow))?;
     std::fs::write(dot_cursor.join("hooks.json"), hooks_file())?;
 
     let started = std::time::Instant::now();
@@ -337,18 +395,82 @@ pub async fn run(opts: ReviewOpts, profile: Profile, base_dir: &Path) -> Result<
     let outcome = ran.outcome.unwrap_or_else(|| Outcome { is_error: true, ..Outcome::default() });
     let completed = ran.succeeded && !outcome.is_error;
     let said = verdict(&outcome.report);
+    // Saved before the session closes, so the daemon ties the memory to it.
+    let saved = if completed && !outcome.report.trim().is_empty() {
+        let reviewed = Reviewed { session_id: &session_id, model: &model, verdict: said, message: &message, report: &outcome.report };
+        save_report(&client, &opts.agent, project.as_deref(), lang, &reviewed).await
+    } else {
+        None
+    };
     let ended = EndedRun { usage: outcome.usage, model: &model, verdict: said };
     if let Err(e) = client.end_session_with(&session_id, if completed { "completed" } else { "error" }, &ended).await {
         log::warn!("the review's session could not be closed in the daemon: {e}");
     }
     println!("{}", outcome.report.trim_end());
     println!();
-    println!("{}", summary_line(lang, &session_id, &model, said, seconds, &outcome.usage));
+    println!("{}", summary_line(lang, &session_id, &model, said, seconds, &outcome.usage, saved));
     if !completed {
         eprint!("{}", ran.stderr);
         return Ok(ExitCode::from(EXIT_FAILURE));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Saves the review's report in `project` as `agent`, and gives the id of
+/// its first piece. A review without a project saves nothing: a memory of no
+/// project would reach every project. A failure is said on stderr, and the
+/// review still ends as it ran.
+async fn save_report(
+    client: &DaemonClient,
+    agent: &str,
+    project: Option<&str>,
+    lang: Lang,
+    reviewed: &Reviewed<'_>,
+) -> Option<i64> {
+    let why = match project {
+        None => match lang {
+            Lang::En => "the daemon gave this folder no project".to_string(),
+            Lang::Es => "el daemon no le dio un proyecto a esta carpeta".to_string(),
+        },
+        Some(project) => {
+            let args = SaveArgs {
+                content: report_memory(lang, reviewed),
+                agent_id: agent.to_string(),
+                project_id: Some(project.to_string()),
+                memory_type: Some("semantic_fact".into()),
+                importance: Some(REPORT_IMPORTANCE),
+                derived_from: Vec::new(),
+                topic_key: None,
+                user_stated: false,
+            };
+            match client.save(args).await {
+                Ok(SaveOutcome::Saved { memories, .. } | SaveOutcome::Queued { memories, .. }) if !memories.is_empty() => {
+                    return memories.first().map(|m| m.id);
+                }
+                Ok(SaveOutcome::Queued { reason, operation_id, .. }) => {
+                    let reason = reason.unwrap_or_default();
+                    let operation = operation_id.unwrap_or_default();
+                    match lang {
+                        Lang::En => format!("the daemon queued it ({reason}, operation {operation})"),
+                        Lang::Es => format!("el daemon lo dejó en cola ({reason}, operación {operation})"),
+                    }
+                }
+                Ok(SaveOutcome::Saved { .. }) => match lang {
+                    Lang::En => "the daemon stored nothing".to_string(),
+                    Lang::Es => "el daemon no guardó nada".to_string(),
+                },
+                Err(e) => e.to_string(),
+            }
+        }
+    };
+    eprintln!(
+        "clawg: {}: {why}",
+        match lang {
+            Lang::En => "the report was not saved",
+            Lang::Es => "el informe no se guardó",
+        }
+    );
+    None
 }
 
 /// The Cursor CLI: `explicit`, or where its installer puts it.
@@ -380,6 +502,63 @@ fn list_models(cursor: Option<&Path>, lang: Lang) -> Result<Vec<prefs::ListedMod
     Ok(list)
 }
 
+/// How a model is asked for when none was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// With the picker, which reads keys and draws on the terminal.
+    Keys,
+    /// By its number or its id, read as a line: what is shown goes somewhere
+    /// the picker cannot draw on.
+    Typed,
+    /// Not at all: nobody is there to answer.
+    Nobody,
+}
+
+fn how_to_ask(stdin_is_terminal: bool, stdout_is_terminal: bool) -> Ask {
+    match (stdin_is_terminal, stdout_is_terminal) {
+        (false, _) => Ask::Nobody,
+        (true, true) => Ask::Keys,
+        (true, false) => Ask::Typed,
+    }
+}
+
+/// The picker over this process's terminal; `None` when the terminal cannot
+/// be read key by key. The terminal is as it was when this returns.
+fn pick_with_keys(list: &[prefs::ListedModel], in_use: &str, lang: Lang) -> Option<std::io::Result<picker::Outcome>> {
+    let mut terminal = terminal::RawTerminal::enter()?;
+    Some(picker::run(&mut picker::Picker::new(list, in_use), lang, &mut terminal))
+}
+
+/// What a finished picker leaves: the model to keep, or what to say of a
+/// choice that was not made.
+fn picked(outcome: picker::Outcome, lang: Lang) -> Result<String, String> {
+    match outcome {
+        picker::Outcome::Chosen(model) => Ok(model),
+        picker::Outcome::Open | picker::Outcome::Cancelled => Err(prefs::says(lang, &prefs::Said::NotChosen)),
+    }
+}
+
+/// Ends a choice and returns what to say of it. A model is kept in
+/// `review.json`, for `project` or for the profile; a choice that was not
+/// made is no failure, and leaves the file as it is.
+fn conclude(choice: Result<String, String>, base_dir: &Path, lang: Lang, project: Option<&str>) -> Result<String, CliError> {
+    let model = match choice {
+        Ok(model) => model,
+        Err(not_chosen) => return Ok(not_chosen),
+    };
+    // Read again: the list or a person at the terminal may have taken a
+    // while, and another choice saved meanwhile is kept.
+    let mut chosen = prefs::load(base_dir).map_err(|e| CliError::Failed(prefs::says(lang, &prefs::Said::Unchanged { why: &e.to_string() })))?;
+    match project {
+        Some(project) => {
+            chosen.projects.insert(project.to_string(), model.clone());
+        }
+        None => chosen.model = Some(model.clone()),
+    }
+    prefs::save(base_dir, &chosen).map_err(|e| CliError::Failed(e.to_string()))?;
+    Ok(prefs::says(lang, &prefs::Said::Set { model: &model, project: project.is_some() }))
+}
+
 /// The project id the daemon gives this folder, starting the daemon if it is
 /// not running.
 async fn folder_project(profile: Profile, base_dir: &Path) -> Result<Option<String>, CliError> {
@@ -402,7 +581,7 @@ pub async fn set_model(opts: SetReviewModel, profile: Profile, base_dir: &Path) 
         false => None,
     };
     let listed = list_models(cursor_cli(opts.cursor.as_deref()).as_deref(), lang);
-    let model = match &opts.model {
+    let choice = match &opts.model {
         Some(raw) => {
             let model = prefs::model_id(raw).ok_or_else(|| CliError::Failed(say(prefs::Said::NotAModel { raw })))?;
             match &listed {
@@ -412,7 +591,7 @@ pub async fn set_model(opts: SetReviewModel, profile: Profile, base_dir: &Path) 
                 Ok(_) => {}
                 Err(why) => eprintln!("clawg: {}", say(prefs::Said::ListUnread { why })),
             }
-            model
+            Ok(model)
         }
         None => {
             let Ok(list) = &listed else {
@@ -423,32 +602,33 @@ pub async fn set_model(opts: SetReviewModel, profile: Profile, base_dir: &Path) 
                 return Ok(ExitCode::from(EXIT_USAGE));
             };
             let in_use = prefs::resolve(None, &chosen, project.as_deref());
-            println!("{}", say(prefs::Said::ListHeader));
-            println!("{}", prefs::numbered(list, &in_use));
             let stdin = std::io::stdin();
-            if !stdin.is_terminal() {
-                eprintln!("clawg: {}", say(prefs::Said::NeedsModel));
-                return Ok(ExitCode::from(EXIT_USAGE));
+            let ask = how_to_ask(stdin.is_terminal(), std::io::stdout().is_terminal());
+            let with_keys = match ask {
+                Ask::Keys => pick_with_keys(list, &in_use, lang),
+                Ask::Typed | Ask::Nobody => None,
+            };
+            match with_keys {
+                Some(outcome) => picked(outcome?, lang),
+                // No picker: the whole list, and its number or id typed.
+                None => {
+                    println!("{}", say(prefs::Said::ListHeader));
+                    println!("{}", prefs::numbered(list, &in_use));
+                    if ask == Ask::Nobody {
+                        eprintln!("clawg: {}", say(prefs::Said::NeedsModel));
+                        return Ok(ExitCode::from(EXIT_USAGE));
+                    }
+                    print!("{}", say(prefs::Said::Prompt));
+                    std::io::stdout().flush()?;
+                    let mut answer = String::new();
+                    stdin.lock().read_line(&mut answer)?;
+                    let answer = answer.trim();
+                    Ok(prefs::choose(answer, list).ok_or_else(|| CliError::Failed(say(prefs::Said::NotInList { model: answer })))?)
+                }
             }
-            print!("{}", say(prefs::Said::Prompt));
-            std::io::stdout().flush()?;
-            let mut answer = String::new();
-            stdin.lock().read_line(&mut answer)?;
-            let answer = answer.trim();
-            prefs::choose(answer, list).ok_or_else(|| CliError::Failed(say(prefs::Said::NotInList { model: answer })))?
         }
     };
-    // Read again: the list or a person at the terminal may have taken a
-    // while, and another choice saved meanwhile is kept.
-    let mut chosen = prefs::load(base_dir).map_err(|e| CliError::Failed(prefs::says(lang, &prefs::Said::Unchanged { why: &e.to_string() })))?;
-    match &project {
-        Some(project) => {
-            chosen.projects.insert(project.clone(), model.clone());
-        }
-        None => chosen.model = Some(model.clone()),
-    }
-    prefs::save(base_dir, &chosen).map_err(|e| CliError::Failed(e.to_string()))?;
-    println!("{}", say(prefs::Said::Set { model: &model, project: project.is_some() }));
+    println!("{}", conclude(choice, base_dir, lang, project.as_deref())?);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -530,6 +710,128 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_picker_needs_both_ends_on_a_terminal() {
+        assert_eq!(how_to_ask(true, true), Ask::Keys);
+        assert_eq!(how_to_ask(true, false), Ask::Typed, "a person answers, but the screen is not theirs to draw on");
+        assert_eq!(how_to_ask(false, true), Ask::Nobody);
+        assert_eq!(how_to_ask(false, false), Ask::Nobody);
+    }
+
+    #[test]
+    fn a_cancelled_choice_says_nothing_changed() {
+        assert_eq!(picked(picker::Outcome::Chosen("gpt-5.6-sol-high".into()), Lang::Es), Ok("gpt-5.6-sol-high".to_string()));
+        let es = picked(picker::Outcome::Cancelled, Lang::Es).unwrap_err();
+        assert!(es.contains("no se cambió nada"), "{es}");
+        let en = picked(picker::Outcome::Cancelled, Lang::En).unwrap_err();
+        assert!(en.contains("nothing was changed"), "{en}");
+        assert_eq!(picked(picker::Outcome::Open, Lang::En), Err(en.clone()), "a picker that ended without a choice chose none");
+
+        // It is no failure, and `review.json` is left as it was: absent, or
+        // byte for byte what it held.
+        let dir = tempfile::tempdir().unwrap();
+        let cancelled = || picked(picker::Outcome::Cancelled, Lang::En);
+        assert_eq!(conclude(cancelled(), dir.path(), Lang::En, None).unwrap(), en);
+        assert!(!prefs::file_in(dir.path()).exists(), "nothing was written");
+        let hand_written = "{\"version\":1,\n \"model\":\"gemini-3.8-flash-low\"}";
+        std::fs::write(prefs::file_in(dir.path()), hand_written).unwrap();
+        assert_eq!(conclude(cancelled(), dir.path(), Lang::En, Some("repo-7142")).unwrap(), en);
+        assert_eq!(std::fs::read_to_string(prefs::file_in(dir.path())).unwrap(), hand_written);
+    }
+
+    #[test]
+    fn a_chosen_model_is_kept_for_the_profile_or_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = conclude(Ok("gpt-5.6-sol-high".into()), dir.path(), Lang::En, None).unwrap();
+        assert!(said.starts_with("Review model: gpt-5.6-sol-high."), "{said}");
+        let said = conclude(Ok("gemini-3.8-flash-low".into()), dir.path(), Lang::Es, Some("repo-7142")).unwrap();
+        assert!(said.contains("proyecto de esta carpeta: gemini-3.8-flash-low"), "{said}");
+        let kept = prefs::load(dir.path()).unwrap();
+        assert_eq!(kept.model.as_deref(), Some("gpt-5.6-sol-high"), "the project's choice leaves the profile's");
+        assert_eq!(kept.projects.get("repo-7142").map(String::as_str), Some("gemini-3.8-flash-low"));
+
+        std::fs::write(prefs::file_in(dir.path()), "{ broken").unwrap();
+        let refused = conclude(Ok("auto".into()), dir.path(), Lang::En, None).unwrap_err();
+        assert!(refused.to_string().ends_with("nothing was changed"), "{refused}");
+        assert_eq!(std::fs::read_to_string(prefs::file_in(dir.path())).unwrap(), "{ broken");
+    }
+
+    fn reviewed<'a>(message: &'a str, report: &'a str) -> Reviewed<'a> {
+        Reviewed { session_id: "rev-1", model: "grok-4.7-high", verdict: "warnings", message, report }
+    }
+
+    #[test]
+    fn the_saved_report_opens_with_what_it_is() {
+        let text = report_memory(Lang::En, &reviewed("Range: a..b", "Findings: one.\nWARNINGS"));
+        assert_eq!(
+            text.lines().next(),
+            Some("Unverified findings of a clawg review: verdict WARNINGS, model grok-4.7-high, session rev-1")
+        );
+    }
+
+    #[test]
+    fn the_saved_report_says_its_findings_are_unverified() {
+        let text = report_memory(Lang::En, &reviewed("Range: a..b", "Findings: one.\nWARNINGS"));
+        let (unverified, message, report) =
+            (text.find("suspicion until it is checked against the code"), text.find("Range: a..b"), text.find("Findings: one.\nWARNINGS"));
+        assert!(unverified.is_some() && message.is_some() && report.is_some(), "{text}");
+        assert!(unverified < message && message < report, "the warning, what was reviewed, then the report: {text}");
+    }
+
+    #[test]
+    fn the_saved_report_speaks_the_profiles_language() {
+        let text = report_memory(Lang::Es, &reviewed("Rango: a..b", "Hallazgos: uno.\nWARNINGS"));
+        assert_eq!(
+            text.lines().next(),
+            Some("Hallazgos sin verificar de una revisión de clawg review: veredicto WARNINGS, modelo grok-4.7-high, sesión rev-1")
+        );
+        assert!(text.contains("sospecha hasta comprobarlo contra el código"), "{text}");
+    }
+
+    #[test]
+    fn a_long_report_is_cut_to_fit_a_save() {
+        let report = "é".repeat(MAX_CONTENT_BYTES);
+        for lang in [Lang::En, Lang::Es] {
+            let text = report_memory(lang, &reviewed("Range: a..b", &report));
+            assert!(text.len() <= MAX_CONTENT_BYTES, "{}", text.len());
+            assert!(text.len() > MAX_CONTENT_BYTES - 200, "only what does not fit is cut: {}", text.len());
+            assert!(text.ends_with(cut_note(lang)), "{lang:?}");
+        }
+        let short = report_memory(Lang::En, &reviewed("Range: a..b", "WARNINGS"));
+        assert!(!short.contains(cut_note(Lang::En)), "{short}");
+    }
+
+    #[test]
+    fn a_long_message_leaves_room_for_the_report() {
+        let message = "é".repeat(MAX_CONTENT_BYTES);
+        for (lang, warning) in [(Lang::En, "suspicion until it is checked"), (Lang::Es, "sospecha hasta comprobarlo")] {
+            let text = report_memory(lang, &reviewed(&message, "Findings: one.\nWARNINGS"));
+            assert!(text.len() <= MAX_CONTENT_BYTES, "{}", text.len());
+            assert!(text.contains(warning), "{lang:?}");
+            assert!(text.contains(message_cut_note(lang)), "{lang:?}");
+            assert!(text.ends_with("Findings: one.\nWARNINGS"), "the whole report is kept: {lang:?}");
+
+            let both = report_memory(lang, &reviewed(&message, &message));
+            assert!(both.len() <= MAX_CONTENT_BYTES, "{}", both.len());
+            let report_starts = both.find(message_cut_note(lang)).unwrap();
+            assert!(both.len() - report_starts > MAX_CONTENT_BYTES / 2, "the report keeps most of the room: {lang:?}");
+            assert!(both.ends_with(cut_note(lang)), "{lang:?}");
+        }
+    }
+
+    #[test]
+    fn the_summary_line_names_the_saved_memory() {
+        let usage = Usage::default();
+        let en = summary_line(Lang::En, "rev-1", "m", "clean", 3, &usage, Some(42));
+        assert!(en.contains(" · memory #42 · next round: --resume rev-1"), "{en}");
+        let en = summary_line(Lang::En, "rev-1", "m", "clean", 3, &usage, None);
+        assert!(en.contains(" · memory not saved · next round: --resume rev-1"), "{en}");
+        let es = summary_line(Lang::Es, "rev-1", "m", "clean", 3, &usage, Some(42));
+        assert!(es.contains(" · memoria #42 · próxima ronda: --resume rev-1"), "{es}");
+        let es = summary_line(Lang::Es, "rev-1", "m", "clean", 3, &usage, None);
+        assert!(es.contains(" · memoria sin guardar · próxima ronda: --resume rev-1"), "{es}");
+    }
+
+    #[test]
     fn the_prompt_is_the_instructions_without_frontmatter_and_the_message() {
         let agent = "---\nname: change-reviewer\ntools: Read\n---\n\nYou review a change.\n";
         assert_eq!(prompt(agent, "Plan: p.md\nRange: a..b\n"), "You review a change.\n\nPlan: p.md\nRange: a..b");
@@ -592,51 +894,17 @@ mod tests {
         }
     }
 
-    fn setup<'a>(exe: &'a Path, home: &'a Path, allow: &'a [String], test_env: &'a [(&'static str, OsString)]) -> CursorSetup<'a> {
-        CursorSetup { server: "clawg-dev", exe, profile: Profile::Dev, agent: "cursor-review", home, allow, test_env }
+    #[test]
+    fn the_cursor_mcp_file_has_no_server() {
+        let file: Value = serde_json::from_str(&mcp_file()).unwrap();
+        assert_eq!(file, json!({ "mcpServers": {} }), "the reviewer reads no memory");
     }
 
     #[test]
-    fn the_cursor_mcp_file_pins_the_bridge() {
-        let (exe, home) = (Path::new("/opt/clawg/clawg"), Path::new("/home/u"));
-        let allow = DEFAULT_ALLOW.map(String::from);
-        let file: Value = serde_json::from_str(&mcp_file(&setup(exe, home, &allow, &[]))).unwrap();
-        let servers = file["mcpServers"].as_object().unwrap();
-        assert_eq!(servers.keys().collect::<Vec<_>>(), ["clawg-dev"], "this profile's bridge alone");
-        let server = &servers["clawg-dev"];
-        assert_eq!(server["command"], "/opt/clawg/clawg");
-        assert_eq!(server["args"], json!(["mcp", "--profile", "dev", "--agent", "cursor-review"]));
-        assert_eq!(server["env"], json!({ "HOME": "/home/u", "USERPROFILE": "/home/u" }));
-
-        let test_env = [("CLAWG_TEST_HOME", OsString::from("/tmp/t")), ("CLAWG_TEST_EMBEDDER", OsString::from("fake"))];
-        let file: Value = serde_json::from_str(&mcp_file(&setup(exe, home, &allow, &test_env))).unwrap();
-        assert_eq!(
-            file["mcpServers"]["clawg-dev"]["env"],
-            json!({ "HOME": "/home/u", "USERPROFILE": "/home/u", "CLAWG_TEST_HOME": "/tmp/t", "CLAWG_TEST_EMBEDDER": "fake" })
-        );
-    }
-
-    #[test]
-    fn the_cursor_config_allows_only_reading() {
-        let file: Value = serde_json::from_str(&config_file("clawg", &["git diff".into(), " git log ".into()])).unwrap();
-        assert_eq!(
-            file["permissions"]["allow"],
-            json!([
-                "Mcp(clawg:search_memory)",
-                "Mcp(clawg:recall_context)",
-                "Mcp(clawg:read_memory)",
-                "Mcp(clawg:list_memories)",
-                "Mcp(clawg:search_project)",
-                "Mcp(clawg:memory_status)",
-                "Shell(git diff)",
-                "Shell(git log)"
-            ])
-        );
+    fn the_cursor_config_allows_no_memory_tool() {
+        let file: Value = serde_json::from_str(&config_file(&["git diff".into(), " git log ".into()])).unwrap();
+        assert_eq!(file["permissions"]["allow"], json!(["Shell(git diff)", "Shell(git log)"]));
         assert_eq!(file["permissions"]["deny"], json!(["Write(**)", "Shell(* --output*)"]));
-        assert!(READ_TOOLS.iter().all(|tool| crate::daemon::sessions::TOOLS.contains(tool)), "each is a tool of the bridge");
-        for writes in ["save_memory", "delete_memory", "restore_memory", "update_memory", "resolve_conflict", "answer_suggestion", "synthesize"] {
-            assert!(!READ_TOOLS.contains(&writes), "{writes} is not allowed");
-        }
     }
 
     #[test]

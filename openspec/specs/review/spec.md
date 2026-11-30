@@ -1,9 +1,10 @@
 # review — Especificación
 
-Fuente de verdad del comportamiento actual de `clawg review`: el CLI de Cursor revisa un cambio con la memoria del perfil, puede leer pero no escribir, y la corrida queda registrada como una sesión (`crates/clawg-cli/src/review.rs`). Quien la lanza, el orquestador, lee el informe y decide qué hacer con él.
+Fuente de verdad del comportamiento actual de `clawg review`: el CLI de Cursor revisa un cambio a ciegas, sin la memoria del perfil, y lee el código con una configuración que le niega la herramienta `Write`. Eso no hace de la revisión una de sólo lectura: un comando de `--allow` puede escribir por otro camino, y los hooks del repo revisado corren (ver Límites conocidos). La corrida queda registrada como una sesión, y el informe de una revisión `completed` queda guardado como una memoria de hallazgos sin verificar cuando la carpeta tiene un proyecto y el guardado sale bien (RV5) (`crates/clawg-cli/src/review.rs`). Quien la lanza, el orquestador, lee el informe y decide qué hacer con él.
 
 **Origen:**
 - [cursor-review](../../changes/archive/2026-11-26-cursor-review/plan.md), archivado el 2026-11-26, sale en 0.96.0.
+- [review-memory](../../changes/archive/2026-11-30-review-memory/plan.md), archivado el 2026-11-30, sale en 0.98.0: la revisión a ciegas (RV2) y el informe guardado (RV5).
 
 ## Definiciones
 
@@ -25,20 +26,20 @@ El prompt MUST ser el texto de `FILE` sin el frontmatter de su principio (`---` 
 
 Antes de lanzar el CLI, `clawg review` MUST crear la carpeta del revisor y su `.cursor/` como directorios privados (`ensure_private_dir`), y escribir:
 
-- `mcp.json`, con sólo el servidor del perfil (`clawg` o `clawg-dev`). Corre este clawg como `mcp --profile P --agent NAME`, con `env` `HOME` y `USERPROFILE` en el home del usuario. Un build con la feature `testing` también le pasa `CLAWG_TEST_HOME` y `CLAWG_TEST_EMBEDDER` cuando están puestas (`clawg_core::paths::test_env`).
+- `mcp.json`, sin ningún servidor (`{"mcpServers": {}}`). La revisión es a ciegas: la memoria guarda el razonamiento de las sesiones que escribieron el cambio.
 - `cli-config.json`, que:
-  - permite `Mcp(<servidor>:<herramienta>)` sólo para las herramientas que leen (`search_memory`, `recall_context`, `read_memory`, `list_memories`, `search_project`, `memory_status`);
+  - no permite ninguna herramienta MCP, así que también se rechaza un servidor que registre el repo revisado;
   - permite un `Shell(<comando>)` por cada `--allow`;
   - niega `Write(**)` y `Shell(* --output*)`: con `--output=<archivo>`, en cualquier lugar del comando, `git diff`, `git log` y `git show` truncan y escriben el archivo que nombra.
 - `hooks.json`, con `"version": 1` y ningún hook.
 
-**Tests:** `the_cursor_mcp_file_pins_the_bridge`, `the_cursor_config_allows_only_reading`, `the_cursor_hooks_file_has_no_hook` en `review.rs`; `a_review_runs_the_cursor_cli_and_records_its_session` en `binary.rs`.
+**Tests:** `the_cursor_mcp_file_has_no_server`, `the_cursor_config_allows_no_memory_tool`, `the_cursor_hooks_file_has_no_hook` en `review.rs`; `a_review_runs_the_cursor_cli_and_records_its_session` en `binary.rs`.
 
 ## RV3. La corrida
 
 El CLI MUST correr con `-p --trust --approve-mcps --output-format stream-json --workspace <carpeta> --model <modelo>`, más `--resume` cuando se da, y nunca con `--force`. Corre en la carpeta donde corre `clawg review`, con `USERPROFILE` y `HOME` en la carpeta del revisor, y con `PSModuleAnalysisCachePath` dentro de ella. El shell donde el CLI corre los comandos no recibe `LOCALAPPDATA`, y sin esa variable PowerShell escribe su caché en `Microsoft/Windows/PowerShell/` de la carpeta revisada.
 
-Antes de lanzarlo, `clawg review` MUST arrancar el daemon del perfil si no corre y registrar el proyecto de esa carpeta. Al llegar la línea `init`, MUST registrar la sesión: su agente, ese proyecto, cliente `cursor` y `source` `startup`, o `resume` con `--resume` ([`specs/metrics`](../metrics/spec.md), SU13). Las llamadas del puente del revisor se cuentan así en esa fila: el CLI no declara `roots`, y el puente lee la carpeta donde arrancó, que es la del workspace.
+Antes de lanzarlo, `clawg review` MUST arrancar el daemon del perfil si no corre y registrar el proyecto de esa carpeta. Al llegar la línea `init`, MUST registrar la sesión: su agente, ese proyecto, cliente `cursor` y `source` `startup`, o `resume` con `--resume` ([`specs/metrics`](../metrics/spec.md), SU13).
 
 Al terminar, MUST cerrar la sesión con:
 
@@ -57,20 +58,37 @@ Un CLI que termina sin escribir la línea `init` MUST NOT dejar ninguna fila. `c
 
 ## RV4. La salida
 
-`clawg review` MUST imprimir en stdout el informe, una línea en blanco y la línea `clawg review: session <id> · model <modelo> · verdict <VEREDICTO> · <s> s · tokens <n> in, <n> out, <n> cache read · next round: --resume <id>`, en el idioma de la preferencia del perfil.
+`clawg review` MUST imprimir en stdout el informe, una línea en blanco y la línea `clawg review: session <id> · model <modelo> · verdict <VEREDICTO> · <s> s · tokens <n> in, <n> out, <n> cache read · memory #<id> · next round: --resume <id>`, en el idioma de la preferencia del perfil. Cuando el informe no se guardó (RV5), dice `memory not saved` en lugar de `memory #<id>`.
 
 MUST salir con 0 cuando la sesión cerró `completed`. Con `error`, MUST salir con 1 y mostrar el stderr del CLI.
 
-**Test:** `a_review_runs_the_cursor_cli_and_records_its_session` en `binary.rs`.
+**Tests:** `the_summary_line_names_the_saved_memory` en `review.rs`; `a_review_runs_the_cursor_cli_and_records_its_session` en `binary.rs`.
+
+## RV5. El informe guardado
+
+Cuando la sesión cierra `completed` y el informe no está vacío, `clawg review` MUST guardarlo antes de cerrar la sesión, así el daemon ata la memoria a esa sesión y la cuenta en sus `saves`. Se guarda con `POST /v1/memories`, como `--agent`, en el proyecto de la carpeta, tipo `semantic_fact`, importancia 3 y sin `topic_key`. Cada ronda con `--resume` guarda su propio informe.
+
+La memoria MUST estar en el idioma de la preferencia del perfil (inglés sin preferencia) y tener estas partes, en este orden:
+
+1. Una primera línea que la nombra como hallazgos sin verificar de una revisión de clawg review, con el veredicto, el modelo y la sesión.
+2. La advertencia de que la reportó un revisor que no leyó la memoria, y de que cada hallazgo es una sospecha hasta comprobarlo contra el código.
+3. El mensaje de la revisión: qué se revisó.
+4. El informe.
+
+Una memoria de más de `MAX_CONTENT_BYTES` MUST cortarse en el borde de un carácter, sin tocar la primera línea ni la advertencia. Primero se corta el mensaje, que conserva a lo sumo un cuarto del lugar salvo que el informe le deje más, con una nota que dice que se cortó; después, si todavía no entra, el informe, con una nota que dice que el informe se cortó. Un mensaje largo nunca deja afuera los hallazgos.
+
+Una sesión `error` MUST NOT guardar nada. Sin proyecto para la carpeta tampoco se guarda, porque una memoria sin proyecto llega a todos. Un guardado que falla, o que el daemon deja en cola sin ninguna pieza guardada, MUST decirse en stderr, y MUST NOT cambiar el código de salida.
+
+**Tests:** `the_saved_report_opens_with_what_it_is`, `the_saved_report_says_its_findings_are_unverified`, `the_saved_report_speaks_the_profiles_language`, `a_long_report_is_cut_to_fit_a_save`, `a_long_message_leaves_room_for_the_report` en `review.rs`; `a_review_saves_its_report_in_the_project`, `a_review_whose_cursor_fails_ends_its_session_as_error` en `binary.rs`.
 
 ## Límites conocidos
 
 - Un comando de `--allow` que escribe por otro camino que `--output` no se niega: lo que se permite es lo que pasa el orquestador.
 - `Shell(* --output*)` también niega un comando permitido que use un flag que empieza con `--output`, como `--output-format`.
-- La sesión se registra al llegar la línea `init`, mientras el CLI sigue corriendo: una llamada del puente que llegara al daemon antes de ese registro no se contaría. La primera llamada espera una respuesta del modelo, y no se vio pasar.
-- Si el daemon no da un proyecto para la carpeta, la fila queda sin proyecto, y las llamadas del puente, que sí lo tienen, no se cuentan en ella.
+- Si el daemon no da un proyecto para la carpeta, la fila queda sin proyecto y el informe no se guarda.
 - Dos `clawg review` a la vez en el mismo perfil escriben los mismos archivos de la carpeta del revisor: con `--allow` o `--agent` distintos, uno puede correr con los del otro.
-- Un `.cursor/mcp.json` o `.cursor/hooks.json` del repo revisado también se carga. Un servidor suyo con el nombre del del perfil podría tomar el lugar del puente fijado.
+- Un `.cursor/mcp.json` o `.cursor/hooks.json` del repo revisado también se carga. Sus servidores arrancan, pero `cli-config.json` rechaza cada llamada a sus herramientas. Sus hooks sí corren.
+- El informe guardado lleva los hallazgos tal como los escribió el revisor, también los que después resultan falsos. Una ronda posterior no cambia ni reemplaza el informe de la anterior.
 - Si quien lanza `clawg review` lo corta, la fila queda abierta hasta que cierra con `idle`, sin tokens, y los procesos del CLI siguen vivos.
 - El login del CLI con otro home sólo se comprobó en Windows.
 - `usage` no está en la documentación del CLI: si deja de venir, los tokens se cuentan como cero.

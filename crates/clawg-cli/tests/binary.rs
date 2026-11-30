@@ -1091,8 +1091,10 @@ async fn a_review_runs_the_cursor_cli_and_records_its_session() {
     #[cfg(unix)]
     assert_eq!(mode_of(&review_home), 0o700);
     let mcp: Value = serde_json::from_str(&read_text(&review_home.join(".cursor").join("mcp.json"))).unwrap();
-    assert_eq!(mcp["mcpServers"]["clawg-dev"]["args"], json!(["mcp", "--profile", "dev", "--agent", "cursor-review"]));
-    assert_eq!(mcp["mcpServers"]["clawg-dev"]["env"]["CLAWG_TEST_EMBEDDER"], "fake", "a test build passes its stand-ins on");
+    assert_eq!(mcp, json!({ "mcpServers": {} }), "the reviewer is given no memory");
+    let config: Value = serde_json::from_str(&read_text(&review_home.join(".cursor").join("cli-config.json"))).unwrap();
+    let allowed = config["permissions"]["allow"].as_array().expect("allow");
+    assert!(allowed.iter().all(|rule| !rule.as_str().unwrap_or_default().starts_with("Mcp(")), "{config}");
 
     stop(&sandbox, &daemon).await;
     let report = sessions_report(&sandbox, &["--session", "rev-1"]);
@@ -1120,10 +1122,49 @@ async fn a_review_whose_cursor_fails_ends_its_session_as_error() {
     let args = ["--instructions", instructions.to_str().unwrap(), "--cursor", cursor.to_str().unwrap(), "--model", "GPT-5.3-Codex"];
     let out = review(&sandbox, &root, &args, "review it");
     assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    assert!(review_memories(&sandbox).await.is_empty(), "a failed review saves nothing");
     stop(&sandbox, &daemon).await;
     let report = sessions_report(&sandbox, &["--session", "rev-err"]);
     let row = &report["rows"][0];
     assert_eq!((&row["end_reason"], &row["models"]), (&json!("error"), &json!({ "gpt-5.3-codex": 1 })), "{report}");
+}
+
+/// The live memories the reviewer's agent holds, through the running daemon.
+async fn review_memories(sandbox: &Sandbox) -> Vec<clawg_cli::client::MemoryRow> {
+    let client = DaemonClient::from_data_dir(&sandbox.data_dir()).expect("a way in");
+    let args = clawg_cli::client::ListArgs { agent: Some("cursor-review".into()), ..Default::default() };
+    client.list(args).await.expect("list")
+}
+
+#[tokio::test]
+async fn a_review_saves_its_report_in_the_project() {
+    let sandbox = Sandbox::new();
+    let (root, instructions) = review_repo(&sandbox);
+    let fake = sandbox.home.join("fake-cursor");
+    let cursor = fake_cursor(&fake, &[review_init("rev-save"), review_result("rev-save", "Findings: one.\nWARNINGS", false)], "", 0);
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+    session_hook(&sandbox, "session-start", json!({ "session_id": "editor", "cwd": root, "source": "startup" }));
+
+    let args = ["--instructions", instructions.to_str().unwrap(), "--cursor", cursor.to_str().unwrap()];
+    let out = review(&sandbox, &root, &args, "Review: the last two commits\nRange: a..b\n");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+
+    let saved = review_memories(&sandbox).await;
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let memory = &saved[0];
+    assert_eq!(memory.memory_type.as_ref().map(|t| t.as_str()), Some("semantic_fact"));
+    assert_eq!(memory.importance, 3.0);
+    assert!(memory.summary.starts_with("Unverified findings of a clawg review: verdict WARNINGS"), "{}", memory.summary);
+    assert!(memory.summary.contains("Range: a..b") && memory.summary.contains("Findings: one."), "{}", memory.summary);
+    let printed = stdout_of(&out);
+    assert!(printed.contains(&format!("memory #{} · next round", memory.id)), "{printed}");
+
+    stop(&sandbox, &daemon).await;
+    let editor = sessions_report(&sandbox, &["--session", "editor"]);
+    assert_eq!(memory.project_id.as_deref(), editor["rows"][0]["project_id"].as_str(), "the project of the folder: {editor}");
+    let report = sessions_report(&sandbox, &["--session", "rev-save"]);
+    assert_eq!(report["rows"][0]["saves"], json!({ "semantic_fact": 1 }), "the save is the review's: {report}");
 }
 
 #[tokio::test]

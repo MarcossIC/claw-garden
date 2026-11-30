@@ -1799,14 +1799,55 @@ fn the_installer_and_update_set_the_binary_aside_under_one_name() {
     assert_eq!(plan::leftovers(&by_script, "clawg.exe"), by_script, "update deletes what install.ps1 set aside");
 }
 
-/// The tests of `source` that open a runtime on disk and never close it. Read
-/// as text, like the manifests above: one `.close().await` is enough, so a test
-/// with two runtimes can still leave one open.
+/// What opens a database on disk behind a connection thread: what a test
+/// opens with one of these is let go only by a close it awaits. The
+/// asynchronous `Connection` is `tokio_rusqlite`'s; a `rusqlite::Connection`
+/// is never awaited, so it is not counted.
+const STORE_OPENERS: [&str; 6] = [
+    "MemoryRuntime::open(",
+    "MemoryStore::open(",
+    "EvalStore::open(",
+    "EvalIngest::open(",
+    "EvalDocIndex::open(",
+    "Connection::open(",
+];
+
+/// How many stores `test` keeps from [`STORE_OPENERS`]: an open expected to
+/// be refused (`.err()`, `.unwrap_err()`) leaves nothing to close.
+fn stores_kept(test: &str) -> usize {
+    STORE_OPENERS
+        .iter()
+        .flat_map(|open| test.match_indices(open).map(move |(at, _)| at + open.len()))
+        .filter(|&args| {
+            let mut depth = 1;
+            let args_end = test[args..].char_indices().find_map(|(i, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                (depth == 0).then_some(args + i + 1)
+            });
+            let Some(end) = args_end else { return false };
+            let next: String = test[end..].chars().filter(|c| !c.is_whitespace()).take(16).collect();
+            [".await.unwrap()", ".await.expect(", ".await?"].iter().any(|kept| next.starts_with(kept))
+        })
+        .count()
+}
+
+/// The closes `test` awaits: a method, or a helper taking the store.
+fn stores_closed(test: &str) -> usize {
+    test.matches(".close().await").count() + test.matches(" close(").count()
+}
+
+/// The tests of `source` that keep more stores open on disk than they close.
+/// Read as text, like the manifests above: a close counts whichever store it
+/// is called on.
 fn tests_leaving_a_store_open(source: &str) -> Vec<&str> {
     source
         .split("#[tokio::test")
         .skip(1)
-        .filter(|test| test.contains("MemoryRuntime::open(") && !test.contains(".close().await"))
+        .filter(|test| stores_kept(test) > stores_closed(test))
         .filter_map(|test| test.split_once("fn ")?.1.split_once('('))
         .map(|(name, _)| name)
         .collect()
@@ -1836,8 +1877,64 @@ async fn only_shuts_down() {
 async fn only_drops_it() {
     let (rt, _rx) = MemoryRuntime::open(base, StoreHolder::Daemon).await.unwrap();
 }
+
+#[tokio::test]
+async fn closes_its_store() {
+    let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+    store.conn.clone().close().await.unwrap();
+}
+
+#[tokio::test]
+async fn drops_its_store() {
+    let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+}
+
+#[tokio::test]
+async fn is_refused() {
+    let err = MemoryStore::open(dir.path(), StoreHolder::Eval)
+        .await
+        .err()
+        .expect("refused");
+}
+
+#[tokio::test]
+async fn closes_with_a_helper() {
+    close(MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap()).await;
+}
+
+#[tokio::test]
+async fn propagates_and_drops() -> Result<(), MemoryError> {
+    let store = EvalStore::open(
+        dir.path(),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn closes_only_its_seed() {
+    let conn = Connection::open(dir.path().join("memory.db")).await.unwrap();
+    conn.close().await.unwrap();
+    let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+}
+
+#[tokio::test]
+async fn closes_its_seed_and_its_store() {
+    let conn = Connection::open(dir.path().join("memory.db")).await.unwrap();
+    conn.close().await.unwrap();
+    let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+    store.conn.clone().close().await.unwrap();
+}
+
+#[tokio::test]
+async fn reads_a_file_it_never_awaits() {
+    let c = rusqlite::Connection::open(dir.path().join("memory.db")).unwrap();
+}
 "#;
-    assert_eq!(tests_leaving_a_store_open(source), ["only_shuts_down", "only_drops_it"]);
+    assert_eq!(
+        tests_leaving_a_store_open(source),
+        ["only_shuts_down", "only_drops_it", "drops_its_store", "propagates_and_drops", "closes_only_its_seed"]
+    );
 }
 
 #[test]
@@ -1862,6 +1959,30 @@ fn an_integration_test_closes_the_store_it_opens_on_disk() {
         }
     }
     assert!(found.is_empty(), "call MemoryRuntime::close before the test ends:\n{}", found.join("\n"));
+}
+
+#[test]
+fn a_unit_test_closes_the_store_it_opens_on_disk() {
+    // `test_dir()` waits a few seconds for a dropped store to let its files go,
+    // and a loaded Windows runner can take longer: the test then fails for a
+    // close it never asked for. The one test that drops its store on purpose
+    // is the one proving that wait, in `test_dir.rs`.
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the crates directory");
+    let mut files = Vec::new();
+    for krate in fs::read_dir(crates).expect("read crates/").flatten() {
+        rust_files(&krate.path().join("src"), &mut files);
+    }
+    files.retain(|file| file.file_name().is_none_or(|name| name != "test_dir.rs"));
+    assert!(!files.is_empty(), "no sources found under {}", crates.display());
+
+    let mut found = Vec::new();
+    for file in &files {
+        let source = fs::read_to_string(file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        for name in tests_leaving_a_store_open(&source) {
+            found.push(format!("{}: {name}", file.strip_prefix(crates).unwrap_or(file).display()));
+        }
+    }
+    assert!(found.is_empty(), "close the store before the test ends:\n{}", found.join("\n"));
 }
 
 /// The base64 line of a minisign `.pub`, which names the key whatever its

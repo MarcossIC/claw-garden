@@ -79,7 +79,7 @@ Qué se corrió y qué devolvió, los hallazgos de la revisión y lo pendiente e
 - A large change is reviewed by `clawg review` and the `change-reviewer` agent in parallel, neither seeing the other's report.
 - Without the Cursor CLI (a cloud session, for example), `change-reviewer` takes the place of `clawg review`.
 
-`clawg review` runs the Cursor CLI as a reviewer that reads the code and the project's memory but writes nothing, and records its session. It follows the same instructions as `change-reviewer`, plan mode included. Run it in the background, from the repository:
+`clawg review` runs the Cursor CLI as a reviewer that reads the code, blind to the project's memory, and writes nothing; it records its session and saves the report in the project as unverified findings. It follows the same instructions as `change-reviewer`, plan mode included. Run it in the background, from the repository:
 
 - `--instructions .claude/agents/change-reviewer.md`;
 - on stdin, a message with the path of the plan (or the three documents of an older folder), the range of commits, and what the closing checks ran and returned; for a plan review, "plan mode", the path of the plan and the original request, quoted.

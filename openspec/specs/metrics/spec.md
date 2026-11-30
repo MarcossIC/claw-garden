@@ -11,6 +11,7 @@ Fuente de verdad del comportamiento actual de las métricas de uso del daemon: q
 - [retire-legacy-kinds](../../changes/archive/2026-11-07-retire-legacy-kinds/proposal.md), archivado el 2026-11-07, que sale en 0.79.0 (sólo los brazos de `search.duration`, sin `knn_episodic` ni `knn_skill`, y `search.knn_retry`, que sólo lleva `table` `memory`: lo que [`specs/retrieval`](../retrieval/spec.md) RL4 quita).
 - [session-usage](../../changes/archive/2026-11-11-session-usage/proposal.md), archivado el 2026-11-11, sale en 0.81.0: SU1 a SU12 de esa spec, con los mismos ids; cambian R3 y R4, el primer invariante y el límite «Sin etiqueta de agente».
 - [conflicts-on-demand](../../changes/archive/2026-11-23-conflicts-on-demand/proposal.md), archivado el 2026-11-23, que sale en 0.93.0: CO11 de esa spec suma a R14 la etiqueta `state` de `context.cut`.
+- [daily-use-fixes](../../changes/archive/2026-11-29-daily-use-fixes/plan.md), archivado el 2026-11-29, sale en 0.97.0: el conteo `summary_asked` en SU1 y SU11, el olvido de la sesión al cerrarla y el save que cae en la sesión sin proyecto en SU6, la llamada sin proyecto en SU8 y `--with-reviews` en SU11 y SU13.
 - [cursor-review](../../changes/archive/2026-11-26-cursor-review/plan.md), archivado el 2026-11-26, sale en 0.96.0: los contadores `tokens`, `model` y `verdict` de una sesión, en SU1, SU2, SU6 y SU11, y el modelo como cuarto identificador en los invariantes.
 
 ## Definiciones
@@ -229,7 +230,7 @@ Cada uno de estos MUST registrarse como un evento (R2) que el escritor guarda en
 `metrics.db` lleva, además de las tablas de R3, dos más (R3 dice cómo las recibe un archivo anterior y cómo se lee uno de un esquema más nuevo):
 
 - `session`: `session_id`, `started_at_ms`, `agent_id`, `project_id` (puede ser nulo), `client`, `utc_offset_s`, `last_seen_at_ms`, `last_save_at_ms`, `ended_at_ms`, `end_reason`, `prompts` y `empty_searches`, con clave (`session_id`, `started_at_ms`);
-- `session_count`: `session_id`, `started_at_ms`, `kind`, `name` y `count`, con clave (`session_id`, `started_at_ms`, `kind`, `name`). `kind` es `start`, `call`, `failed_call`, `save`, `tokens`, `model` o `verdict`. Los tres últimos los escribe sólo el fin de una revisión (SU13) y no cambian el esquema: un clawg anterior los salta al leer (`store.rs`, la lectura de `session_count`), y uno que reescribe una fila abierta que los tenía los pierde.
+- `session_count`: `session_id`, `started_at_ms`, `kind`, `name` y `count`, con clave (`session_id`, `started_at_ms`, `kind`, `name`). `kind` es `start`, `call`, `failed_call`, `save`, `tokens`, `model`, `verdict` o `summary_asked`. `tokens`, `model` y `verdict` los escribe sólo el fin de una revisión (SU13), y `summary_asked` (con `name` `stop`) la respuesta que sí de `POST /v1/sessions/summary`, una vez por sesión y vida del daemon como mucho, porque el daemon recuerda en memoria a quién ya le pidió (test `a_summary_asked_for_is_counted_once`, `crates/clawg-cli/tests/api.rs`). Ninguno cambia el esquema: un clawg anterior los salta al leer (`store.rs`, la lectura de `session_count`), y uno que reescribe una fila abierta que los tenía los pierde.
 
 `memory.db` MUST NOT cambiar: ni su esquema, ni sus migraciones, ni lo que se guarda en él.
 
@@ -320,10 +321,10 @@ Una fila cuya `last_seen_at_ms` tiene más de `HOURS_KEPT_MS` (400 días) MUST b
 Todas detrás del token; contestan `204` sin cuerpo, salvo `POST /v1/sessions/summary`, que lee la fila abierta de una sesión y contesta `{"ask": bool}` ([`specs/hooks`](../hooks/spec.md), SS1). Su lugar entre las rutas del daemon está en [`specs/daemon-access`](../daemon-access/spec.md), SU6.
 
 - `POST /v1/sessions` MUST registrar la sesión vigente del agente y del proyecto, y además aceptar `event` (`start` o `prompt`), `source` y `client`, los tres opcionales. Es un evento de hook de esa sesión (SU2). Un `event` desconocido MUST contar como uno que no dice qué pasó.
-- `POST /v1/sessions/end` (`session_id`, `reason` opcional) MUST cerrar la fila abierta de ese id (SU3). No toma proyecto y no registra ninguno. Un `session_id` inválido es un 400, con la misma regla que `POST /v1/sessions`. Con `usage` (`input`, `output`, `cache_read`, `cache_write`, `reasoning`), `model` o `verdict`, opcionales, MUST contar antes en la fila abierta los tokens mayores que cero, el modelo y el veredicto (SU2). El modelo se pasa a minúsculas y es `other` si después no es un id; sin `model`, `other`. Un veredicto fuera de su conjunto es `other`, y sin `verdict`, `none`.
+- `POST /v1/sessions/end` (`session_id`, `reason` opcional) MUST cerrar la fila abierta de ese id (SU3) y MUST olvidar la sesión en el registro de sesiones vigentes (`SessionRegistry::forget`), así un save o una llamada que llega después no la toma ni le abre una fila nueva (test `an_ended_session_takes_no_later_save`). No toma proyecto y no registra ninguno. Un `session_id` inválido es un 400, con la misma regla que `POST /v1/sessions`. Con `usage` (`input`, `output`, `cache_read`, `cache_write`, `reasoning`), `model` o `verdict`, opcionales, MUST contar antes en la fila abierta los tokens mayores que cero, el modelo y el veredicto (SU2). El modelo se pasa a minúsculas y es `other` si después no es un id; sin `model`, `other`. Un veredicto fuera de su conjunto es `other`, y sin `verdict`, `none`.
 - `POST /v1/sessions/calls` (`agent_id`, `project_id` opcional, `tool`, `failed`) MUST contar una llamada para la sesión vigente de ese agente y ese proyecto. Sin sesión vigente, no cuenta nada.
 
-`POST /v1/memories` MUST contar un save cuando lo acepta en el outbox (no cuando contesta por un `operation_id` cuyo save sigue esperando o falló) y lo selló con una sesión. `POST /v1/search` MUST contar una búsqueda vacía cuando no devuelve ningún hit, para la sesión vigente del agente y del proyecto de la petición; una búsqueda sobre varios proyectos no se atribuye.
+`POST /v1/memories` MUST contar un save cuando lo acepta en el outbox (no cuando contesta por un `operation_id` cuyo save sigue esperando o falló) y lo selló con una sesión: la vigente del agente en el proyecto del save o, si no hay, la que el agente registró sin proyecto (CU7 de [`specs/hooks`](../hooks/spec.md)). Con dos sesiones del mismo agente a la vez, una sin proyecto y otra con uno, un save sin proyecto queda en la sin proyecto, aunque venga de la otra: el daemon no sabe de qué ventana viene. `POST /v1/search` MUST contar una búsqueda vacía cuando no devuelve ningún hit, para la sesión vigente del agente y del proyecto de la petición; una búsqueda sobre varios proyectos no se atribuye.
 
 Nada de esto MUST cambiar lo que esas rutas contestan ni lo que se guarda en `memory.db`.
 
@@ -337,7 +338,7 @@ Nada de esto MUST cambiar lo que esas rutas contestan ni lo que se guarda en `me
 
 ## SU8. El puente avisa cada llamada con su nombre
 
-Cuando una herramienta termina, el puente MUST mandar `POST /v1/sessions/calls` con el agente de la llamada, el proyecto de la carpeta abierta en la ventana (ninguno si hay varias o ninguna), el nombre de la herramienta y si su resultado fue un error, también cuando el puente la rechazó sin pedirle nada al daemon. El aviso MUST NOT cambiar lo que la herramienta contesta, MUST NOT arrancar ni esperar un daemon, MUST NOT registrar ningún proyecto y MUST acotarse a `CALL_REPORT_WAIT` (500 ms, `crates/clawg-cli/src/mcp/server.rs:524`).
+Cuando una herramienta termina, el puente MUST mandar `POST /v1/sessions/calls` con el agente de la llamada, el proyecto de la carpeta abierta en la ventana (ninguno si hay varias o ninguna, y entonces cuenta en la sesión que el agente registró sin proyecto, como la de una conversación de Cursor con varias raíces, CU7 de [`specs/hooks`](../hooks/spec.md); test `a_call_without_a_project_counts_in_the_session_without_one`, `crates/clawg-cli/tests/api.rs`), el nombre de la herramienta y si su resultado fue un error, también cuando el puente la rechazó sin pedirle nada al daemon. El aviso MUST NOT cambiar lo que la herramienta contesta, MUST NOT arrancar ni esperar un daemon, MUST NOT registrar ningún proyecto y MUST acotarse a `CALL_REPORT_WAIT` (500 ms, `crates/clawg-cli/src/mcp/server.rs:524`).
 
 El proyecto de la carpeta es el id que el daemon ya le dio a este puente por ella, o si todavía no la registró, el que se deriva de su raíz; el daemon lo sigue hasta su proyecto vivo. Para saber qué carpeta hay abierta, cada herramienta MUST pedirle las carpetas al cliente que las declara (`roots/list`), también las cinco que no las usan para otra cosa (`list_memories`, `delete_memory`, `restore_memory`, `update_memory`, `resolve_conflict`).
 
@@ -361,20 +362,21 @@ El nombre sale del conjunto cerrado de las herramientas del contrato del agente 
 
 ## SU11. `clawg metrics sessions`
 
-`clawg metrics sessions [--by project|agent|day] [--since Nd|Nh] [--session ID] [--profile P]` MUST abrir `metrics.db` en sólo lectura, sin daemon y sin el lock del store, e imprimir un JSON (`sessions`, `crates/clawg-cli/src/metrics.rs:35`; la agregación pura en `crates/clawg-core/src/metrics/session_report.rs`). No abre `memory.db`.
+`clawg metrics sessions [--by project|agent|day] [--since Nd|Nh] [--session ID] [--with-reviews] [--profile P]` MUST abrir `metrics.db` en sólo lectura, sin daemon y sin el lock del store, e imprimir un JSON (`sessions`, `crates/clawg-cli/src/metrics.rs:35`; la agregación pura en `crates/clawg-core/src/metrics/session_report.rs`). No abre `memory.db`.
 
-Sin `--session`: `by`, `since_ms`, `idle_close_ms` y `groups`, de las filas cuya `last_seen_at_ms` es de `--since` (por defecto `30d`) en adelante. `--by project` (por defecto) agrupa por `project_id`, con `key` nulo para las filas sin proyecto; `--by agent`, por `agent_id`; `--by day`, por la fecha local del comienzo de la fila. Cada grupo trae:
+Sin `--session`: `by`, `since_ms`, `idle_close_ms` y `groups`, de las filas cuya `last_seen_at_ms` es de `--since` (por defecto `30d`) en adelante, sin las de `clawg review` (el agente `cursor-review`, SU13) salvo con `--with-reviews` (test `the_sessions_report_leaves_out_the_reviews_unless_asked`, `crates/clawg-cli/src/metrics.rs`). Una revisión corrida con otro `--agent` se suma igual. `--by project` (por defecto) agrupa por `project_id`, con `key` nulo para las filas sin proyecto; `--by agent`, por `agent_id`; `--by day`, por la fecha local del comienzo de la fila. Cada grupo trae:
 
 - `sessions`, `open` (las que siguen abiertas) y `ended`, cuántas cerraron por cada motivo, `idle` incluido;
 - `duration_ms` (`total`, `mean` y `max`), del comienzo al cierre; de una fila abierta, hasta su última actividad;
 - `since_last_save_ms` (`sessions`, `mean` y `max`), del último save al cierre, de las filas cerradas que guardaron algo;
 - `prompts`, `empty_searches`, `starts` por `source`, `calls` por herramienta (`count` y `failed`) y `saves` por tipo;
 - `tokens` por tipo, `models` y `verdicts`, sumados, vacíos donde ninguna fila los tiene;
-- `with_summary` y `with_summary_pct`: las filas que guardaron un `session_summary`.
+- `with_summary` y `with_summary_pct`: las filas que guardaron un `session_summary`;
+- `summary_asked`: cuántas veces `stop` pidió el resumen, una por sesión y vida del daemon (test `a_report_counts_the_summaries_asked_for`). Cada fila de `--session` lo trae también.
 
 Una fila abierta cuya última actividad tiene 6 horas o más MUST leerse como cerrada con `idle` en esa hora, aunque el archivo todavía la tenga abierta.
 
-Con `--session ID`: `session_id` y `rows`, cada fila de esa sesión entera, de la más vieja a la más nueva, sin importar `--since`. `--session` con `--by` es un error de uso.
+Con `--session ID`: `session_id` y `rows`, cada fila de esa sesión entera, de la más vieja a la más nueva, sin importar `--since`. `--session` con `--by` o con `--with-reviews` es un error de uso.
 
 Sin `metrics.db` MUST salir con 1 diciendo que el daemon lo escribe salvo con `CLAWG_METRICS=off`, sin crearlo.
 
@@ -394,7 +396,7 @@ Sin `metrics.db` MUST salir con 1 diciendo que el daemon lo escribe salvo con `C
 
 ## SU13. La sesión de una revisión
 
-`clawg review` ([`specs/review`](../review/spec.md)) MUST registrar la sesión que nombra el CLI de Cursor con `POST /v1/sessions` (evento `start`, `source` `startup` o `resume`, cliente `cursor`), para su agente y el proyecto de la carpeta donde corre, y MUST cerrarla con `POST /v1/sessions/end`, `completed` o `error`, con su `usage`, su modelo y su veredicto. Las llamadas del puente del revisor se cuentan en esa fila como las de cualquier puente (SU8).
+`clawg review` ([`specs/review`](../review/spec.md)) MUST registrar la sesión que nombra el CLI de Cursor con `POST /v1/sessions` (evento `start`, `source` `startup` o `resume`, cliente `cursor`), para su agente y el proyecto de la carpeta donde corre, y MUST cerrarla con `POST /v1/sessions/end`, `completed` o `error`, con su `usage`, su modelo y su veredicto. El revisor corre sin el puente, así que la fila no tiene llamadas; el informe que `clawg review` guarda antes de cerrarla se cuenta en sus `saves`. Sin `--session`, `clawg metrics sessions` deja afuera de los grupos las filas del agente `cursor-review` salvo con `--with-reviews`; una revisión corrida con otro `--agent` se suma igual. Con `--session ID` lista las filas de esa sesión aunque sea una revisión, sin `--with-reviews` (SU11).
 
 **Tests:** `a_review_runs_the_cursor_cli_and_records_its_session`, `a_review_whose_cursor_fails_ends_its_session_as_error`, `a_resumed_review_starts_as_resume` en `crates/clawg-cli/tests/binary.rs`.
 

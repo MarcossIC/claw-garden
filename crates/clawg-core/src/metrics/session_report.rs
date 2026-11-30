@@ -57,6 +57,9 @@ pub struct RowView {
     pub tokens: BTreeMap<String, u64>,
     pub models: BTreeMap<String, u64>,
     pub verdicts: BTreeMap<String, u64>,
+    /// How many times `stop` asked this session for its summary: once at
+    /// most per daemon run.
+    pub summary_asked: u64,
 }
 
 impl RowView {
@@ -85,6 +88,7 @@ impl RowView {
             tokens: BTreeMap::new(),
             models: BTreeMap::new(),
             verdicts: BTreeMap::new(),
+            summary_asked: 0,
         };
         for ((kind, name), count) in &row.counts {
             match kind {
@@ -95,6 +99,7 @@ impl RowView {
                 CountKind::Tokens => *view.tokens.entry(name.clone()).or_default() += count,
                 CountKind::Model => *view.models.entry(name.clone()).or_default() += count,
                 CountKind::Verdict => *view.verdicts.entry(name.clone()).or_default() += count,
+                CountKind::SummaryAsked => view.summary_asked += count,
             }
         }
         view
@@ -144,6 +149,9 @@ pub struct Group {
     /// The sessions that saved a `session_summary`.
     pub with_summary: u64,
     pub with_summary_pct: f64,
+    /// How many times `stop` asked the group's sessions for their summary,
+    /// once at most per session and daemon run.
+    pub summary_asked: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -220,6 +228,7 @@ pub fn report(rows: &[SessionRow], by: SessionsBy, since_ms: i64, now_ms: i64) -
         if view.saves.get(MemoryType::SessionSummary.as_str()).is_some_and(|n| *n > 0) {
             group.with_summary += 1;
         }
+        group.summary_asked += view.summary_asked;
     }
     let groups = groups
         .into_values()
@@ -275,6 +284,16 @@ mod tests {
             row.counts.insert((*kind, name.to_string()), *n);
         }
         row
+    }
+
+    #[test]
+    fn a_report_counts_the_summaries_asked_for() {
+        let start = NOW - 2 * HOUR;
+        let asked = counting(ended(row("a", "claude-code", Some("p"), start, start + MINUTE), start + MINUTE, "clear"), &[(CountKind::SummaryAsked, "stop", 1)]);
+        let quiet = ended(row("b", "claude-code", Some("p"), start, start + MINUTE), start + MINUTE, "clear");
+        let report = report(&[asked.clone(), quiet], SessionsBy::Project, 0, NOW);
+        assert_eq!(report.groups[0].summary_asked, 1);
+        assert_eq!(RowView::of(&asked, NOW).summary_asked, 1);
     }
 
     #[test]

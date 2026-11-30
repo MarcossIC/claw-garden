@@ -128,7 +128,7 @@ moves it with `to_project_path` or `clear_project`.
 ## Session summary
 
 At the end of a long session, or before the context is compacted, save a
-`session_summary` with these sections:
+`session_summary` of at most 2,500 characters with these sections:
 
 - Goal: what the user asked for.
 - Instructions: what the user said about how to do it.
@@ -139,7 +139,7 @@ At the end of a long session, or before the context is compacted, save a
 - Validation: the exact command that checks the work.
 
 The newest summary of the project opens the next session's context, under
-LAST SESSION, whatever that session asks first.
+LAST SESSION, whatever that session asks first; a longer one may arrive cut.
 
 Decisions and preferences go in their own saves as well: a summary fades fast
 and never takes part in a conflict.

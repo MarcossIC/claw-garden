@@ -804,6 +804,7 @@ mod tests {
         crate::memory::upkeep::secrets::purge(dir.path(), a).unwrap();
         let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
         let found = synthesis_core(&store, in_project("p"), TimestampMs::from_unix_millis(10)).await.unwrap();
+        store.conn.clone().close().await.unwrap();
 
         assert_eq!(ids(&found.conclusions), vec![c], "it is still a conclusion");
         assert!(found.pending.is_empty(), "a conclusion is never pending");
@@ -852,6 +853,7 @@ mod tests {
             0,
             "nothing says when it was purged"
         );
+        store.conn.clone().close().await.unwrap();
     }
 
     #[tokio::test]

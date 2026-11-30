@@ -266,10 +266,11 @@ async fn a_save_accepted_while_the_model_loads_survives_a_process_that_dies() {
             .unwrap();
         let worker = tokio::spawn(runtime.ingest_worker(rx, tokio::sync::watch::channel(None).1));
         accept(&runtime, "accepted before the process died").await;
-        // No shutdown: the worker is gone and the runtime dropped, as a kill
-        // would leave them.
+        // No shutdown: the worker is gone, as a kill would leave it. The store
+        // closes as a drop would close it, only awaited.
         worker.abort();
         let _ = worker.await;
+        runtime.close().await.expect("the store closes");
     }
 
     let (runtime, rx) = MemoryRuntime::open(tmp.path().to_path_buf(), StoreHolder::Daemon)

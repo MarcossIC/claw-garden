@@ -15,7 +15,6 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clawg_core::memory::prompt_builder::DEFAULT_BUDGET;
 use clawg_core::memory::ProjectIdentity;
 use clawg_core::paths::Profile;
 use clawg_core::preferences::{self, Lang};
@@ -24,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::cli::{HookClient, HookEvent};
 use crate::client::{ClientError, Context, DaemonClient, Health, ListArgs, SessionEvent};
-use crate::hook_log::{self, Outcome, Run};
+use crate::hook_log::{self, Event, Outcome, Run};
 use crate::mcp::roots::folder_of;
 use crate::mcp::tools::{review_nudge, suggestion_note, synthesis_nudge};
 use crate::setup::{self, Freshness};
@@ -72,9 +71,9 @@ pub fn deadline_of(event: HookEvent) -> Duration {
     }
 }
 
-/// What a session start keeps of its deadline for the record: a run that used
+/// What a recorded run keeps of its deadline for the record: a run that used
 /// up its time still leaves its line, which is what tells why that session
-/// started without memory. Three times the worst write measured, 15 ms on
+/// started without memory, or why a prompt, a stop or an end did nothing. Three times the worst write measured, 15 ms on
 /// Windows with every core busy; an idle machine takes about 1 ms.
 pub const RECORD_RESERVE: Duration = Duration::from_millis(50);
 
@@ -90,9 +89,19 @@ pub const LANGUAGE_WAIT: Duration = Duration::from_secs(1);
 /// before `user-prompt-submit` says so. Not measured yet.
 pub const SAVE_REMINDER_AFTER: Duration = Duration::from_secs(30 * 60);
 
-/// The bytes the session's context is asked for; what the hook adds stays
-/// small enough for the whole to fit the 10,000 characters a client injects.
-const SESSION_BUDGET: usize = DEFAULT_BUDGET;
+/// What a client injects from a hook: past 10,000 characters Claude Code moves
+/// the output to a file and the agent reads a preview of it. Counted in bytes,
+/// which are never fewer than the characters.
+const CLIENT_LIMIT: usize = 10_000;
+
+/// The most the lines that only the daemon's answer brings can take: the model
+/// that did not load, the synthesis and review nudges and the suggestions.
+/// The context leaves them this room whether they come or not, since it is
+/// asked for before they are known.
+const LATE_LINES: usize = 1_100;
+
+/// The bytes of the embedder's cause a session start repeats.
+const CAUSE_BYTES: usize = 200;
 
 /// What the hook reads of the client's input. Every field is optional and
 /// unknown ones are ignored: the client adds fields over time.
@@ -200,10 +209,18 @@ fn opening_lines(language: Option<Lang>, rules: Option<&str>, notice: Option<&st
 }
 
 /// The bytes of context `session-start` asks the daemon for: what the client
-/// injects has room for the context and what the hook adds, and the rules are
-/// the one thing the hook adds that has no fixed size.
-fn context_budget(rules: Option<&str>) -> usize {
-    SESSION_BUDGET.saturating_sub(rules.map_or(0, str::len))
+/// injects, less what the hook already knows it prints around the context and
+/// the room of the lines the answer may bring ([`LATE_LINES`]).
+fn context_budget(own: Own<'_>, compacted: bool) -> usize {
+    let one_byte = Context { prompt: "x".into(), ..Context::default() };
+    let around = session_start_text(&one_byte, None, compacted, own.language, own.notice, own.rules).map_or(0, |t| t.len() - 1);
+    CLIENT_LIMIT.saturating_sub(around + LATE_LINES)
+}
+
+/// `text` cut to at most `bytes`, at a character's edge.
+fn within_bytes(text: &str, bytes: usize) -> &str {
+    let end = text.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|&end| end <= bytes).last().unwrap_or(0);
+    &text[..end]
 }
 
 /// What `session-start` says in its own voice around the context.
@@ -262,7 +279,7 @@ pub fn session_start_text(
         let retry = health.embedder_retryable == Some(true);
         parts.push(match lang {
             Lang::En => {
-                let cause = health.embedder_error.as_deref().unwrap_or("no cause given");
+                let cause = health.embedder_error.as_deref().map_or("no cause given", |c| within_bytes(c, CAUSE_BYTES));
                 let retry = if retry { ", and clawg retries on its own" } else { "" };
                 format!(
                     "clawg's embedding model did not load ({cause}): search_memory and recall_context cannot \
@@ -270,7 +287,7 @@ pub fn session_start_text(
                 )
             }
             Lang::Es => {
-                let cause = health.embedder_error.as_deref().unwrap_or("sin causa");
+                let cause = health.embedder_error.as_deref().map_or("sin causa", |c| within_bytes(c, CAUSE_BYTES));
                 let retry = if retry { ", y clawg reintenta por su cuenta" } else { "" };
                 format!(
                     "El modelo de embeddings de clawg no cargó ({cause}): search_memory y recall_context no pueden \
@@ -395,8 +412,8 @@ pub async fn respond(
 
 /// [`respond`], with the run written to the record by the time it returns, so
 /// that a print that fails still leaves the evidence. The whole takes `deadline`
-/// at most: a session start answers within all of it but [`RECORD_RESERVE`], and
-/// a write still held up when it ends is left behind. With a `profile`, a
+/// at most: every hook that leaves a line answers within all of it but
+/// [`RECORD_RESERVE`], and a write still held up when it ends is left behind. With a `profile`, a
 /// `session-start` of Claude Code also reads the protocol block of the user's
 /// `CLAUDE.md` and says when it is not the one this clawg writes
 /// ([`block_notice`]), naming the command that rewrites it for that profile.
@@ -410,13 +427,9 @@ pub async fn respond_and_record(
     profile: Option<Profile>,
 ) -> Option<String> {
     let end = tokio::time::Instant::now() + deadline;
-    let to_answer = match event {
-        HookEvent::SessionStart => deadline.saturating_sub(RECORD_RESERVE),
-        HookEvent::UserPromptSubmit
-        | HookEvent::SessionEnd
-        | HookEvent::PostToolUse
-        | HookEvent::PostToolUseFailure
-        | HookEvent::Stop => deadline,
+    let to_answer = match recorded(event) {
+        Some(_) => deadline.saturating_sub(RECORD_RESERVE),
+        None => deadline,
     };
     let (out, run) = respond_checking(event, host, agent, base_dir, input, to_answer, profile).await;
     if let Some(run) = run {
@@ -425,8 +438,9 @@ pub async fn respond_and_record(
     out
 }
 
-/// [`respond`], and what the run leaves in the record: a `session-start` that
-/// read its input. Nothing is written here; [`respond_and_record`] does.
+/// [`respond`], and what the run leaves in the record: none for the hooks
+/// after a tool call and for Cursor's `user-prompt-submit` and `stop`. Nothing
+/// is written here; [`respond_and_record`] does.
 pub async fn respond_with_run(
     event: HookEvent,
     host: HookClient,
@@ -491,18 +505,23 @@ async fn respond_reading(
     if host == HookClient::Cursor && event == HookEvent::UserPromptSubmit {
         return (None, None);
     }
-    if event == HookEvent::SessionEnd {
-        let _ = tokio::time::timeout(deadline, end_session(host, base_dir, input)).await;
-        return (None, None);
-    }
     if matches!(event, HookEvent::PostToolUse | HookEvent::PostToolUseFailure) {
         return (after_tool(event, host, base_dir, input, tokio::time::Instant::now() + deadline).await, None);
     }
-    if event == HookEvent::Stop {
-        return (ask_for_summary(host, base_dir, input, tokio::time::Instant::now() + deadline).await, None);
-    }
     let started = std::time::Instant::now();
     let at_ms = now_ms();
+    if event == HookEvent::SessionEnd {
+        let read = Read::default();
+        let outcome = tokio::time::timeout(deadline, end_session(host, base_dir, input, &read)).await.unwrap_or(Outcome::TimedOut);
+        return (None, Some(run_of(Event::SessionEnd, host, agent, at_ms, started, outcome, None, &read.take())));
+    }
+    if event == HookEvent::Stop {
+        let read = Read::default();
+        let (printed, outcome) = ask_for_summary(host, base_dir, input, tokio::time::Instant::now() + deadline, &read).await;
+        let run = (host == HookClient::ClaudeCode)
+            .then(|| run_of(Event::Stop, host, agent, at_ms, started, outcome, printed.as_deref(), &read.take()));
+        return (printed, run);
+    }
     let now = tokio::time::Instant::now();
     let deadline = now + deadline;
     let wait = deadline.min(now + LANGUAGE_WAIT);
@@ -555,13 +574,60 @@ async fn respond_reading(
         ) => answered,
     };
     let printed = text.map(|t| envelope(host, event, &t));
-    let run = (event == HookEvent::SessionStart).then(|| Run {
+    let run = recorded(event).map(|recorded| run_of(recorded, host, agent, at_ms, started, outcome, printed.as_deref(), &raw));
+    (printed, run)
+}
+
+/// The hook a run of `event` leaves its line as; none for the hooks after a
+/// tool call.
+fn recorded(event: HookEvent) -> Option<Event> {
+    match event {
+        HookEvent::SessionStart => Some(Event::SessionStart),
+        HookEvent::UserPromptSubmit => Some(Event::UserPromptSubmit),
+        HookEvent::Stop => Some(Event::Stop),
+        HookEvent::SessionEnd => Some(Event::SessionEnd),
+        HookEvent::PostToolUse | HookEvent::PostToolUseFailure => None,
+    }
+}
+
+/// The input a step read for itself, kept for the run's line: the step may be
+/// cut off by the deadline after reading it.
+#[derive(Default)]
+struct Read(std::sync::Mutex<Option<Vec<u8>>>);
+
+impl Read {
+    fn keep(&self, bytes: &[u8]) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bytes.to_vec());
+    }
+
+    fn take(&self) -> Option<Vec<u8>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+}
+
+/// The line of a run: what it printed and how long it took, and of the input
+/// only its field names, the number of roots, the source, the folder as it
+/// arrived and Cursor's version.
+#[expect(clippy::too_many_arguments, reason = "each is one field of the line, and they come from different steps of the run")]
+fn run_of(
+    event: Event,
+    host: HookClient,
+    agent: &str,
+    at_ms: i64,
+    started: std::time::Instant,
+    outcome: Outcome,
+    printed: Option<&str>,
+    raw: &Option<Vec<u8>>,
+) -> Run {
+    let parsed = raw.as_deref().and_then(HookInput::parse);
+    Run {
         at_ms,
+        event,
         client: client_name(host).into(),
         agent: hook_log::cut(agent, hook_log::AGENT_CHARS),
         source: parsed.as_ref().and_then(|i| i.source.as_deref()).map(|s| hook_log::cut(s, hook_log::SOURCE_CHARS)),
         outcome,
-        bytes: printed.as_ref().map_or(0, String::len),
+        bytes: printed.map_or(0, str::len),
         elapsed_ms: started.elapsed().as_millis() as u64,
         roots: parsed.as_ref().and_then(|i| i.workspace_roots.as_ref()).map(Vec::len),
         folder: parsed
@@ -571,8 +637,7 @@ async fn respond_reading(
             .map(|f| hook_log::cut(&f, hook_log::FOLDER_CHARS)),
         cursor_version: parsed.as_ref().and_then(|i| i.cursor_version.as_ref()).and_then(version_text),
         input_keys: raw.as_deref().map(hook_log::input_keys).unwrap_or_default(),
-    });
-    (printed, run)
+    }
 }
 
 fn client_name(host: HookClient) -> &'static str {
@@ -586,6 +651,18 @@ fn client_name(host: HookClient) -> &'static str {
 /// other value (an object can hold anything) is not a version and is not kept.
 fn version_text(version: &serde_json::Value) -> Option<String> {
     version.as_str().map(|v| hook_log::cut(v, hook_log::VERSION_CHARS))
+}
+
+/// Registers the session of a Cursor conversation with several roots under no
+/// project, so that it, its calls and the saves no other session of its agent
+/// takes are counted. No root is registered, which would guess the project and
+/// wake the model, and nothing is printed for it.
+async fn register_without_project(host: HookClient, agent: &str, base_dir: &Path, input: &HookInput) {
+    let Some(session) = input.session_id.as_deref() else { return };
+    let data_dir = base_dir.to_path_buf();
+    let Some(client) = blocking(move || DaemonClient::from_data_dir(&data_dir)).await.flatten() else { return };
+    let start = SessionEvent { event: "start", source: input.source.as_deref(), client: client_name(host) };
+    let _ = client.register_session(agent, None, session, start).await;
 }
 
 /// Why Cursor's input names no folder: more than one root is not the same as
@@ -624,15 +701,20 @@ async fn read_input(input: impl AsyncRead + Unpin) -> Option<Vec<u8>> {
 /// Tells the daemon that the session the client's input names ended, and
 /// why. Nothing else: no folder is read and no project registered, which
 /// would wake the model, and nothing is printed, since the session is over.
-async fn end_session(host: HookClient, base_dir: &Path, input: impl AsyncRead + Unpin) {
-    let Some(input) = read_input(input).await.as_deref().and_then(HookInput::parse) else { return };
+async fn end_session(host: HookClient, base_dir: &Path, input: impl AsyncRead + Unpin, read: &Read) -> Outcome {
+    let Some(raw) = read_input(input).await else { return Outcome::BadInput };
+    read.keep(&raw);
+    let Some(input) = HookInput::parse(&raw) else { return Outcome::BadInput };
     if host == HookClient::ClaudeCode && input.cursor_version.is_some() {
-        return;
+        return Outcome::OtherClient;
     }
-    let Some(session) = input.session_id.as_deref() else { return };
+    let Some(session) = input.session_id.as_deref() else { return Outcome::BadInput };
     let data_dir = base_dir.to_path_buf();
-    let Some(client) = blocking(move || DaemonClient::from_data_dir(&data_dir)).await.flatten() else { return };
-    let _ = client.end_session(session, input.reason.as_deref()).await;
+    let Some(client) = blocking(move || DaemonClient::from_data_dir(&data_dir)).await.flatten() else { return Outcome::NoDaemon };
+    match client.end_session(session, input.reason.as_deref()).await {
+        Ok(()) => Outcome::Ended,
+        Err(_) => Outcome::DaemonError,
+    }
 }
 
 /// What the end of a turn says: `{"decision": "block", "reason": …}`, which
@@ -647,21 +729,36 @@ async fn ask_for_summary(
     base_dir: &Path,
     input: impl AsyncRead + Unpin,
     deadline: tokio::time::Instant,
-) -> Option<String> {
+    read: &Read,
+) -> (Option<String>, Outcome) {
     if host == HookClient::Cursor {
-        return None;
+        return (None, Outcome::SummaryNotDue);
     }
-    let raw = tokio::time::timeout_at(deadline, read_input(input)).await.ok().flatten()?;
-    let input = HookInput::parse(&raw)?;
-    if input.cursor_version.is_some() || input.stop_hook_active == Some(true) {
-        return None;
+    let raw = match tokio::time::timeout_at(deadline, read_input(input)).await {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return (None, Outcome::BadInput),
+        Err(_) => return (None, Outcome::TimedOut),
+    };
+    read.keep(&raw);
+    let Some(input) = HookInput::parse(&raw) else { return (None, Outcome::BadInput) };
+    if input.cursor_version.is_some() {
+        return (None, Outcome::OtherClient);
     }
-    let session = input.session_id?;
+    if input.stop_hook_active == Some(true) {
+        return (None, Outcome::SummaryNotDue);
+    }
+    let Some(session) = input.session_id else { return (None, Outcome::BadInput) };
     let (data_dir, preferences_dir) = (base_dir.to_path_buf(), base_dir.to_path_buf());
-    let client = read_by(deadline, move || DaemonClient::from_data_dir(&data_dir)).await?;
+    let Some(client) = read_by(deadline, move || DaemonClient::from_data_dir(&data_dir)).await else {
+        return (None, Outcome::NoDaemon);
+    };
     let language = read_by(deadline, move || preferences::language_in(&preferences_dir)).await;
-    let ask = tokio::time::timeout_at(deadline, client.summary_due(&session)).await.ok()?.ok()?;
-    ask.then(|| stop_block(summary_request(language.unwrap_or(Lang::En))))
+    match tokio::time::timeout_at(deadline, client.summary_due(&session)).await {
+        Ok(Ok(true)) => (Some(stop_block(summary_request(language.unwrap_or(Lang::En)))), Outcome::SummaryAsked),
+        Ok(Ok(false)) => (None, Outcome::SummaryNotDue),
+        Ok(Err(_)) => (None, Outcome::DaemonError),
+        Err(_) => (None, Outcome::TimedOut),
+    }
 }
 
 /// The answer to a stop that has the agent go on with `reason`.
@@ -749,7 +846,11 @@ async fn answer(
 ) -> (Option<String>, Outcome) {
     let language = own.language;
     let Some(dir) = folder(host, input, || std::env::current_dir().ok()) else {
-        return (None, missing_folder(host, input));
+        let outcome = missing_folder(host, input);
+        if outcome == Outcome::SeveralFolders && event == HookEvent::SessionStart {
+            register_without_project(host, agent, base_dir, input).await;
+        }
+        return (None, outcome);
     };
     let data_dir = base_dir.to_path_buf();
     let Some(client) = blocking(move || DaemonClient::from_data_dir(&data_dir)).await.flatten() else {
@@ -774,9 +875,12 @@ async fn answer(
     };
     match event {
         HookEvent::SessionStart => {
-            let (context, health, ()) =
-                tokio::join!(client.recent_context(agent, Some(&project), context_budget(own.rules), language), client.health(), register);
             let compacted = input.source.as_deref() == Some("compact");
+            let (context, health, ()) = tokio::join!(
+                client.recent_context(agent, Some(&project), context_budget(own, compacted), language),
+                client.health(),
+                register
+            );
             let context = match context {
                 Ok(context) => context,
                 Err(e) => return (None, daemon_failure(&e)),
@@ -1063,7 +1167,7 @@ mod tests {
             run(HookEvent::SessionStart, HookClient::ClaudeCode, start).await;
         }
         let projects = d.metrics.sessions().take().rows.len();
-        let before = std::fs::read_to_string(d.dir.path().join(crate::hook_log::FILE)).unwrap_or_default();
+        let before = std::fs::read_to_string(d.dir.path().join(crate::hook_log::EVENTS_FILE)).unwrap_or_default();
 
         // No folder at all: an end is found by the session's own id.
         let end = serde_json::json!({ "session_id": "s-claude", "reason": "clear", "hook_event_name": "SessionEnd" });
@@ -1078,8 +1182,14 @@ mod tests {
         assert_eq!(projects, 3);
         assert_eq!(ended.len(), 2, "a hook installed for Claude Code that Cursor runs does nothing: {ended:?}");
         assert!(ended.contains(&("s-claude", Some("clear"))) && ended.contains(&("s-cursor", Some("window_close"))), "{ended:?}");
-        let after = std::fs::read_to_string(d.dir.path().join(crate::hook_log::FILE)).unwrap_or_default();
-        assert_eq!(after, before, "only a session start leaves a line in the record");
+        let after = std::fs::read_to_string(d.dir.path().join(crate::hook_log::EVENTS_FILE)).unwrap_or_default();
+        let ends: Vec<(Event, Outcome)> =
+            hook_log::parse_runs(&after.as_bytes()[before.len()..]).iter().map(|run| (run.event, run.outcome)).collect();
+        assert_eq!(
+            ends,
+            [(Event::SessionEnd, Outcome::Ended), (Event::SessionEnd, Outcome::Ended), (Event::SessionEnd, Outcome::OtherClient)],
+            "each end leaves its line"
+        );
     }
 
     /// Runs `stop` of Claude Code with `input` against the data directory `dir`.
@@ -1106,6 +1216,23 @@ mod tests {
 
         let out: serde_json::Value = serde_json::from_str(&out.expect("the request")).unwrap();
         assert_eq!(out, serde_json::json!({ "decision": "block", "reason": summary_request(Lang::En) }));
+    }
+
+    #[tokio::test]
+    async fn a_stop_names_whether_it_asked() {
+        let d = daemon_keeping_sessions().await;
+        session_that_saved(&d, "s-1", &["semantic_fact"]).await;
+        let outcome = |input: serde_json::Value| {
+            let dir = d.dir.path().to_path_buf();
+            async move {
+                let (_, run) = respond_with_run(HookEvent::Stop, HookClient::ClaudeCode, "a", &dir, input.to_string().as_bytes(), STOP_DEADLINE).await;
+                run.expect("a line").outcome
+            }
+        };
+        assert_eq!(outcome(serde_json::json!({ "session_id": "s-1" })).await, Outcome::SummaryAsked);
+        assert_eq!(outcome(serde_json::json!({ "session_id": "s-1" })).await, Outcome::SummaryNotDue, "it asks once");
+        assert_eq!(outcome(serde_json::json!({ "session_id": "s-1", "stop_hook_active": true })).await, Outcome::SummaryNotDue);
+        assert_eq!(outcome(serde_json::json!({ "stop_hook_active": false })).await, Outcome::BadInput, "no session to ask about");
     }
 
     #[tokio::test]
@@ -1180,6 +1307,12 @@ mod tests {
             let text = summary_request(lang);
             assert!(text.contains("`save_memory`") && text.contains("`session_summary`"), "{text}");
         }
+    }
+
+    #[test]
+    fn the_summary_request_gives_the_summary_a_length() {
+        assert!(summary_request(Lang::En).contains("at most 2,500 characters"), "{}", summary_request(Lang::En));
+        assert!(summary_request(Lang::Es).contains("2.500 caracteres como mucho"), "{}", summary_request(Lang::Es));
     }
 
     /// The names of the sections of `## {heading}` in `protocol`.
@@ -1502,7 +1635,26 @@ mod tests {
         assert_eq!(out, serde_json::json!({ "additional_context": SPANISH_LINE }));
         let none: serde_json::Value = serde_json::from_str(&start(cursor_input(&[])).await.expect("the language line")).unwrap();
         assert_eq!(none, out);
-        assert_eq!(got.load(Ordering::SeqCst), 0, "no project or session is registered");
+        assert_eq!(got.load(Ordering::SeqCst), 2, "the session of each start with two roots, and no project");
+    }
+
+    #[tokio::test]
+    async fn a_cursor_session_with_several_roots_is_counted_without_a_project() {
+        let d = daemon_keeping_sessions().await;
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let input = cursor_input(&[a.path(), b.path()]);
+        let (out, run) =
+            respond_with_run(HookEvent::SessionStart, HookClient::Cursor, "cursor", d.dir.path(), input.as_bytes(), HOOK_DEADLINE).await;
+        assert_eq!(out, None, "no context and no language line without a preference");
+        assert_eq!(run.expect("a line").outcome, Outcome::SeveralFolders);
+        let rows = d.metrics.sessions().take().rows;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].project_id.as_deref(), rows[0].agent_id.as_str(), rows[0].client.as_str()), (None, "cursor", "cursor"));
+
+        let client = DaemonClient::from_data_dir(d.dir.path()).expect("the daemon");
+        client.report_call("cursor", None, "search_memory", false).await.unwrap();
+        let rows = d.metrics.sessions().take().rows;
+        assert_eq!(rows[0].count(clawg_core::metrics::sessions::CountKind::Call, "search_memory"), 1, "the bridge's call counts in it");
     }
 
     #[tokio::test]
@@ -1609,14 +1761,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_prompt_records_nothing_and_keeps_the_whole_deadline() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_writer, silent) = tokio::io::duplex(64);
-        let started = tokio::time::Instant::now();
-        let out = respond_and_record(HookEvent::UserPromptSubmit, HookClient::ClaudeCode, "a", dir.path(), silent, HOOK_DEADLINE, None).await;
-        assert_eq!(out, None);
-        assert!(started.elapsed() >= HOOK_DEADLINE, "{:?}", started.elapsed());
-        assert_eq!(hook_log::read_runs(dir.path()), []);
+    async fn a_prompt_out_of_time_still_leaves_its_line_by_the_deadline() {
+        for (event, recorded) in
+            [(HookEvent::UserPromptSubmit, Event::UserPromptSubmit), (HookEvent::Stop, Event::Stop), (HookEvent::SessionEnd, Event::SessionEnd)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (_writer, silent) = tokio::io::duplex(64);
+            let started = tokio::time::Instant::now();
+            let deadline = deadline_of(event);
+            let out = respond_and_record(event, HookClient::ClaudeCode, "a", dir.path(), silent, deadline, None).await;
+            assert_eq!(out, None);
+            assert!(started.elapsed() < deadline, "{event:?}: the answer leaves time to write, took {:?}", started.elapsed());
+            let runs = hook_log::read_runs(dir.path());
+            assert_eq!(runs.iter().map(|r| (r.event, r.outcome)).collect::<Vec<_>>(), [(recorded, Outcome::TimedOut)], "{event:?}");
+        }
     }
 
     #[tokio::test]
@@ -1927,13 +2085,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn user_prompt_submit_leaves_no_run() {
+    async fn every_hook_but_the_tool_ones_leaves_its_line() {
         let dir = tempfile::tempdir().unwrap();
-        for host in [HookClient::ClaudeCode, HookClient::Cursor] {
-            let input = if host == HookClient::Cursor { cursor_input(&[dir.path()]) } else { hook_input(dir.path()) };
-            let (_, run) = respond_with_run(HookEvent::UserPromptSubmit, host, "a", dir.path(), input.as_bytes(), HOOK_DEADLINE).await;
-            assert_eq!(run, None, "{host:?}");
+        let input = hook_input(dir.path());
+        let cases = [
+            (HookEvent::SessionStart, Some(Event::SessionStart)),
+            (HookEvent::UserPromptSubmit, Some(Event::UserPromptSubmit)),
+            (HookEvent::Stop, Some(Event::Stop)),
+            (HookEvent::SessionEnd, Some(Event::SessionEnd)),
+            (HookEvent::PostToolUse, None),
+            (HookEvent::PostToolUseFailure, None),
+        ];
+        for (event, recorded) in cases {
+            let (_, run) = respond_with_run(event, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), deadline_of(event)).await;
+            assert_eq!(run.as_ref().map(|run| run.event), recorded, "{event:?}");
+            if let Some(run) = run {
+                assert_eq!(run.outcome, Outcome::NoDaemon, "{event:?}: no daemon in this directory");
+            }
         }
+        let prompt = serde_json::json!({ "cwd": dir.path(), "session_id": "s", "prompt": "the-secret-marker" }).to_string();
+        let (_, run) = respond_with_run(HookEvent::UserPromptSubmit, HookClient::ClaudeCode, "a", dir.path(), prompt.as_bytes(), HOOK_DEADLINE).await;
+        let line = hook_log::line(&run.expect("a line"));
+        assert!(line.contains("\"prompt\"") && !line.contains("the-secret-marker"), "the name of the field and never its value: {line}");
+        let cursor = cursor_input(&[dir.path()]);
+        let (_, run) = respond_with_run(HookEvent::UserPromptSubmit, HookClient::Cursor, "a", dir.path(), cursor.as_bytes(), HOOK_DEADLINE).await;
+        assert_eq!(run, None, "Cursor's prompt hook does nothing");
+        let (_, run) = respond_with_run(HookEvent::Stop, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), STOP_DEADLINE).await;
+        let run = run.expect("a line");
+        assert!(run.input_keys.contains(&"session_id".to_string()) && run.folder.is_some(), "{run:?}");
     }
 
     #[tokio::test]
@@ -2293,13 +2472,66 @@ mod tests {
         assert!(out.starts_with("clawg: the user's language is English.") && rules < evidence, "the rules come before the evidence: {out}");
     }
 
+    fn own<'a>(language: Option<Lang>, rules: Option<&'a str>, notice: Option<&'a str>) -> Own<'a> {
+        Own { language, rules, notice }
+    }
+
     #[tokio::test]
     async fn the_rules_come_out_of_the_context_budget() {
-        assert_eq!(context_budget(None), SESSION_BUDGET);
-        assert_eq!(context_budget(Some("12345")), SESSION_BUDGET - 5);
-        assert_eq!(context_budget(Some(&"x".repeat(SESSION_BUDGET + 1))), 0, "never below nothing");
+        let plain = context_budget(own(None, None, None), false);
+        assert_eq!(context_budget(own(None, Some("12345"), None), false), plain - "12345\n\n".len());
+        assert_eq!(context_budget(own(None, Some(&"x".repeat(CLIENT_LIMIT + 1)), None), false), 0, "never below nothing");
         let block = tool_failures::rules_block(Lang::Es, &[eza_rule()], now_ms());
-        assert!(context_budget(Some(&block)) + block.len() == SESSION_BUDGET, "what the context loses is what the rules take");
+        let with = context_budget(own(Some(Lang::Es), Some(&block), None), false);
+        assert_eq!(context_budget(own(Some(Lang::Es), None, None), false) - with, block.len() + "\n\n".len(), "what the context loses is what the rules take");
+    }
+
+    #[test]
+    fn a_start_with_only_the_language_line_asks_for_more_context() {
+        for language in [Lang::Es, Lang::En] {
+            let budget = context_budget(own(Some(language), None, None), false);
+            assert!(budget >= 8_600, "{language:?}: {budget} bytes of context");
+        }
+    }
+
+    #[test]
+    fn what_the_hook_knows_it_prints_comes_out_of_the_context() {
+        let notice = block_notice(Some(Lang::Es), Some("an old block"), version("0.88.0"), Profile::Prod).expect("a block that differs");
+        let block = tool_failures::rules_block(Lang::Es, &[eza_rule()], now_ms());
+        let printed = |compacted, notice, rules| {
+            session_start_text(&context("x", 0), None, compacted, Some(Lang::Es), notice, rules).unwrap().len()
+        };
+        let plain = context_budget(own(Some(Lang::Es), None, None), false);
+        let with = context_budget(own(Some(Lang::Es), Some(&block), Some(&notice)), true);
+        assert_eq!(plain - with, printed(true, Some(notice.as_str()), Some(block.as_str())) - printed(false, None, None));
+    }
+
+    #[test]
+    fn a_cause_is_cut_at_a_characters_edge() {
+        assert_eq!(within_bytes("€€", 4), "€");
+        assert_eq!(within_bytes("ab", 5), "ab");
+        assert_eq!(within_bytes("€", 2), "");
+    }
+
+    #[test]
+    fn the_late_lines_fit_their_reserve() {
+        let failed = Health { embedder_error: Some("é".repeat(1_000)), ..health("failed") };
+        let named = |name: String, id: String| clawg_core::memory::registry::ListedSuggestion {
+            other_id: id,
+            other_name: Some(name),
+            reason: "folder_name".into(),
+            created_at: 1,
+        };
+        let longest = named("ñ".repeat(255), format!("{}-1a2b", "n".repeat(255)));
+        let fitting = named("ñ".repeat(40), format!("{}-1a2b", "n".repeat(38)));
+        let mut suggestions = vec![fitting.clone(), fitting];
+        suggestions.extend(std::iter::repeat_n(longest, 10_000));
+        let late = Context { suggestions, conclusions_to_review: 10_000, ..context("x", 10_000) };
+        for language in [Lang::Es, Lang::En] {
+            let without = session_start_text(&context("x", 0), None, false, Some(language), None, None).unwrap().len();
+            let with = session_start_text(&late, Some(&failed), false, Some(language), None, None).unwrap().len();
+            assert!(with - without <= LATE_LINES, "{language:?}: {} bytes of late lines", with - without);
+        }
     }
 
     #[tokio::test]
@@ -2340,9 +2572,11 @@ mod tests {
         for language in [Lang::Es, Lang::En] {
             let block = tool_failures::rules_block(language, &worst, now_ms());
             let without = session_start_text(&full, Some(&failed), true, Some(language), Some(&notice), None).unwrap().len() - "x".len();
-            let with = session_start_text(&full, Some(&failed), true, Some(language), Some(&notice), Some(&block)).unwrap().len() - "x".len();
             assert!(without < 2_000, "{without} bytes added without the rules");
-            assert!(context_budget(Some(&block)) + with <= 10_000, "{language:?}: {with} bytes added with a context of {}", context_budget(Some(&block)));
+            let budget = context_budget(own(Some(language), Some(&block), Some(&notice)), true);
+            let filled = Context { prompt: "y".repeat(budget), ..full.clone() };
+            let total = session_start_text(&filled, Some(&failed), true, Some(language), Some(&notice), Some(&block)).unwrap().len();
+            assert!(total <= CLIENT_LIMIT, "{language:?}: {total} bytes printed with a context of {budget}");
         }
     }
 }

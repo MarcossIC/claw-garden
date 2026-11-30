@@ -5,6 +5,7 @@
 //! sentence; the rest of a finding is the same in every language, so a script
 //! reads it alike whatever the user chose.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use clawg_core::memory::backup::{parse_snapshot_time, ProbeState, SchemaPlan, StoreProbe};
@@ -25,7 +26,7 @@ use serde_json::json;
 use super::finding::{Finding, Severity};
 use super::Analysis;
 use crate::daemon::socket::SocketError;
-use crate::hook_log::{Outcome, Run};
+use crate::hook_log::{Event, Outcome, Run};
 use crate::mcp::server::FALLBACK_AGENT_ID;
 use crate::setup::Freshness;
 use crate::tool_failures::Rule;
@@ -1064,20 +1065,25 @@ const RUNS_IN_EVIDENCE: usize = 20;
 /// are no fault, and which are is not known yet. Without runs, an installed
 /// hook says none is recorded, which does not prove it never ran, since a line
 /// that cannot be written in time is left out; and no hook says nothing.
-pub fn hook_runs(lang: Lang, runs: &[Run], hook_installed: bool, now_ms: i64, profile: Profile) -> Vec<Finding> {
+pub fn hook_runs(lang: Lang, every_run: &[Run], hook_installed: bool, now_ms: i64, profile: Profile) -> Vec<Finding> {
+    let runs: Vec<Run> = every_run.iter().filter(|run| run.event == Event::SessionStart).cloned().collect();
+    let mut by_event: BTreeMap<Event, BTreeMap<Outcome, usize>> = BTreeMap::new();
+    for run in every_run {
+        *by_event.entry(run.event).or_default().entry(run.outcome).or_default() += 1;
+    }
     if runs.is_empty() {
         if !hook_installed {
             return Vec::new();
         }
         let message = match lang {
-            Lang::En => "the Cursor hook is installed and no run is recorded yet: open a new chat in Cursor and run \
-                         `clawg doctor` again. A missing line does not tell whether the hook ran, since writing it \
-                         can fail without stopping the hook",
-            Lang::Es => "el hook de Cursor está instalado y todavía no hay corridas registradas: abre un chat nuevo en \
-                         Cursor y corre `clawg doctor` otra vez. Una línea que falta no dice si el hook corrió, porque \
-                         escribirla puede fallar sin frenar el hook",
+            Lang::En => "the Cursor hook is installed and no session start is recorded yet: open a new chat in Cursor \
+                         and run `clawg doctor` again. A missing line does not tell whether the hook ran, since writing \
+                         it can fail without stopping the hook",
+            Lang::Es => "el hook de Cursor está instalado y todavía no hay ningún inicio de sesión registrado: abre un \
+                         chat nuevo en Cursor y corre `clawg doctor` otra vez. Una línea que falta no dice si el hook \
+                         corrió, porque escribirla puede fallar sin frenar el hook",
         };
-        let evidence = json!({ "cursor_hook_installed": true, "total": 0, "runs": [] });
+        let evidence = json!({ "cursor_hook_installed": true, "total": 0, "runs": [], "by_event": by_event });
         return vec![Finding::new("hooks.runs", Severity::Info, "not_run", message)
             .evidence(evidence)
             .step(with_profile("clawg doctor", profile))];
@@ -1094,7 +1100,7 @@ pub fn hook_runs(lang: Lang, runs: &[Run], hook_installed: bool, now_ms: i64, pr
         format!("{}  {}  {}  {}", age(lang, now_ms.saturating_sub(run.at_ms)), run.client, folder_name(lang, run), what_happened(lang, run))
     });
     let message = std::iter::once(heading).chain(lines).collect::<Vec<_>>().join("\n");
-    let evidence = json!({ "cursor_hook_installed": hook_installed, "total": runs.len(), "runs": newest });
+    let evidence = json!({ "cursor_hook_installed": hook_installed, "total": runs.len(), "runs": newest, "by_event": by_event });
     vec![Finding::new("hooks.runs", Severity::Info, "recent", message).evidence(evidence)]
 }
 
@@ -1311,6 +1317,12 @@ fn what_happened(lang: Lang, run: &Run) -> String {
         (Outcome::BadInput, Lang::Es) => "la entrada no se pudo leer",
         (Outcome::OtherClient, Lang::En) => "a Claude Code hook that Cursor runs",
         (Outcome::OtherClient, Lang::Es) => "un hook de Claude Code que corre Cursor",
+        (Outcome::SummaryAsked, Lang::En) => "asked for the session summary",
+        (Outcome::SummaryAsked, Lang::Es) => "pidió el resumen de la sesión",
+        (Outcome::SummaryNotDue, Lang::En) => "no summary was due",
+        (Outcome::SummaryNotDue, Lang::Es) => "no tocaba pedir el resumen",
+        (Outcome::Ended, Lang::En) => "the session ended",
+        (Outcome::Ended, Lang::Es) => "la sesión terminó",
     };
     match (lang, run.bytes) {
         (Lang::En, 0) => format!("nothing: {reason}"),
@@ -2049,7 +2061,39 @@ mod tests {
             folder: Some("/c:/Users/me/claw-garden".into()),
             cursor_version: Some("3.28.0".into()),
             input_keys: vec!["workspace_roots".into()],
+            event: Event::SessionStart,
         }
+    }
+
+    #[test]
+    fn the_hook_runs_count_each_event_and_list_only_the_starts() {
+        let mut runs = vec![hook_run(9, Outcome::Injected), hook_run(3, Outcome::Injected)];
+        for (minutes_ago, event, outcome) in [
+            (8, Event::UserPromptSubmit, Outcome::EmptyContext),
+            (7, Event::UserPromptSubmit, Outcome::EmptyContext),
+            (6, Event::Stop, Outcome::SummaryAsked),
+            (5, Event::Stop, Outcome::SummaryNotDue),
+            (1, Event::SessionEnd, Outcome::Ended),
+        ] {
+            runs.push(Run { event, ..hook_run(minutes_ago, outcome) });
+        }
+        let found = hook_runs(Lang::En, &runs, true, NOW, Profile::Prod);
+        assert_eq!(found[0].evidence["total"], 2, "only the session starts are listed");
+        assert_eq!(found[0].evidence["runs"].as_array().unwrap().len(), 2);
+        assert_eq!(found[0].message.lines().count(), 3, "{}", found[0].message);
+        assert_eq!(
+            found[0].evidence["by_event"],
+            json!({
+                "session_start": { "injected": 2 },
+                "user_prompt_submit": { "empty_context": 2 },
+                "stop": { "summary_asked": 1, "summary_not_due": 1 },
+                "session_end": { "ended": 1 },
+            })
+        );
+        let only_prompts = vec![Run { event: Event::UserPromptSubmit, ..hook_run(1, Outcome::EmptyContext) }];
+        let not_run = &hook_runs(Lang::En, &only_prompts, true, NOW, Profile::Prod)[0];
+        assert_eq!(not_run.reason_code, "not_run");
+        assert!(not_run.message.contains("no session start is recorded"), "the other events are runs too: {}", not_run.message);
     }
 
     #[test]

@@ -318,10 +318,11 @@ pub enum Command {
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Have the Cursor CLI review a change with this profile's memory, able
-    /// to read but not to write, and record its session: the instructions
-    /// come from a file, the message from stdin, and the report goes to
-    /// stdout with a line on the session.
+    /// Have the Cursor CLI review a change blind to this profile's memory,
+    /// able to read the code but not to write, record its session and save
+    /// its report as unverified findings: the instructions come from a file,
+    /// the message from stdin, and the report goes to stdout with a line on
+    /// the session.
     Review(ReviewOpts),
     /// Add or remove a directory on the user PATH (Windows). The installer
     /// runs this so `clawg` works from any new terminal.
@@ -351,7 +352,7 @@ pub struct ReviewOpts {
     /// words. The default lets it read the history.
     #[arg(long = "allow", value_name = "COMMAND", default_values_t = crate::review::DEFAULT_ALLOW.map(String::from))]
     pub allow: Vec<String>,
-    /// The agent id the reviewer reads memories as.
+    /// The agent id the review's session and saved report are recorded as.
     #[arg(long, value_parser = parse_agent, default_value = crate::review::DEFAULT_AGENT)]
     pub agent: String,
     /// The Cursor CLI to run. Without it, where its installer puts it.
@@ -748,6 +749,10 @@ pub enum MetricsAction {
         /// whole, however old.
         #[arg(long, value_name = "ID", conflicts_with = "by")]
         session: Option<String>,
+        /// Also sum the sessions of `clawg review`, which are left out so
+        /// that the totals are those of the work sessions.
+        #[arg(long, conflicts_with = "session")]
+        with_reviews: bool,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -1952,7 +1957,12 @@ mod tests {
             panic!("metrics sessions")
         };
         assert_eq!(session.as_deref(), Some("2f1c9e9a"));
-        for refused in [&["--session", "s", "--by", "agent"][..], &["--by", "version"], &["--since", "soon"]] {
+        let Command::Metrics { action: MetricsAction::Sessions { with_reviews, .. } } = parse(&["clawg", "metrics", "sessions", "--with-reviews"]).command
+        else {
+            panic!("metrics sessions")
+        };
+        assert!(with_reviews);
+        for refused in [&["--session", "s", "--by", "agent"][..], &["--by", "version"], &["--since", "soon"], &["--session", "s", "--with-reviews"]] {
             let args = [&["clawg", "metrics", "sessions"][..], refused].concat();
             assert!(Cli::try_parse_from(args).is_err(), "{refused:?}");
         }

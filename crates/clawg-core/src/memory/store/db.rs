@@ -1340,6 +1340,7 @@ mod tests {
             .call(|c| c.query_row("SELECT MAX(version) FROM refinery_schema_history", [], |r| r.get(0)))
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         assert_eq!(top, backup::latest_known());
     }
 
@@ -1363,6 +1364,7 @@ mod tests {
             })
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         assert_eq!(content, "seeded on disk");
         assert_eq!(indexes, ["idx_memory_agent_created", "idx_memory_session_summary"]);
     }
@@ -1416,6 +1418,7 @@ mod tests {
             })
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         let active = |id: i64, agent: Option<&str>| (id, agent.map(str::to_owned), "active".to_string());
         assert_eq!(
             rows,
@@ -1471,6 +1474,7 @@ mod tests {
             })
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         assert_eq!(
             rows,
             vec![
@@ -1535,6 +1539,7 @@ mod tests {
             })
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         let contents: Vec<&str> = rows.iter().map(|r| r.2.as_str()).collect();
         assert_eq!(contents.len(), 4, "migrating loses no row");
         assert_eq!(rows[0].5.as_deref(), Some("storage/engine"));
@@ -1600,6 +1605,7 @@ mod tests {
             })
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         assert_eq!(before.1.len(), 4);
         let origin = names.iter().position(|n| n == "origin_project").expect("the column exists");
         let origins: Vec<_> = rows.iter_mut().map(|r| r.remove(origin)).collect();
@@ -1665,6 +1671,7 @@ mod tests {
             })
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         assert_eq!(before.len(), 5);
         assert_eq!(after, before, "migrating changes no row and no root");
         assert_eq!((remotes, supersedes), (0, 0));
@@ -1726,6 +1733,7 @@ mod tests {
             })
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         assert_eq!(before.len(), 3);
         assert_eq!(after, before, "migrating changes no row");
         assert!(index.contains("(COALESCE(project_id, ''), content_hash, created_at)"), "{index}");
@@ -1782,6 +1790,7 @@ mod tests {
             })
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         assert_eq!(before.len(), 2);
         assert_eq!(after, before, "migrating changes no row");
         assert_eq!(journal, [0, 0, 0, 0], "the journal starts empty");
@@ -1963,6 +1972,7 @@ mod tests {
         assert_eq!(listed(Some(app.clone())).await, vec![10, 11]);
         assert_eq!(listed(Some(api_collided.clone())).await, vec![13]);
         assert_eq!(listed(None).await, vec![1, 18]);
+        store.conn.clone().close().await.unwrap();
 
         let facts_after = crate::memory::projects::inspect::inspect(dir.path()).facts.expect("facts after");
         assert_eq!((facts_after.projects, facts_after.remotes), (facts_before.projects, facts_before.remotes));
@@ -2049,6 +2059,7 @@ mod tests {
         for id in ["app-1a2b", "copia-85a9", "idea", "unknown-9f9f"] {
             assert_eq!(crate::memory::projects::merge::canonical(&store, id).await.unwrap(), id);
         }
+        store.conn.clone().close().await.unwrap();
         let snapshots = std::fs::read_dir(crate::paths::backups_dir(dir.path())).unwrap().count();
         assert_eq!(snapshots, 1, "the pre-migration snapshot is the way back");
     }
@@ -2137,6 +2148,7 @@ mod tests {
             })
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         // V29 adds a column to `project`, so compare it by its V28 columns.
         let trim = |w: Vec<Whole>| -> Vec<Whole> {
             w.into_iter()
@@ -2228,6 +2240,7 @@ mod tests {
             })
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         assert_eq!(after, before, "migrating changes no row");
         assert_eq!(declared, 0, "no subfolder is declared");
         let snapshots = std::fs::read_dir(crate::paths::backups_dir(dir.path())).unwrap().count();
@@ -2342,6 +2355,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1, "the pre-migration snapshot is the way back");
 
         let undone = crate::memory::portability::undo::undo_import(&store, &crate::memory::portability::RunningImports::default(), &backups, 1, false).await.unwrap();
+        store.conn.clone().close().await.unwrap();
         assert_eq!(undone.removed, vec![20, 21], "the rows it inserted go");
         assert_eq!(undone.restored, vec![10], "the row it replaced comes back");
         assert_eq!(undone.unfilled, vec![12], "the link it filled is emptied");
@@ -2418,7 +2432,8 @@ mod tests {
         let dir = crate::test_dir::test_dir();
         seed_on_disk(dir.path(), None).await;
 
-        let _store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+        store.conn.clone().close().await.unwrap();
 
         assert!(files_in(&dir.path().join("backups")).is_empty());
     }
@@ -2426,7 +2441,8 @@ mod tests {
     #[tokio::test]
     async fn a_new_database_takes_no_snapshot() {
         let dir = crate::test_dir::test_dir();
-        let _store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+        store.conn.clone().close().await.unwrap();
         assert!(files_in(&dir.path().join("backups")).is_empty());
     }
 
@@ -2692,6 +2708,7 @@ mod tests {
             })
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         assert_eq!(limit, 32766, "open(): expected 32766, got {limit}");
     }
 
@@ -2731,6 +2748,7 @@ mod tests {
             .call(|c| -> rusqlite::Result<String> { c.query_row("PRAGMA journal_mode", [], |r| r.get(0)) })
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         assert!(mode.eq_ignore_ascii_case("wal"), "expected journal_mode wal, got {mode}");
     }
 
@@ -2744,6 +2762,7 @@ mod tests {
             .call(|c| -> rusqlite::Result<i64> { c.query_row("PRAGMA synchronous", [], |r| r.get(0)) })
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         assert_eq!(synchronous, 1, "expected synchronous=NORMAL (1), got {synchronous}");
     }
 
@@ -2757,6 +2776,7 @@ mod tests {
             .call(|c| -> rusqlite::Result<i64> { c.query_row("PRAGMA journal_size_limit", [], |r| r.get(0)) })
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         assert_eq!(limit, 64 * 1024 * 1024, "expected a 64 MiB WAL limit, got {limit}");
     }
 
@@ -3479,11 +3499,13 @@ mod tests {
             "a clone is still alive, so the store must still be held"
         );
 
+        // Closing the connection leaves the lock to the clone, which still holds it.
+        b.conn.clone().close().await.unwrap();
         drop(b);
-        MemoryStore::open(dir.path(), StoreHolder::Eval)
+        let c = MemoryStore::open(dir.path(), StoreHolder::Eval)
             .await
-            .map(|_| ())
             .expect("the last clone is gone, so the store is free");
+        c.conn.clone().close().await.unwrap();
     }
 
     /// The in-memory test store has nothing to exclude anybody from.
@@ -3506,7 +3528,7 @@ mod tests {
 
         for base in [&fresh, &open] {
             let store = MemoryStore::open(base, StoreHolder::Eval).await.unwrap();
-            drop(store);
+            store.conn.clone().close().await.unwrap();
             assert_eq!(crate::private_dir::mode_of(base), 0o700, "{}", base.display());
         }
     }

@@ -2119,6 +2119,7 @@ mod tests {
             "the control must miss M — otherwise the assertion above proves nothing about the \
              lexical channel"
         );
+        store.close().await.unwrap();
     }
 
     // --- recreate_fts_with_tokenizer / tokenizer-diff guard -----------------
@@ -2141,6 +2142,8 @@ mod tests {
             migrated_sql, rebuilt_same_sql,
             "rebuilding with the exact tokenizer the migration used must produce byte-identical DDL"
         );
+        store_a.close().await.unwrap();
+        store_b.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -2160,6 +2163,8 @@ mod tests {
             "a direct substring substitution of the tokenizer clause must reproduce the rebuilt DDL exactly — \
              any other divergence means the rebuild's formatting drifted from the migration's"
         );
+        store_a.close().await.unwrap();
+        store_c.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -2170,6 +2175,7 @@ mod tests {
             Err(EvalError::UnknownTokenizer(t)) => assert_eq!(t, "porter"),
             other => panic!("expected UnknownTokenizer, got {other:?}"),
         }
+        store.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -2201,6 +2207,7 @@ mod tests {
             .await
             .expect("trigram tokenizer must find a 3-char substring of the inserted content");
         assert_eq!(found, id);
+        store.close().await.unwrap();
     }
 
     #[test]
@@ -2465,6 +2472,7 @@ mod tests {
         assert_eq!(rows[0].1, "user_preference");
         assert_eq!(rows[0].2, 9.5);
         assert_eq!(rows[0].3, 1, "importance >= 9 on a user_preference is the tier-1 fast track");
+        runtime.close().await.expect("the store closes");
     }
 
     #[tokio::test]
@@ -2507,6 +2515,7 @@ mod tests {
                 EvalConflictPair { new_id: 3, old_id: 1, distance: None, escalated: true },
             ]
         );
+        runtime.close().await.expect("the store closes");
     }
 
     /// Puts a text where its first word says: `base` and `near` land 0.2
@@ -2586,6 +2595,7 @@ mod tests {
         assert_eq!(stored.1, "agent-save");
         assert_eq!(stored.2.as_deref(), Some("project-save"));
         assert_eq!(stored.3.as_deref(), Some("build/tool"));
+        runtime.close().await.expect("the store closes");
     }
 
     #[tokio::test]
@@ -2629,6 +2639,7 @@ mod tests {
         }
         let runtime = ingest.finish().await.unwrap();
         assert!(stored_rows(&runtime).await.is_empty(), "nothing is queued for an invalid key");
+        runtime.close().await.expect("the store closes");
     }
 
     #[tokio::test]
@@ -2655,6 +2666,7 @@ mod tests {
 
         let pieces: Vec<&str> = pieces.iter().map(String::as_str).collect();
         assert_eq!(join_pieces(&pieces), text);
+        runtime.close().await.expect("the store closes");
     }
 
     #[test]
@@ -2700,6 +2712,7 @@ mod tests {
             assert_eq!(from, base);
             assert_eq!(distance.to_bits(), knn[&to].to_bits(), "row {to}");
         }
+        runtime.close().await.expect("the store closes");
     }
 
     #[tokio::test]
@@ -2713,6 +2726,7 @@ mod tests {
             .unwrap();
         assert!(row_distances(&runtime, &[], &[1]).await.unwrap().is_empty());
         assert!(row_distances(&runtime, &[1], &[]).await.unwrap().is_empty());
+        runtime.close().await.expect("the store closes");
     }
 
     #[tokio::test]
@@ -2734,6 +2748,7 @@ mod tests {
             .collect();
         assert_eq!(with_vector, vec![new, other], "only the superseded row lost its vector");
         assert_eq!(drop_superseded_vectors(&runtime).await.unwrap(), 0, "nothing is left to drop");
+        runtime.close().await.expect("the store closes");
     }
 
     async fn fts_rows(runtime: &MemoryRuntime, word: &'static str) -> Vec<i64> {
@@ -2762,6 +2777,7 @@ mod tests {
         assert!(fts_rows(&runtime, "cargo").await.is_empty(), "the superseded row is out of the index");
         assert_eq!(fts_rows(&runtime, "make").await, vec![new]);
         assert_eq!(fts_rows(&runtime, "build").await, vec![new], "a word both rows hold finds only the live one");
+        runtime.close().await.expect("the store closes");
     }
 
     #[tokio::test]
@@ -2777,6 +2793,7 @@ mod tests {
             "the workspace tree hangs off this directory, so it is what keeps every write inside the caller's temp dir"
         );
         assert!(runtime.embedder_ready(), "the query side needs the same embedder that stored the rows");
+        runtime.close().await.expect("the store closes");
     }
 
     /// 600 ids is past the tracker's 500-entry size trigger, so a LIVE tracker
@@ -2804,6 +2821,7 @@ mod tests {
             before,
             "a measurement run must not move the rows it measures"
         );
+        runtime.close().await.expect("the store closes");
     }
 
     #[test]
@@ -2833,6 +2851,7 @@ mod tests {
         assert_eq!(doc_paths(root.path()).unwrap(), ["README.md"]);
         assert!(is_code_path("src/lib.rs") && !is_code_path("README.md"));
         assert_eq!(hits[0], EvalDocHit { path: "README.md".into(), breadcrumb: "README.md > Guía > Uso".into() });
+        index.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3092,6 +3111,7 @@ second
         let result = index.index(root.path(), &[]).await;
 
         assert!(matches!(result, Err(EvalError::Insert(ref e)) if e.contains("a.md")), "{result:?}");
+        index.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3117,6 +3137,7 @@ second
         };
         let gap = created(fresh).await - created(old).await;
         assert!((gap - (30 * DAY_MS) as i64).abs() < 60_000, "gap was {gap} ms");
+        store.close().await.unwrap();
     }
 
     /// A row of `agent` (none for a row no agent saved) in `project`.
@@ -3182,6 +3203,7 @@ second
         .await
         .unwrap();
         assert!(!own_reach.iter().any(|h| h.id == other), "the agent's own reach must not read b's row");
+        store.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3201,6 +3223,7 @@ second
         ids.sort_unstable();
         assert_eq!(ids, vec![in_p, unscoped, preference]);
         assert!(!ids.contains(&in_q));
+        store.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3227,6 +3250,7 @@ second
         for (d, o) in daemons.hits.iter().zip(&own) {
             assert!((d.score - o.score).abs() < 1e-9, "{} scored {} and {}", d.id, d.score, o.score);
         }
+        store.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3249,6 +3273,7 @@ second
         assert_eq!(accessed.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [fact, summary]);
         assert!((cosine_from_distance(0.0) - 1.0).abs() < 1e-12);
         assert!((cosine_from_distance(found.hits[0].distance) - 0.99).abs() < 1e-3);
+        store.close().await.unwrap();
     }
 
     // --- copy_background --------------------------------------------------
@@ -3388,6 +3413,7 @@ second
         assert_eq!(applied.iter().map(|m| m.version).max(), Some(latest_known()));
         assert_eq!(store.composition().await.unwrap().rows, 1);
         assert_eq!(std::fs::read(&snapshot).unwrap(), before);
+        store.close().await.unwrap();
     }
 
     fn counts(of: &[EvalCount]) -> Vec<(Option<&str>, u64)> {
@@ -3436,6 +3462,7 @@ second
                 EvalPlacement { origin_project: "engram-app".to_string(), project: Some("App".to_string()), rows: 1 },
             ]
         );
+        store.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3490,6 +3517,7 @@ second
             let resolved = store.resolve_cases(&[case(Some("app"), &[])]).await.unwrap();
 
             assert_eq!(resolved[0].project_id.as_deref(), Some(id));
+            store.close().await.unwrap();
         }
     }
 
@@ -3515,6 +3543,7 @@ second
         let deleted = store.resolve_cases(&[case(Some("gone-3333"), &[])]).await.unwrap_err();
         assert!(matches!(deleted, EvalResolveError::DeletedProject { .. }), "{deleted:?}");
         assert!(deleted.to_string().contains("c1"), "{deleted}");
+        store.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3547,6 +3576,7 @@ second
         assert_eq!(save.text, join_pieces(&texts));
         assert_eq!(save.lang, "en");
         assert!(!save.is_last_summary);
+        store.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3562,6 +3592,7 @@ second
 
             assert!(matches!(&refused, EvalResolveError::NoLiveRow { origin: o, .. } if o == origin), "{refused:?}");
         }
+        store.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3584,6 +3615,7 @@ second
         let read = store.resolve_cases(&[case(Some("p"), &["engram:preference", "engram:none"])]).await.unwrap();
         assert_eq!(read[0].expected.len(), 2);
         assert!(store.resolve_cases(&[case(None, &["engram:q"])]).await.is_ok());
+        store.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3600,6 +3632,7 @@ second
         let resolved = store.resolve_cases(&[case(Some("p"), &["engram:older", "engram:newer"])]).await.unwrap();
 
         assert_eq!(resolved[0].expected.iter().map(|s| s.is_last_summary).collect::<Vec<_>>(), vec![false, true]);
+        store.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3618,5 +3651,6 @@ second
         assert_eq!(both.len(), 2, "{both:?}");
         assert!(both.contains(&near));
         assert!(store.lexical_search("zanzibar", "someone-else", 10).await.is_empty());
+        store.close().await.unwrap();
     }
 }

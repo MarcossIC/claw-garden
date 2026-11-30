@@ -748,6 +748,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        store.conn.clone().close().await.unwrap();
 
         assert_eq!(parse_snapshot_name(&path.file_name().unwrap().to_string_lossy()), Some(Reason::Manual));
         assert_eq!(contents(&path), vec!["only in the wal".to_string()]);
@@ -780,6 +781,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        store.conn.clone().close().await.unwrap();
 
         let c = rusqlite::Connection::open(&path).unwrap();
         let lexical: i64 = c
@@ -855,6 +857,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        store.conn.clone().close().await.unwrap();
 
         let mut expected: Vec<String> = auto[3..].to_vec();
         expected.push(new.file_name().unwrap().to_string_lossy().into_owned());
@@ -1039,7 +1042,7 @@ mod tests {
         let copy = elsewhere.path().join("copy.db");
         std::fs::copy(live.path().join("memory.db"), &copy).unwrap();
         std::fs::copy(live.path().join("memory.db-wal"), elsewhere.path().join("copy.db-wal")).unwrap();
-        drop(store);
+        store.conn.clone().close().await.unwrap();
         let target = crate::test_dir::test_dir();
         seed_on_disk(target.path(), None).await;
         let before = std::fs::read(target.path().join("memory.db")).unwrap();
@@ -1106,6 +1109,7 @@ mod tests {
             .call(|c| c.query_row("SELECT MAX(version) FROM refinery_schema_history", [], |r| r.get(0)))
             .await
             .unwrap();
+        store.conn.clone().close().await.unwrap();
         assert_eq!(top, latest_known());
         let reasons: Vec<Option<Reason>> = files_in(&dir.path().join("backups"))
             .iter()

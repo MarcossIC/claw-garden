@@ -853,6 +853,12 @@ pub(crate) fn suggestion_lines(lang: Lang, suggestions: &[ListedSuggestion]) -> 
 /// the little room the hook has.
 const NOTED_SUGGESTIONS: usize = 2;
 
+/// The bytes a project takes at most to be named in that line, its name and
+/// id together: a project nobody renamed is named after its folder, which has
+/// no length of its own, and the id is never cut, since `answer_suggestion`
+/// takes it. A longer one is counted with the rest.
+const NOTED_BYTES: usize = 128;
+
 /// The one line `session-start` gives the pending suggestions: the other
 /// projects, and that `recall_context` and `answer_suggestion` take it from
 /// there.
@@ -862,13 +868,32 @@ pub(crate) fn suggestion_note(lang: Lang, suggestions: &[ListedSuggestion]) -> O
     }
     let mut others: Vec<String> = suggestions
         .iter()
-        .take(NOTED_SUGGESTIONS)
         .map(|s| match &s.other_name {
             Some(name) => format!("{name} ({})", s.other_id),
             None => s.other_id.clone(),
         })
+        .filter(|named| named.len() <= NOTED_BYTES)
+        .take(NOTED_SUGGESTIONS)
         .collect();
-    let more = suggestions.len().saturating_sub(NOTED_SUGGESTIONS);
+    let more = suggestions.len() - others.len();
+    if others.is_empty() {
+        let others = match (lang, more) {
+            (Lang::En, 1) => "another project".to_string(),
+            (Lang::En, n) => format!("{n} other projects"),
+            (Lang::Es, 1) => "otro proyecto".to_string(),
+            (Lang::Es, n) => format!("otros {n} proyectos"),
+        };
+        return Some(match lang {
+            Lang::En => format!(
+                "This project may be the same as {others}. Ask the user, and record their answer with \
+                 `answer_suggestion`; `recall_context` says which and why."
+            ),
+            Lang::Es => format!(
+                "Este proyecto puede ser el mismo que {others}. Pregúntale a la persona y registra su \
+                 respuesta con `answer_suggestion`; `recall_context` dice cuáles y por qué."
+            ),
+        });
+    }
     if more > 0 {
         others.push(match lang {
             Lang::En => format!("{more} more"),
@@ -2684,6 +2709,26 @@ mod tests {
              workspace está vacío; eso no significa que no haya memorias."
         );
         assert_eq!(format_sharing(Lang::Es, &Ok(SharingPolicy::default()), "a"), "compartido: lee y cambia las memorias de todos los agentes");
+    }
+
+    #[test]
+    fn a_project_too_long_to_name_is_counted_with_the_rest() {
+        let named = |name: &str| ListedSuggestion {
+            other_id: format!("{name}-1a2b"),
+            other_name: Some(name.into()),
+            reason: "folder_name".into(),
+            created_at: 1,
+        };
+        let long = "ñ".repeat(255);
+        let note = suggestion_note(Lang::En, &[named("notas"), named(&long), named("api")]).unwrap();
+        assert!(note.contains("notas (notas-1a2b), api (api-1a2b), 1 more."), "the one that fits is named in its place: {note}");
+        let note = suggestion_note(Lang::Es, &[named(&long), named(&long)]).unwrap();
+        assert!(note.starts_with("Este proyecto puede ser el mismo que otros 2 proyectos."), "{note}");
+        assert!(!note.contains('ñ'), "{note}");
+        let note = suggestion_note(Lang::En, &[named(&long)]).unwrap();
+        assert!(note.starts_with("This project may be the same as another project."), "{note}");
+        let note = suggestion_note(Lang::Es, &[named(&long)]).unwrap();
+        assert!(note.starts_with("Este proyecto puede ser el mismo que otro proyecto."), "{note}");
     }
 
     #[test]

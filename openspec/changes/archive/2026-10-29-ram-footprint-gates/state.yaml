@@ -15,7 +15,7 @@ artifacts:
 gates:
   "C": closed  # View: la vista mapeada (C′) queda; File no pasa y Revert no aplica
   "D": closed  # no pasó su puerta en la primera pasada; va con import-job (87)
-  "B": pending  # segunda pasada con hooks, decide B: necesita autorización
+  "B": closed  # cerrado sin cambio el 2026-11-29: medido en prod del 21 al 29-11 con hooks en uso diario, ningún día llegó a más de la mitad de cargas por un wake sin usar (máximo 48 %, la semana 49 de 139); lo cierra daily-use-fixes
   "E": pending  # segunda pasada con hooks, decide E: necesita autorización
 after_archive:  # fuera del cambio
   - "la segunda pasada, con los hooks instalados, decide B y E: necesita autorización explícita (instalar los hooks y leer metrics.db y serve.log de prod)"

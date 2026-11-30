@@ -41,11 +41,15 @@ Se publica lo anterior y se instalan los hooks de Claude Code en un repositorio 
 - `clawg doctor` no da errores y `ingest.failed` queda en 0;
 - una memoria guardada desde Cursor aparece en Claude Code y al revés, en el proyecto correcto (sale del piloto: Cursor tuvo 0 sesiones en tres semanas);
 - ninguna ventana se abre sola;
-- la RAM es aceptable: esta semana decide el brazo B de ram-footprint-gates, porque cada evento de hook despierta el modelo.
+- la RAM es aceptable: el brazo B de ram-footprint-gates se cerró sin cambio el 2026-11-29, porque ningún día de la semana medida pasó su umbral (máximo 48 % de cargas por un `wake` sin usar; [daily-use-fixes](changes/archive/2026-11-29-daily-use-fixes/plan.md)).
 
 ## En la nube mientras corre el piloto
 
 **Hecho:** [summary-on-stop](changes/archive/2026-11-23-summary-on-stop/plan.md) (142), archivado el 2026-11-23: cuando el agente de Claude Code termina un turno de una sesión que guardó algo sin `session_summary`, clawg se lo pide una sola vez y lo deja terminar. Queda en local, después de publicar, correr `clawg setup claude-code` otra vez y leer en `clawg metrics sessions` cuántas sesiones dejan resumen.
+
+**Hecho:** [daily-use-fixes](changes/archive/2026-11-29-daily-use-fixes/plan.md) (145), archivado el 2026-11-29, que sale en 0.97.0. Arregla lo que mostró la primera semana de la meta: el resumen de la sesión anterior llegaba recortado en 14 de 59 arranques, y ahora el contexto se pide con lo que el hook deja de los 10.000 bytes y el resumen de 2.500 caracteres. Cursor con varias carpetas cuenta su sesión, los otros hooks dejan su renglón, `metrics sessions` cuenta los pedidos de resumen y deja afuera las revisiones, y `doctor` deja de avisar versiones vivas falsas. Queda en local, después de publicar, correr `clawg setup claude-code` y `clawg setup cursor` otra vez y medir a los tres días cuántos arranques traen el resumen entero ([pendiente](changes/archive/2026-11-29-daily-use-fixes/plan.md#verificación)).
+
+**Hecho:** [review-memory](changes/archive/2026-11-30-review-memory/plan.md) (146), archivado el 2026-11-30, que sale en 0.98.0. `clawg review` revisa a ciegas, sin el servidor de clawg, porque la memoria guarda el razonamiento de las sesiones que escribieron el cambio. El informe queda guardado en el proyecto revisado como hallazgos sin verificar, con el veredicto, el modelo y la sesión. El modelo y los tokens ya se registraban, y con ellos se calcula el precio. Queda en local, después de publicar, mirar en `clawg metrics sessions --with-reviews` un save y ninguna llamada por revisión.
 
 **Hecho:** [cursor-review](changes/archive/2026-11-26-cursor-review/plan.md) (144), archivado el 2026-11-26, que sale en 0.96.0. Es una función nueva que la etapa no traía, pedida para aprovechar los modelos de una suscripción de Cursor en la revisión. `clawg review` lanza el CLI de Cursor como revisor: lee el código y la memoria del proyecto y no escribe. Su sesión queda registrada con sus llamadas, sus tokens, su modelo y su veredicto. Un cambio mediano lo revisa sólo `clawg review`, y uno grande `change-reviewer` y `clawg review` en paralelo. Contar los tokens de Claude Code, la otra mitad de la comparación, queda como un cambio aparte que retoma [session-tokens](changes/archive/2026-11-22-session-tokens/exploration.md).
 

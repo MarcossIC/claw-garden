@@ -1,7 +1,11 @@
-//! The record of `clawg hook session-start`: one JSON line per run in
+//! The record of the hooks: one JSON line per run of `session-start` in
 //! `<data>/hook-runs.jsonl`, so that a session that starts without memory
 //! leaves evidence of whether the hook ran, what the client sent and why
-//! nothing was injected.
+//! nothing was injected; and one per run of `user-prompt-submit`, `stop` and
+//! `session-end` in `<data>/hook-events.jsonl`, with what each did and how long
+//! it took. The others run on every turn, so they keep a file of their own and
+//! the starts keep the weeks they had. The hooks after a tool call leave no
+//! line: they make no call to the daemon and have 300 ms.
 //!
 //! The client runs the hook and reads its stdout, so nothing here may
 //! disturb it: every failure is swallowed. A line holds the names of the
@@ -18,6 +22,10 @@ use tokio::time::Instant;
 pub const FILE: &str = "hook-runs.jsonl";
 /// What the record becomes when it reaches [`ROLL_AT`].
 pub const ROLLED: &str = "hook-runs.1.jsonl";
+/// The record of the hooks other than `session-start`, which rolls the same way.
+pub const EVENTS_FILE: &str = "hook-events.jsonl";
+/// What [`EVENTS_FILE`] becomes when it reaches [`ROLL_AT`].
+pub const EVENTS_ROLLED: &str = "hook-events.1.jsonl";
 /// The size, in bytes, at which the record is renamed and a new one starts.
 pub const ROLL_AT: u64 = 64 * 1024;
 
@@ -36,7 +44,7 @@ pub fn cut(text: &str, chars: usize) -> String {
 }
 
 /// What happened to the memory in a run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// A context with text was printed.
@@ -55,12 +63,33 @@ pub enum Outcome {
     BadInput,
     /// A hook installed for Claude Code that Cursor runs.
     OtherClient,
+    /// `stop` had the agent go on with the request for the session's summary.
+    SummaryAsked,
+    /// `stop` let the agent finish: the daemon said no, or the agent already
+    /// went on from a stop.
+    SummaryNotDue,
+    /// `session-end` told the daemon the session ended.
+    Ended,
 }
 
-/// One run of `session-start`.
+/// The hook a run is of. A line written before runs named their hook is a
+/// `session-start`, the only one that left a line then.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Event {
+    #[default]
+    SessionStart,
+    UserPromptSubmit,
+    Stop,
+    SessionEnd,
+}
+
+/// One run of a hook.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
     pub at_ms: i64,
+    #[serde(default)]
+    pub event: Event,
     pub client: String,
     pub agent: String,
     pub source: Option<String>,
@@ -109,13 +138,17 @@ pub fn parse_runs(bytes: &[u8]) -> Vec<Run> {
 /// current one. Missing or unreadable files read as empty, and a damaged byte
 /// costs the line it is in, not the file.
 pub fn read_runs(dir: &Path) -> Vec<Run> {
-    [ROLLED, FILE].iter().filter_map(|name| std::fs::read(dir.join(name)).ok()).flat_map(|bytes| parse_runs(&bytes)).collect()
+    [ROLLED, FILE, EVENTS_ROLLED, EVENTS_FILE]
+        .iter()
+        .filter_map(|name| std::fs::read(dir.join(name)).ok())
+        .flat_map(|bytes| parse_runs(&bytes))
+        .collect()
 }
 
 /// Appends `run` to the record of `dir`. Any failure is swallowed, and a
 /// directory that does not exist is left that way.
 pub fn record(dir: &Path, run: &Run) {
-    let _ = append(dir, &line(run));
+    let _ = append(dir, run.event, &line(run));
 }
 
 /// [`record`], waited for until `deadline` and no later. The write runs on a
@@ -129,8 +162,11 @@ async fn wait_until(deadline: Instant, write: impl FnOnce() + Send + 'static) {
     let _ = tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(write)).await;
 }
 
-fn append(dir: &Path, line: &str) -> std::io::Result<()> {
-    append_rolled(dir, FILE, ROLLED, ROLL_AT, line)
+fn append(dir: &Path, event: Event, line: &str) -> std::io::Result<()> {
+    match event {
+        Event::SessionStart => append_rolled(dir, FILE, ROLLED, ROLL_AT, line),
+        Event::UserPromptSubmit | Event::Stop | Event::SessionEnd => append_rolled(dir, EVENTS_FILE, EVENTS_ROLLED, ROLL_AT, line),
+    }
 }
 
 /// Appends `text` to `file` of `dir` in one write, after renaming `file` to
@@ -165,6 +201,7 @@ mod tests {
             folder: Some("/c:/work/repo".into()),
             cursor_version: Some("3.28.0".into()),
             input_keys: vec!["conversation_id".into(), "workspace_roots".into()],
+            event: Event::SessionStart,
         }
     }
 
@@ -177,7 +214,7 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "at_ms", "client", "agent", "source", "outcome", "bytes", "elapsed_ms", "roots", "folder",
+                "at_ms", "event", "client", "agent", "source", "outcome", "bytes", "elapsed_ms", "roots", "folder",
                 "cursor_version", "input_keys"
             ]
         );
@@ -198,10 +235,45 @@ mod tests {
             (Outcome::TimedOut, "timed_out"),
             (Outcome::BadInput, "bad_input"),
             (Outcome::OtherClient, "other_client"),
+            (Outcome::SummaryAsked, "summary_asked"),
+            (Outcome::SummaryNotDue, "summary_not_due"),
+            (Outcome::Ended, "ended"),
         ];
         for (outcome, name) in named {
             assert_eq!(serde_json::to_value(outcome).unwrap(), name);
         }
+        let events = [
+            (Event::SessionStart, "session_start"),
+            (Event::UserPromptSubmit, "user_prompt_submit"),
+            (Event::Stop, "stop"),
+            (Event::SessionEnd, "session_end"),
+        ];
+        for (event, name) in events {
+            assert_eq!(serde_json::to_value(event).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn the_other_hooks_keep_a_record_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        record(dir.path(), &run(Outcome::Injected));
+        record(dir.path(), &Run { event: Event::Stop, ..run(Outcome::SummaryAsked) });
+        record(dir.path(), &Run { event: Event::UserPromptSubmit, ..run(Outcome::EmptyContext) });
+        let starts = parse_runs(&std::fs::read(dir.path().join(FILE)).unwrap());
+        assert_eq!(starts.iter().map(|r| r.event).collect::<Vec<_>>(), [Event::SessionStart], "the starts keep their file");
+        let others = parse_runs(&std::fs::read(dir.path().join(EVENTS_FILE)).unwrap());
+        assert_eq!(others.iter().map(|r| r.event).collect::<Vec<_>>(), [Event::Stop, Event::UserPromptSubmit]);
+        assert_eq!(read_runs(dir.path()).len(), 3, "both are read");
+    }
+
+    #[test]
+    fn a_line_without_an_event_is_a_session_start() {
+        let mut value = serde_json::to_value(run(Outcome::Injected)).unwrap();
+        value.as_object_mut().unwrap().remove("event");
+        let read = parse_runs(format!("{value}
+").as_bytes());
+        assert_eq!(read, [run(Outcome::Injected)]);
+        assert_eq!(read[0].event, Event::SessionStart);
     }
 
     #[test]
@@ -346,7 +418,7 @@ mod tests {
     fn a_failed_append_is_swallowed() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(FILE)).unwrap();
-        assert!(append(dir.path(), &line(&run(Outcome::Injected))).is_err());
+        assert!(append(dir.path(), Event::SessionStart, &line(&run(Outcome::Injected))).is_err());
         record(dir.path(), &run(Outcome::Injected));
         assert_eq!(read_runs(dir.path()), []);
     }

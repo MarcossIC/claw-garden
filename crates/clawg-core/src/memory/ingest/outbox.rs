@@ -669,6 +669,7 @@ mod tests {
         new_row(&store, "op-1", "a save").await;
         store.outbox_import(vec![event("a", "an old one")]).await.unwrap();
         assert_eq!(store.conn.call(|c| Ok::<_, rusqlite::Error>(synchronous(c))).await.unwrap(), 1);
+        store.conn.clone().close().await.unwrap();
     }
 
     #[test]
