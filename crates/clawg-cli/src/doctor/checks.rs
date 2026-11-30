@@ -1076,12 +1076,12 @@ pub fn hook_runs(lang: Lang, every_run: &[Run], hook_installed: bool, now_ms: i6
             return Vec::new();
         }
         let message = match lang {
-            Lang::En => "the Cursor hook is installed and no run is recorded yet: open a new chat in Cursor and run \
-                         `clawg doctor` again. A missing line does not tell whether the hook ran, since writing it \
-                         can fail without stopping the hook",
-            Lang::Es => "el hook de Cursor está instalado y todavía no hay corridas registradas: abre un chat nuevo en \
-                         Cursor y corre `clawg doctor` otra vez. Una línea que falta no dice si el hook corrió, porque \
-                         escribirla puede fallar sin frenar el hook",
+            Lang::En => "the Cursor hook is installed and no session start is recorded yet: open a new chat in Cursor \
+                         and run `clawg doctor` again. A missing line does not tell whether the hook ran, since writing \
+                         it can fail without stopping the hook",
+            Lang::Es => "el hook de Cursor está instalado y todavía no hay ningún inicio de sesión registrado: abre un \
+                         chat nuevo en Cursor y corre `clawg doctor` otra vez. Una línea que falta no dice si el hook \
+                         corrió, porque escribirla puede fallar sin frenar el hook",
         };
         let evidence = json!({ "cursor_hook_installed": true, "total": 0, "runs": [], "by_event": by_event });
         return vec![Finding::new("hooks.runs", Severity::Info, "not_run", message)
@@ -2091,7 +2091,9 @@ mod tests {
             })
         );
         let only_prompts = vec![Run { event: Event::UserPromptSubmit, ..hook_run(1, Outcome::EmptyContext) }];
-        assert_eq!(hook_runs(Lang::En, &only_prompts, true, NOW, Profile::Prod)[0].reason_code, "not_run");
+        let not_run = &hook_runs(Lang::En, &only_prompts, true, NOW, Profile::Prod)[0];
+        assert_eq!(not_run.reason_code, "not_run");
+        assert!(not_run.message.contains("no session start is recorded"), "the other events are runs too: {}", not_run.message);
     }
 
     #[test]
