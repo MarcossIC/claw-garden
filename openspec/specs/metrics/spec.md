@@ -396,7 +396,7 @@ Sin `metrics.db` MUST salir con 1 diciendo que el daemon lo escribe salvo con `C
 
 ## SU13. La sesión de una revisión
 
-`clawg review` ([`specs/review`](../review/spec.md)) MUST registrar la sesión que nombra el CLI de Cursor con `POST /v1/sessions` (evento `start`, `source` `startup` o `resume`, cliente `cursor`), para su agente y el proyecto de la carpeta donde corre, y MUST cerrarla con `POST /v1/sessions/end`, `completed` o `error`, con su `usage`, su modelo y su veredicto. Las llamadas del puente del revisor se cuentan en esa fila como las de cualquier puente (SU8). `clawg metrics sessions` deja esas filas afuera salvo con `--with-reviews` (SU11).
+`clawg review` ([`specs/review`](../review/spec.md)) MUST registrar la sesión que nombra el CLI de Cursor con `POST /v1/sessions` (evento `start`, `source` `startup` o `resume`, cliente `cursor`), para su agente y el proyecto de la carpeta donde corre, y MUST cerrarla con `POST /v1/sessions/end`, `completed` o `error`, con su `usage`, su modelo y su veredicto. El revisor corre sin el puente, así que la fila no tiene llamadas; el informe que `clawg review` guarda antes de cerrarla se cuenta en sus `saves`. `clawg metrics sessions` deja esas filas afuera salvo con `--with-reviews` (SU11).
 
 **Tests:** `a_review_runs_the_cursor_cli_and_records_its_session`, `a_review_whose_cursor_fails_ends_its_session_as_error`, `a_resumed_review_starts_as_resume` en `crates/clawg-cli/tests/binary.rs`.
 

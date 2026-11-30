@@ -73,6 +73,8 @@ La suite completa y los dos clippy corren una vez, en el último commit.
 ## Registro
 
 - 2026-11-30: la persona aprobó el plan.
+- Paso 3: `save_report` no guarda cuando la carpeta no tiene proyecto (sin `project_id` la memoria llegaría a todos los proyectos), y lo dice en stderr. RV5 lo registra.
+- Paso 4: también cambió `openspec/specs/metrics/spec.md` (SU13). Decía que las llamadas del puente del revisor se cuentan en su fila, y el revisor ya no tiene puente.
 
 ## Verificación
 
