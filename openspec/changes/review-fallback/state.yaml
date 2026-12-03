@@ -1,0 +1,11 @@
+change: review-fallback
+objective: "4"
+depends_on: []
+phase: plan
+artifacts:
+  exploration: skipped  # la prueba de los modelos y el código que se toca van en el plan, bajo Problema
+  plan: pending  # escrito, falta aprobarlo
+  apply: pending
+  verify: pending
+  archive: pending
+updated: 2026-12-03

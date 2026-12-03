@@ -1,0 +1,11 @@
+change: usage-record
+objective: "4"
+depends_on: []
+phase: plan
+artifacts:
+  exploration: skipped  # las tres lecturas del código y la medición de los transcripts van en el plan, bajo Problema
+  plan: pending  # escrito, falta aprobarlo
+  apply: pending
+  verify: pending
+  archive: pending
+updated: 2026-12-03
