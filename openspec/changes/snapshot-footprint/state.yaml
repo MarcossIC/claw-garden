@@ -1,0 +1,11 @@
+change: snapshot-footprint
+objective: "transversal"
+depends_on: [store-compaction, docs-index-footprint]
+phase: explore  # dormido: sube si backups/ pasa tres veces memory.db con 147 y 148 aplicados
+artifacts:
+  exploration: draft  # H4 verificado contra develop (664ee1e)
+  plan: pending
+  apply: pending
+  verify: pending
+  archive: pending
+updated: 2026-12-03

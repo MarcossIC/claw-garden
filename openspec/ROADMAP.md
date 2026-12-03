@@ -78,6 +78,16 @@ La reimportación del historial se hizo el 2026-11-08, antes del piloto ([histor
 
 El paso que quedaba abierto, capturar en `Stop`, se decidió el 2026-11-22: lo hace [summary-on-stop](changes/archive/2026-11-23-summary-on-stop/exploration.md) (142), arriba. `SubagentStop` sigue sin hook.
 
+## Almacenamiento: primero medir
+
+El directorio de `prod` pasó 1 GB. Una investigación sobre el esquema y sqlite-vec 0.1.9, sin ver ese directorio, propuso nueve arreglos; contrastados con el código quedaron cuatro cambios y el resto pasó a [ideas.md](ideas.md). Ninguno se abre antes del **paso 0** (local, lee `prod` sin escribirlo y una copia de su base; está en [store-compaction](changes/store-compaction/exploration.md#paso-0-local-común-a-los-cuatro-cambios-de-almacenamiento)): cuánto pesa cada parte del directorio, la curva de `db.file_bytes`, el peso de cada tabla y la ocupación de cada `vec0`. Con esos números:
+
+1. [store-compaction](changes/store-compaction/exploration.md) (147), si alguna `vec0` usa menos de la mitad de su capacidad: frena el crecimiento que no viene de lo guardado. Nube, con lo que el paso 0 deje escrito; la recuperación de una vez sobre `prod` la hace la persona.
+2. [docs-index-footprint](changes/docs-index-footprint/exploration.md) (148), parte A, si hay muchas raíces indexadas o el FTS de docs pesa: una migración sin re-embeber. Nube. Si va antes que 147, su migración deja el índice de docs compacto una vez y 147 reutiliza su rutina.
+3. [snapshot-footprint](changes/snapshot-footprint/exploration.md) (149) y [vector-int8](changes/vector-int8/exploration.md) (150) quedan dormidos (abajo).
+
+147 y 148 tocan datos guardados, así que siguen la regla 3: se ensayan sobre una copia antes de llegar a `prod`. Cuentan para el tope de dos abiertos.
+
 ## Dormidos: suben sólo si aparece su problema
 
 Nadie los relee hasta que pase lo que los despierta.
@@ -90,6 +100,8 @@ Nadie los relee hasta que pase lo que los despierta.
 | [knn-prefilter](changes/knn-prefilter/proposal.md) | Las búsquedas en un proyecto chico traen poco o nada que sí está guardado. La fracción de filas ajenas es lo que decide la pérdida |
 | [read-connections](changes/read-connections/exploration.md) | Un hook vence sus 3 s detrás de una operación larga y el arranque queda sin contexto |
 | [session-lifecycle](changes/session-lifecycle/exploration.md) | Dos sesiones en paralelo del mismo proyecto reciben el traspaso de la otra |
+| [snapshot-footprint](changes/snapshot-footprint/exploration.md) | Con 147 y 148 aplicados, `backups/` sigue pasando tres veces `memory.db` |
+| [vector-int8](changes/vector-int8/exploration.md) | Con 147 y 148 aplicados, los vectores de `memory_vectors` son la mayor parte de `memory.db` y el crecimiento que queda sigue molestando |
 | [topic-key-warning](changes/topic-key-warning/proposal.md) | No sube: se cierra cuando aparezcan casos reales que verifiquen su criterio |
 
 ## Cerrados sin código el 2026-11-22

@@ -1,0 +1,14 @@
+change: docs-index-footprint
+objective: "3"
+depends_on: []
+phase: explore
+artifacts:
+  exploration: draft  # H2, H3 y H5 verificados contra develop (664ee1e); A recomendada, B con puerta
+  plan: pending
+  apply: pending
+  verify: pending
+  archive: pending
+gates:
+  "0": pending  # cantidad de raíces indexadas y peso de project_doc_fts, del paso 0 de store-compaction
+  B: pending  # con A aplicada, el peso de las raíces cuya carpeta falta
+updated: 2026-12-03
