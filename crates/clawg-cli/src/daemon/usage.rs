@@ -202,8 +202,13 @@ fn whole_lines(
     let read = bytes.len() as u64;
     let whole = end.map(|at| {
         bytes.truncate(at + 1);
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        (text, from + bytes.len() as u64)
+        let to = from + bytes.len() as u64;
+        // Valid text is taken as it is: a lossy copy would double a pass's
+        // memory.
+        let text = String::from_utf8(bytes).unwrap_or_else(|e| {
+            String::from_utf8_lossy(e.as_bytes()).into_owned()
+        });
+        (text, to)
     });
     Some(Lines { whole, read })
 }
