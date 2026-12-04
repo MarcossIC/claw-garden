@@ -1,0 +1,11 @@
+change: usage-undo
+objective: "4"
+depends_on: [usage-record]
+phase: explore
+artifacts:
+  exploration: draft  # el hueco y tres enfoques; lo eligió la persona el 2026-12-04 en la revisión de usage-record
+  plan: pending
+  apply: pending
+  verify: pending
+  archive: pending
+updated: 2026-12-04
