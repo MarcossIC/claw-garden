@@ -326,6 +326,59 @@ impl UsageDb {
         Ok(())
     }
 
+    /// Undoes merge `merge_id` of `source` into `target`: the rows it noted
+    /// as `source`'s and that are still `target`'s go back. A row that moved
+    /// on since, and what `target` got after the merge, stay.
+    pub fn undo_merge(
+        &mut self,
+        merge_id: i64,
+        source: &str,
+        target: &str,
+    ) -> Result<(), UsageError> {
+        self.give_back(MERGE, merge_id, source, Some(target))
+    }
+
+    /// Undoes delete `delete_id` of `project_id`: the rows it noted and that
+    /// are still without a project are the project's again.
+    pub fn undo_delete(
+        &mut self,
+        delete_id: i64,
+        project_id: &str,
+    ) -> Result<(), UsageError> {
+        self.give_back(DELETE, delete_id, project_id, None)
+    }
+
+    /// Gives `owner` back the rows change `change_id` of `kind` noted as its
+    /// own and that are where the change left them, `now_in`, and forgets
+    /// what the change noted: the memory store undoes a change only once.
+    fn give_back(
+        &mut self,
+        kind: &str,
+        change_id: i64,
+        owner: &str,
+        now_in: Option<&str>,
+    ) -> Result<(), UsageError> {
+        let tx = self.conn.transaction()?;
+        for (table, id) in ROW_TABLES {
+            tx.execute(
+                &format!(
+                    "UPDATE {table} SET project_id = ?3 \
+                     WHERE project_id IS ?4 AND (agent, {id}) IN ( \
+                       SELECT agent, row_id FROM project_change \
+                       WHERE kind = ?1 AND change_id = ?2 \
+                       AND row_table = '{table}' AND project_id = ?3)"
+                ),
+                params![kind, change_id, owner, now_in],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM project_change WHERE kind = ?1 AND change_id = ?2",
+            params![kind, change_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The responses from `since_ms` on, oldest first.
     pub fn responses_since(
         &self,
@@ -874,6 +927,121 @@ mod tests {
         db.merge_project("x", "y", 1).unwrap();
 
         assert_eq!(journal(&db, "merge", 1), [noted("x", "response", "msg_2")]);
+        db.undo_merge(1, "x", "y").unwrap();
+        assert_eq!(owners(&db), [owned("msg_1", "b"), owned("msg_2", "x")]);
+    }
+
+    /// Each response and call, by id, with its project.
+    fn owners(db: &UsageDb) -> Vec<(String, Option<String>)> {
+        let responses = db.responses_since(0).unwrap().into_iter();
+        let calls = db.calls_since(0).unwrap().into_iter();
+        let mut owned: Vec<_> = responses
+            .map(|r| (r.response_id, r.project_id))
+            .chain(calls.map(|c| (c.call_id, c.project_id)))
+            .collect();
+        owned.sort();
+        owned
+    }
+
+    fn owned(id: &str, project: &str) -> (String, Option<String>) {
+        (id.into(), Some(project.into()))
+    }
+
+    #[test]
+    fn undoing_a_delete_gives_its_rows_back() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        let batch = Batch {
+            responses: vec![
+                response("msg_1", Some("doomed")),
+                response("msg_2", Some("kept")),
+            ],
+            calls: vec![call("toolu_1", Some("doomed"))],
+            ..Batch::default()
+        };
+        db.write(&batch).unwrap();
+        db.delete_project("doomed", 4).unwrap();
+
+        db.undo_delete(4, "doomed").unwrap();
+
+        let expected = [
+            owned("msg_1", "doomed"),
+            owned("msg_2", "kept"),
+            owned("toolu_1", "doomed"),
+        ];
+        assert_eq!(owners(&db), expected);
+        assert!(journal(&db, "delete", 4).is_empty());
+    }
+
+    #[test]
+    fn undoing_a_merge_gives_the_source_its_rows() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        let batch = Batch {
+            responses: vec![response("msg_a", Some("a"))],
+            calls: vec![call("toolu_a", Some("a"))],
+            ..Batch::default()
+        };
+        db.write(&batch).unwrap();
+        db.merge_project("a", "b", 2).unwrap();
+
+        db.undo_merge(2, "a", "b").unwrap();
+
+        assert_eq!(owners(&db), [owned("msg_a", "a"), owned("toolu_a", "a")]);
+        assert!(journal(&db, "merge", 2).is_empty());
+    }
+
+    #[test]
+    fn an_undone_merge_leaves_the_target_what_came_later() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        let before = responses(vec![
+            response("msg_a", Some("a")),
+            response("msg_b", Some("b")),
+        ]);
+        db.write(&before).unwrap();
+        db.merge_project("a", "b", 1).unwrap();
+        db.write(&responses(vec![response("msg_late", Some("b"))])).unwrap();
+
+        db.undo_merge(1, "a", "b").unwrap();
+
+        let expected = [
+            owned("msg_a", "a"),
+            owned("msg_b", "b"),
+            owned("msg_late", "b"),
+        ];
+        assert_eq!(owners(&db), expected);
+    }
+
+    #[test]
+    fn an_undo_leaves_a_row_that_moved_since() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        db.write(&responses(vec![response("msg_a", Some("a"))])).unwrap();
+        db.merge_project("a", "b", 1).unwrap();
+        db.merge_project("b", "c", 2).unwrap();
+
+        db.undo_merge(1, "a", "b").unwrap();
+
+        assert_eq!(owners(&db), [owned("msg_a", "c")]);
+    }
+
+    #[test]
+    fn a_delete_after_a_merge_is_undone_in_order() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        let batch = responses(vec![
+            response("msg_a", Some("a")),
+            response("msg_b", Some("b")),
+        ]);
+        db.write(&batch).unwrap();
+        db.merge_project("a", "b", 1).unwrap();
+        db.delete_project("b", 2).unwrap();
+
+        db.undo_delete(2, "b").unwrap();
+        db.undo_merge(1, "a", "b").unwrap();
+
+        assert_eq!(owners(&db), [owned("msg_a", "a"), owned("msg_b", "b")]);
     }
 
     #[test]
@@ -902,6 +1070,8 @@ mod tests {
         assert_eq!(db.calls_since(0).unwrap(), batch.calls);
         db.delete_project("app", 1).unwrap();
         assert_eq!(journal(&db, "delete", 1).len(), 2);
+        db.undo_delete(1, "app").unwrap();
+        assert_eq!(owners(&db), [owned("msg_1", "app"), owned("toolu_1", "app")]);
     }
 
     #[test]
