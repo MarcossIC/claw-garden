@@ -256,10 +256,10 @@ pub(super) fn count_empty_search(app: &AppCtx, agent_id: &str, projects: Option<
 /// and in what the saves that follow are stamped with. A dry run, or a merge
 /// that wrote nothing, moves none.
 pub(super) fn sessions_follow(app: &AppCtx, merged: &MergeReport) {
-    if merged.merge_id.is_some() && !merged.dry_run {
+    if let (Some(merge_id), false) = (merged.merge_id, merged.dry_run) {
         app.runtime.metrics.sessions().merge_project(&merged.source, &merged.target);
         app.sessions.merge_project(&merged.source, &merged.target);
-        app.usage.merge_project(&merged.source, &merged.target);
+        app.usage.merge_project(&merged.source, &merged.target, merge_id);
     }
 }
 

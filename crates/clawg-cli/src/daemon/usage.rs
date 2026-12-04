@@ -405,19 +405,21 @@ impl UsageLink {
         });
     }
 
-    /// The rows of `from` are `into`'s from now on.
-    pub fn merge_project(&self, from: &str, into: &str) {
+    /// The rows of `from` are `into`'s from now on, noted under merge
+    /// `merge_id`.
+    pub fn merge_project(&self, from: &str, into: &str, merge_id: i64) {
         let (from, into) = (from.to_string(), into.to_string());
         self.write_with("a project merge", move |db| {
-            db.merge_project(&from, &into)
+            db.merge_project(&from, &into, merge_id)
         });
     }
 
-    /// The rows of a deleted project stay, without it.
-    pub fn delete_project(&self, project_id: &str) {
+    /// The rows of a deleted project stay, without it, noted under delete
+    /// `delete_id`.
+    pub fn delete_project(&self, project_id: &str, delete_id: i64) {
         let project_id = project_id.to_string();
         self.write_with("a project delete", move |db| {
-            db.delete_project(&project_id)
+            db.delete_project(&project_id, delete_id)
         });
     }
 

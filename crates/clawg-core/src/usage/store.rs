@@ -28,8 +28,19 @@ const JOURNAL_WAIT: Duration = Duration::from_secs(5);
 const JOURNAL_POLL: Duration = Duration::from_millis(20);
 const BUSY_WAIT: Duration = Duration::from_secs(5);
 
-/// The tables a copy of the record must have to be imported.
+/// The tables a copy of the record must have to be imported. The journal of
+/// project changes is not one: its numbers are those of this profile's
+/// memory store.
 const RECORD_TABLES: [&str; 3] = ["response", "clawg_call", "unread_line"];
+
+/// The tables whose rows belong to a project, each with the column that,
+/// beside `agent`, keys a row.
+const ROW_TABLES: [(&str, &str); 2] =
+    [("response", "response_id"), ("clawg_call", "call_id")];
+
+/// The kinds of project change the journal notes.
+const MERGE: &str = "merge";
+const DELETE: &str = "delete";
 
 #[derive(Debug, thiserror::Error)]
 pub enum UsageError {
@@ -269,14 +280,17 @@ impl UsageDb {
         Ok(())
     }
 
-    /// The rows of `from` are `into`'s.
+    /// The rows of `from` are `into`'s, noted under merge `merge_id` of the
+    /// memory store so that undoing it can give them back.
     pub fn merge_project(
         &mut self,
         from: &str,
         into: &str,
+        merge_id: i64,
     ) -> Result<(), UsageError> {
         let tx = self.conn.transaction()?;
-        for table in ["response", "clawg_call"] {
+        note_rows(&tx, MERGE, merge_id, from)?;
+        for (table, _) in ROW_TABLES {
             tx.execute(
                 &format!(
                     "UPDATE {table} SET project_id = ?2 \
@@ -289,13 +303,17 @@ impl UsageDb {
         Ok(())
     }
 
-    /// The rows of a deleted project stay, without their project.
+    /// The rows of a deleted project stay, without their project, noted
+    /// under delete `delete_id` of the memory store so that undoing it can
+    /// give them back.
     pub fn delete_project(
         &mut self,
         project_id: &str,
+        delete_id: i64,
     ) -> Result<(), UsageError> {
         let tx = self.conn.transaction()?;
-        for table in ["response", "clawg_call"] {
+        note_rows(&tx, DELETE, delete_id, project_id)?;
+        for (table, _) in ROW_TABLES {
             tx.execute(
                 &format!(
                     "UPDATE {table} SET project_id = NULL \
@@ -510,11 +528,44 @@ CREATE TABLE IF NOT EXISTS source (
     subagent_id TEXT NOT NULL, read_to INTEGER NOT NULL,
     PRIMARY KEY (agent, session_id, subagent_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS project_change (
+    kind TEXT NOT NULL, change_id INTEGER NOT NULL,
+    project_id TEXT NOT NULL, row_table TEXT NOT NULL,
+    agent TEXT NOT NULL, row_id TEXT NOT NULL,
+    PRIMARY KEY (kind, change_id, row_table, agent, row_id)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS response_by_time ON response (at_ms);
 CREATE INDEX IF NOT EXISTS response_by_project ON response (project_id);
 CREATE INDEX IF NOT EXISTS call_by_id ON clawg_call (call_id);
 CREATE INDEX IF NOT EXISTS call_by_project ON clawg_call (project_id);
 ";
+
+/// Notes under change `change_id` of `kind` every row `project_id` has now.
+/// What was noted under the same number before goes first: a memory store
+/// restored from a copy numbers its changes again.
+fn note_rows(
+    tx: &rusqlite::Transaction<'_>,
+    kind: &str,
+    change_id: i64,
+    project_id: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM project_change WHERE kind = ?1 AND change_id = ?2",
+        params![kind, change_id],
+    )?;
+    for (table, id) in ROW_TABLES {
+        tx.execute(
+            &format!(
+                "INSERT INTO project_change \
+                 (kind, change_id, project_id, row_table, agent, row_id) \
+                 SELECT ?1, ?2, project_id, '{table}', agent, {id} \
+                 FROM {table} WHERE project_id = ?3"
+            ),
+            params![kind, change_id, project_id],
+        )?;
+    }
+    Ok(())
+}
 
 fn check_version(conn: &Connection) -> Result<(), UsageError> {
     let version: i64 =
@@ -726,12 +777,148 @@ mod tests {
         };
         db.write(&batch).unwrap();
 
-        db.merge_project("old", "new").unwrap();
+        db.merge_project("old", "new", 1).unwrap();
 
         let rows = db.responses_since(0).unwrap();
         assert_eq!(rows[0].project_id.as_deref(), Some("new"));
         let calls = db.calls_since(0).unwrap();
         assert_eq!(calls[0].project_id.as_deref(), Some("new"));
+    }
+
+    /// What the record noted for change `change` of `kind`: the project,
+    /// the table and the id of each row.
+    fn journal(
+        db: &UsageDb,
+        kind: &str,
+        change: i64,
+    ) -> Vec<(String, String, String)> {
+        let mut stmt = db
+            .conn
+            .prepare(
+                "SELECT project_id, row_table, row_id FROM project_change \
+                 WHERE kind = ?1 AND change_id = ?2 \
+                 ORDER BY row_table, row_id",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map(params![kind, change], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
+    fn noted(project: &str, table: &str, id: &str) -> (String, String, String) {
+        (project.into(), table.into(), id.into())
+    }
+
+    #[test]
+    fn a_merge_notes_the_rows_it_moves() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        let batch = Batch {
+            responses: vec![
+                response("msg_1", Some("old")),
+                response("msg_2", Some("new")),
+            ],
+            calls: vec![call("toolu_1", Some("old"))],
+            ..Batch::default()
+        };
+        db.write(&batch).unwrap();
+
+        db.merge_project("old", "new", 7).unwrap();
+
+        let expected = [
+            noted("old", "clawg_call", "toolu_1"),
+            noted("old", "response", "msg_1"),
+        ];
+        assert_eq!(journal(&db, "merge", 7), expected);
+    }
+
+    #[test]
+    fn a_delete_notes_the_rows_it_leaves_without_a_project() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        let batch = Batch {
+            responses: vec![
+                response("msg_1", Some("doomed")),
+                response("msg_2", Some("kept")),
+            ],
+            calls: vec![call("toolu_1", Some("doomed"))],
+            ..Batch::default()
+        };
+        db.write(&batch).unwrap();
+
+        db.delete_project("doomed", 3).unwrap();
+
+        let expected = [
+            noted("doomed", "clawg_call", "toolu_1"),
+            noted("doomed", "response", "msg_1"),
+        ];
+        assert_eq!(journal(&db, "delete", 3), expected);
+        assert!(journal(&db, "merge", 3).is_empty());
+    }
+
+    #[test]
+    fn a_change_number_used_again_starts_its_journal_over() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        let batch = responses(vec![
+            response("msg_1", Some("a")),
+            response("msg_2", Some("x")),
+        ]);
+        db.write(&batch).unwrap();
+        db.merge_project("a", "b", 1).unwrap();
+
+        // A store restored from a copy numbers its next merge 1 again.
+        db.merge_project("x", "y", 1).unwrap();
+
+        assert_eq!(journal(&db, "merge", 1), [noted("x", "response", "msg_2")]);
+    }
+
+    #[test]
+    fn a_record_without_the_journal_opens_and_keeps_its_rows() {
+        let dir = crate::test_dir::test_dir();
+        let path = dir.path().join(USAGE_FILE);
+        let batch = Batch {
+            responses: vec![response("msg_1", Some("app"))],
+            calls: vec![call("toolu_1", Some("app"))],
+            ..Batch::default()
+        };
+        {
+            let mut db = UsageDb::open(&path, NOW).unwrap();
+            db.write(&batch).unwrap();
+            db.conn.execute_batch("DROP TABLE project_change;").unwrap();
+        }
+
+        let mut db = UsageDb::open(&path, NOW).unwrap();
+
+        let version: i64 = db
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(db.responses_since(0).unwrap(), batch.responses);
+        assert_eq!(db.calls_since(0).unwrap(), batch.calls);
+        db.delete_project("app", 1).unwrap();
+        assert_eq!(journal(&db, "delete", 1).len(), 2);
+    }
+
+    #[test]
+    fn an_import_carries_no_journal() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        db.write(&responses(vec![response("msg_1", Some("gone"))])).unwrap();
+        db.delete_project("gone", 1).unwrap();
+        let copy = dir.path().join("copy.db");
+        db.copy_to(&copy).unwrap();
+        let other = crate::test_dir::test_dir();
+        let mut target = opened(&other);
+
+        target.import_from(&copy).unwrap();
+
+        assert_eq!(target.responses_since(0).unwrap().len(), 1);
+        assert!(journal(&target, "delete", 1).is_empty());
     }
 
     #[test]
@@ -748,7 +935,7 @@ mod tests {
         };
         db.write(&batch).unwrap();
 
-        db.delete_project("doomed").unwrap();
+        db.delete_project("doomed", 1).unwrap();
 
         let projects: Vec<Option<String>> = db
             .responses_since(0)

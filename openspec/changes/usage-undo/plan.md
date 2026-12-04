@@ -74,5 +74,7 @@ Fuera de alcance:
 ## Registro
 
 - Plan aprobado por la persona el 2026-12-04.
+- Paso 1: el daemon pasa ya los números de cambio a `UsageLink`. Al cambiar la firma de `merge_project` y `delete_project`, sin eso no compila. El paso 3 queda con lo que falta: llamar al registro al deshacer.
+- Paso 1: H6 y H7 se prueban acá contra lo anotado (`project_change`). El paso 2 les suma el deshacer.
 
 ## Verificación
