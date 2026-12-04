@@ -338,13 +338,24 @@ impl Ran {
         let outcome = self.outcome.as_ref();
         let is_completed =
             self.succeeded && outcome.is_some_and(|o| !o.is_error);
-        let report = outcome.map(|o| o.report.as_str()).unwrap_or_default();
+        // Only a report the CLI marks as an error can be its own words: a
+        // finished review may quote the phrase.
+        let report = outcome
+            .filter(|o| o.is_error)
+            .map(|o| o.report.as_str())
+            .unwrap_or_default();
         let says_limit = [report, self.stderr.as_str()]
             .into_iter()
             .any(fallback::is_usage_limit);
         !is_completed && says_limit
     }
 }
+
+/// How a review's session closes when its run ended well.
+const STATUS_COMPLETED: &str = "completed";
+
+/// How a review's session closes when its run failed.
+const STATUS_ERROR: &str = "error";
 
 /// What every run of the CLI in one review shares.
 struct Launch<'a> {
@@ -404,7 +415,7 @@ async fn end_spent(client: &DaemonClient, ran: &Ran, model: &str) {
     let outcome = ran.outcome.clone().unwrap_or_default();
     let said = verdict(&outcome.report);
     let ended = EndedRun { usage: outcome.usage, model, verdict: said };
-    end_session(client, session_id, "error", &ended).await;
+    end_session(client, session_id, STATUS_ERROR, &ended).await;
 }
 
 /// Runs a review: the message from stdin, the CLI in this folder, the
@@ -495,7 +506,7 @@ pub async fn run(opts: ReviewOpts, profile: Profile, base_dir: &Path) -> Result<
         None
     };
     let ended = EndedRun { usage: outcome.usage, model: &model, verdict: said };
-    let status = if completed { "completed" } else { "error" };
+    let status = if completed { STATUS_COMPLETED } else { STATUS_ERROR };
     end_session(&client, &session_id, status, &ended).await;
     println!("{}", outcome.report.trim_end());
     println!();

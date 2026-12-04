@@ -10,7 +10,7 @@ use clawg_core::preferences::Lang;
 use super::prefs::DEFAULT_MODEL;
 
 /// The fallback for a model outside Cursor's own group.
-pub const CURSOR_FALLBACK: &str = "grok-4.7-high";
+const CURSOR_FALLBACK: &str = "grok-4.7-high";
 
 /// The words of a model id, between its hyphens, that make it Cursor's.
 const CURSOR_WORDS: [&str; 2] = ["grok", "composer"];
@@ -20,7 +20,7 @@ const USAGE_LIMIT: &str = "usage limit";
 
 /// The two groups Cursor counts usage in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Group {
+enum Group {
     /// Cursor's own models.
     Cursor,
     /// Every other model, `auto` among them.
@@ -28,7 +28,7 @@ pub enum Group {
 }
 
 /// The group of `model`, read from the words of its id.
-pub fn group(model: &str) -> Group {
+fn group(model: &str) -> Group {
     let is_cursor_model = model
         .to_ascii_lowercase()
         .split('-')

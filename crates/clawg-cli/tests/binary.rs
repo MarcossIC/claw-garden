@@ -1334,11 +1334,39 @@ async fn a_review_at_its_limit_runs_the_other_groups_model() {
 
 #[tokio::test]
 async fn a_review_at_its_limit_records_the_failed_try() {
-    let (sandbox, _fake, _out) = review_at_limit(&[]).await;
+    let (sandbox, fake, _out) = review_at_limit(&[]).await;
+    assert_eq!(runs_of(&fake).len(), 2, "the fallback ran");
     let report = sessions_report(&sandbox, &["--session", "rev-spent"]);
     let row = &report["rows"][0];
     let expected = (&json!("error"), &json!({ SPENT_MODEL: 1 }));
     assert_eq!((&row["end_reason"], &row["models"]), expected, "{report}");
+    let tokens = json!({ "input": 2100, "output": 120, "cache_read": 900 });
+    assert_eq!(row["tokens"], tokens, "{report}");
+}
+
+#[tokio::test]
+async fn a_finished_review_that_quotes_the_limit_is_not_retried() {
+    let sandbox = Sandbox::new();
+    let (root, instructions) = review_repo(&sandbox);
+    let fake = sandbox.home.join("fake-cursor");
+    let quoted = vec![
+        review_init("rev-q"),
+        review_result("rev-q", AT_LIMIT, false),
+    ];
+    let runs = [(quoted, 1), run_that_reports("rev-r", "ok\nCLEAN")];
+    let cursor = fake_cursor_runs(&fake, &runs);
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+    let args = [
+        "--instructions",
+        instructions.to_str().unwrap(),
+        "--cursor",
+        cursor.to_str().unwrap(),
+    ];
+    let out = review(&sandbox, &root, &args, "review it");
+    stop(&sandbox, &daemon).await;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    assert_eq!(runs_of(&fake).len(), 1, "{:?}", runs_of(&fake));
 }
 
 #[tokio::test]
