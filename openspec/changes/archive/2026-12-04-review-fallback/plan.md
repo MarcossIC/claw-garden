@@ -62,6 +62,7 @@ Recordar el límite ahorraría el intento fallido (13 s en una corrida medida), 
 - Del primer intento no se imprime nada en stdout: su sesión se cierra `error` y sólo la línea de stderr de H9 lo nombra. El informe y la línea de resumen son los del respaldo.
 - Se sumó `the_fallback_line_names_both_models_in_both_languages`, que fija la oración de H9 en los dos idiomas.
 - Los tests de H6 a H13 usan `fake_cursor_runs`, un CLI de prueba que responde cada corrida con la siguiente de una lista, en `sh` y en `cmd`.
+- Archivado el 2026-12-04 sin la revisión con el CLI de Cursor real: la versión instalada no trae el respaldo, y probarlo pide publicar primero. La prueba queda bajo «Pendiente después de publicar».
 
 ## Verificación
 
@@ -89,7 +90,9 @@ Sin el CLI de Cursor en la nube, revisó `change-reviewer` en lugar de `clawg re
 
 La ronda 2 terminó en `WARNINGS`, con ese último hallazgo, arreglado después.
 
-### Pendiente en local
+### Pendiente después de publicar
+
+La versión instalada es anterior al respaldo, que sale en 0.102.0. Por eso la prueba con el CLI de Cursor real espera a que se publique y se instale:
 
 - Una revisión real con el grupo externo agotado. El caso contrario, Grok agotado, no se puede probar hasta que pase.
 - Por dónde sale el texto del límite en el CLI real, el informe o el stderr: el código lee los dos.
