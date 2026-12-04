@@ -108,6 +108,7 @@ Lo que ningún test alcanza, porque necesita una consola real: que el modo crudo
 - Desvío de H15: con menos de tres líneas no entran la fila del cursor y las dos de cuántas quedan; ahí van las filas solas. Quedó escrito en RM2.
 - Después de la primera ronda de revisión: `conclude` reúne en `review.rs` el final de una elección, para que el test de la cancelación pruebe también que `review.json` queda como estaba; `picker` y `terminal` pasaron a ser módulos privados de `review`; las dos frases nuevas con imperativo quedaron de tú, como pide CL3.
 - `ESC O D` vuelve un paso igual que `ESC [ D`: es la flecha izquierda de una terminal en modo de aplicación. H16 sólo nombraba la segunda.
+- Después de la segunda ronda, `9428ce3d` deja sin efecto el desvío de `ICRNL` e `IXON`: el crudo de Unix los apaga también, para que Ctrl-S no congele los cuadros y Enter llegue como el `\r` que manda la tecla, igual que en una consola de Windows. `IEXTEN` sigue sin tocarse. `the_termios_for_the_picker` lo afirma, junto con que `BRKINT` queda como estaba.
 
 ## Verificación
 
@@ -116,6 +117,7 @@ Lo que ningún test alcanza, porque necesita una consola real: que el modo crudo
 - `cargo test --workspace --target-dir target-test`, en Windows, sobre `9e969bde`: salida 0, y cada binario de tests termina en `ok`.
 - `cargo clippy --locked --workspace --all-targets --target-dir target-test -- -D warnings` y `cargo clippy --locked -p clawg-cli --target-dir target-test -- -D warnings`, sobre `9e969bde`: sin hallazgos.
 - La regla de agrupar contra la lista real del CLI de Cursor del 2026-11-26, con un test temporal: 284 modelos en 11 familias, 15 versiones en Claude y 20 modelos en la versión más grande.
+- H19 en Linux: la corrida 46426595693 del CI (`test (ubuntu-latest)`), sobre `66336cd3`, compiló `review/terminal.rs` con su lado de Unix y pasó los dos clippy (`--workspace --all-targets` y `-p clawg-cli`, con `-D warnings`) y `cargo test --locked --workspace`, con `review::terminal::tests::the_termios_for_the_picker ... ok`. Desde `66336cd3`, `review/terminal.rs`, `review/picker.rs` y `crates/clawg-cli/Cargo.toml` no cambiaron en `develop`.
 
 ### Revisión, ronda 1 (sobre `bc279703..7636ba67`)
 
@@ -147,7 +149,8 @@ Lo que ningún test alcanza, porque necesita una consola real: que el modo crudo
 
 ### Pendiente en local
 
-El cambio no se archiva hasta que estas dos comprobaciones queden anotadas acá:
+El cambio no se archiva hasta que esta comprobación quede anotada acá:
 
 1. **El selector en una consola real**, en Windows (Windows Terminal y la consola clásica) y en una terminal de Unix. Con la entrada y la salida en la terminal, `clawg preferences set review-model` abre el selector; `↑` y `↓` mueven la barra; Enter o Espacio abren una familia y una versión; Esc vuelve un paso; una pulsación marca un modelo y otra sobre el marcado lo guarda en `review.json`; `q` y Ctrl-C salen con 0 y dejan el archivo como estaba; al salir, la consola muestra lo que tenía y vuelve a hacer eco de lo que se escribe. Si las flechas no llegan como secuencias en Windows, se lee con `ReadConsoleInputW`, como dice Decisión.
-2. **H19 en Linux**: que el CI compile `review/terminal.rs` y pase `terminal::tests::the_termios_for_the_picker` y los dos clippy.
+
+H19 en Linux, la otra comprobación que quedaba, ya corrió: está en «Lo que se corrió».
