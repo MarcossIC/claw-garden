@@ -1203,6 +1203,299 @@ async fn a_resumed_review_starts_as_resume() {
     assert_eq!((&row["starts"], &row["verdicts"]), (&json!({ "resume": 1 }), &json!({ "clean": 1 })), "{report}");
 }
 
+// ── Reviews at Cursor's usage limit ──────────────────────────────────
+
+const AT_LIMIT: &str =
+    "ActionRequiredError: Your team has reached its usage limit";
+const SPENT_MODEL: &str = "gpt-5.3-codex-high";
+const FALLBACK_MODEL: &str = "grok-4.7-high";
+
+/// One run of a stand-in CLI: its stdout lines, its stderr and its exit
+/// code.
+type FakeRun = (Vec<String>, &'static str, i32);
+
+/// A stand-in for the Cursor CLI in `dir` that answers each run with the
+/// next of `runs` and exits 9 after the last. Each run adds a line with its
+/// arguments to `args.txt`.
+fn fake_cursor_runs(dir: &Path, runs: &[FakeRun]) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    for (n, (stream, stderr, _)) in runs.iter().enumerate() {
+        let lines: String =
+            stream.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(dir.join(format!("stream{n}.jsonl")), lines)
+            .unwrap();
+        std::fs::write(dir.join(format!("stderr{n}.txt")), stderr).unwrap();
+    }
+    let d = dir.display();
+    if cfg!(windows) {
+        let checks: String = (0..runs.len())
+            .map(|n| format!("if not exist \"{d}\\ran{n}\" goto run{n}\r\n"))
+            .collect();
+        let bodies: String = runs
+            .iter()
+            .enumerate()
+            .map(|(n, (_, _, code))| {
+                format!(
+                    ":run{n}\r\necho.> \"{d}\\ran{n}\"\r\n\
+                     type \"{d}\\stream{n}.jsonl\"\r\n\
+                     type \"{d}\\stderr{n}.txt\" 1>&2\r\n\
+                     exit /b {code}\r\n"
+                )
+            })
+            .collect();
+        let script = format!(
+            "@echo off\r\nfindstr \"^\" > \"{d}\\prompt.txt\"\r\n\
+             echo %* >> \"{d}\\args.txt\"\r\n{checks}exit /b 9\r\n{bodies}"
+        );
+        let path = dir.join("agent.cmd");
+        std::fs::write(&path, script).unwrap();
+        return path;
+    }
+    let runs_text: String = runs
+        .iter()
+        .enumerate()
+        .map(|(n, (_, _, code))| {
+            format!(
+                "if [ ! -e '{d}/ran{n}' ]; then : > '{d}/ran{n}'; \
+                 cat '{d}/stream{n}.jsonl'; \
+                 cat '{d}/stderr{n}.txt' 1>&2; exit {code}; fi\n"
+            )
+        })
+        .collect();
+    let script = format!(
+        "#!/bin/sh\ncat > '{d}/prompt.txt'\n\
+         echo \"$@\" >> '{d}/args.txt'\n{runs_text}exit 9\n"
+    );
+    let path = dir.join("agent");
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&path, mode).unwrap();
+    }
+    path
+}
+
+/// A run that starts `session_id` and stops at the usage limit.
+fn run_at_limit(session_id: &str) -> FakeRun {
+    let stream = vec![
+        review_init(session_id),
+        review_result(session_id, AT_LIMIT, true),
+    ];
+    (stream, "", 1)
+}
+
+/// A run that starts `session_id` and reports `report`.
+fn run_that_reports(session_id: &str, report: &str) -> FakeRun {
+    let stream = vec![
+        review_init(session_id),
+        review_result(session_id, report, false),
+    ];
+    (stream, "", 0)
+}
+
+/// The arguments of each run of the stand-in CLI in `dir`.
+fn runs_of(dir: &Path) -> Vec<String> {
+    read_text(&dir.join("args.txt")).lines().map(str::to_string).collect()
+}
+
+/// A review at the limit of its first model, then answered by its
+/// fallback, with `extra` arguments. Gives the folder of the stand-in.
+async fn review_at_limit(extra: &[&str]) -> (Sandbox, PathBuf, Output) {
+    let sandbox = Sandbox::new();
+    let (root, instructions) = review_repo(&sandbox);
+    let fake = sandbox.home.join("fake-cursor");
+    let runs = [
+        run_at_limit("rev-spent"),
+        run_that_reports("rev-other", "Findings: one.\nWARNINGS"),
+    ];
+    let cursor = fake_cursor_runs(&fake, &runs);
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+    let paths = [instructions.to_str().unwrap(), cursor.to_str().unwrap()];
+    let args = [&["--instructions", paths[0], "--cursor", paths[1]], extra];
+    let out = review(&sandbox, &root, &args.concat(), "review it");
+    stop(&sandbox, &daemon).await;
+    (sandbox, fake, out)
+}
+
+#[tokio::test]
+async fn a_review_at_its_limit_runs_the_other_groups_model() {
+    let (_sandbox, fake, out) = review_at_limit(&[]).await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let printed = stdout_of(&out).replace("\r\n", "\n");
+    assert!(printed.contains("Findings: one.\nWARNINGS"), "{printed}");
+    let summary = format!("session rev-other · model {FALLBACK_MODEL}");
+    assert!(printed.contains(&summary), "{printed}");
+    assert!(!printed.contains(AT_LIMIT), "{printed}");
+    let runs = runs_of(&fake);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let models = [SPENT_MODEL, FALLBACK_MODEL];
+    for (run, model) in runs.iter().zip(models) {
+        assert!(run.contains(&format!("--model {model}")), "{runs:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_review_at_its_limit_records_the_failed_try() {
+    let (sandbox, fake, _out) = review_at_limit(&[]).await;
+    assert_eq!(runs_of(&fake).len(), 2, "the fallback ran");
+    let report = sessions_report(&sandbox, &["--session", "rev-spent"]);
+    let row = &report["rows"][0];
+    let expected = (&json!("error"), &json!({ SPENT_MODEL: 1 }));
+    assert_eq!((&row["end_reason"], &row["models"]), expected, "{report}");
+    let tokens = json!({ "input": 2100, "output": 120, "cache_read": 900 });
+    assert_eq!(row["tokens"], tokens, "{report}");
+}
+
+#[tokio::test]
+async fn a_review_whose_cli_says_the_limit_only_on_stderr_falls_back() {
+    let sandbox = Sandbox::new();
+    let (root, instructions) = review_repo(&sandbox);
+    let fake = sandbox.home.join("fake-cursor");
+    let runs = [
+        (Vec::new(), AT_LIMIT, 1),
+        run_that_reports("rev-s", "ok\nCLEAN"),
+    ];
+    let cursor = fake_cursor_runs(&fake, &runs);
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+    let args = [
+        "--instructions",
+        instructions.to_str().unwrap(),
+        "--cursor",
+        cursor.to_str().unwrap(),
+    ];
+    let out = review(&sandbox, &root, &args, "review it");
+    stop(&sandbox, &daemon).await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(runs_of(&fake).len(), 2, "{:?}", runs_of(&fake));
+}
+
+#[tokio::test]
+async fn a_finished_review_that_quotes_the_limit_is_not_retried() {
+    let sandbox = Sandbox::new();
+    let (root, instructions) = review_repo(&sandbox);
+    let fake = sandbox.home.join("fake-cursor");
+    let quoted = vec![
+        review_init("rev-q"),
+        review_result("rev-q", AT_LIMIT, false),
+    ];
+    let runs = [(quoted, "", 1), run_that_reports("rev-r", "ok\nCLEAN")];
+    let cursor = fake_cursor_runs(&fake, &runs);
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+    let args = [
+        "--instructions",
+        instructions.to_str().unwrap(),
+        "--cursor",
+        cursor.to_str().unwrap(),
+    ];
+    let out = review(&sandbox, &root, &args, "review it");
+    stop(&sandbox, &daemon).await;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    assert_eq!(runs_of(&fake).len(), 1, "{:?}", runs_of(&fake));
+}
+
+#[tokio::test]
+async fn a_review_at_its_limit_records_the_fallback() {
+    let (sandbox, _fake, _out) = review_at_limit(&[]).await;
+    let report = sessions_report(&sandbox, &["--session", "rev-other"]);
+    let row = &report["rows"][0];
+    let expected = (&json!("completed"), &json!({ FALLBACK_MODEL: 1 }));
+    assert_eq!((&row["end_reason"], &row["models"]), expected, "{report}");
+    let tokens = json!({ "input": 2100, "output": 120, "cache_read": 900 });
+    assert_eq!(row["tokens"], tokens, "{report}");
+}
+
+#[tokio::test]
+async fn a_review_at_its_limit_says_which_model_it_used() {
+    let (_sandbox, _fake, out) = review_at_limit(&[]).await;
+    let said = stderr_of(&out);
+    let line = said.lines().find(|line| line.contains("usage limit"));
+    let line = line.unwrap_or_else(|| panic!("no limit line: {said}"));
+    assert!(line.contains(SPENT_MODEL), "{said}");
+    assert!(line.contains(FALLBACK_MODEL), "{said}");
+}
+
+#[tokio::test]
+async fn a_review_with_both_groups_at_their_limit_stops() {
+    let sandbox = Sandbox::new();
+    let (root, instructions) = review_repo(&sandbox);
+    let fake = sandbox.home.join("fake-cursor");
+    let runs = [
+        run_at_limit("rev-a"),
+        run_at_limit("rev-b"),
+        run_that_reports("rev-c", "never\nCLEAN"),
+    ];
+    let cursor = fake_cursor_runs(&fake, &runs);
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+    let args = [
+        "--instructions",
+        instructions.to_str().unwrap(),
+        "--cursor",
+        cursor.to_str().unwrap(),
+    ];
+    let out = review(&sandbox, &root, &args, "review it");
+    stop(&sandbox, &daemon).await;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    assert_eq!(runs_of(&fake).len(), 2, "no third try");
+    let report = sessions_report(&sandbox, &["--session", "rev-b"]);
+    let row = &report["rows"][0];
+    assert_eq!(row["end_reason"], json!("error"), "{report}");
+}
+
+#[tokio::test]
+async fn a_review_that_fails_for_another_reason_is_not_retried() {
+    let sandbox = Sandbox::new();
+    let (root, instructions) = review_repo(&sandbox);
+    let fake = sandbox.home.join("fake-cursor");
+    let refused = vec![
+        review_init("rev-no"),
+        review_result("rev-no", "the model refused", true),
+    ];
+    let runs = [(refused, "", 1), run_that_reports("rev-yes", "ok\nCLEAN")];
+    let cursor = fake_cursor_runs(&fake, &runs);
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+    let args = [
+        "--instructions",
+        instructions.to_str().unwrap(),
+        "--cursor",
+        cursor.to_str().unwrap(),
+    ];
+    let out = review(&sandbox, &root, &args, "review it");
+    stop(&sandbox, &daemon).await;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    assert_eq!(runs_of(&fake).len(), 1, "{:?}", runs_of(&fake));
+}
+
+#[tokio::test]
+async fn a_resumed_review_at_its_limit_starts_a_new_session() {
+    let (sandbox, fake, out) =
+        review_at_limit(&["--resume", "rev-spent"]).await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let runs = runs_of(&fake);
+    assert!(runs[0].contains("--resume rev-spent"), "{runs:?}");
+    assert!(!runs[1].contains("--resume"), "{runs:?}");
+    let report = sessions_report(&sandbox, &["--session", "rev-other"]);
+    let starts = &report["rows"][0]["starts"];
+    assert_eq!(starts, &json!({ "startup": 1 }), "{report}");
+}
+
+#[tokio::test]
+async fn a_review_with_a_model_flag_falls_back_too() {
+    let spent = "gemini-4-carbon-high";
+    let (_sandbox, fake, out) = review_at_limit(&["--model", spent]).await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let runs = runs_of(&fake);
+    assert!(runs[0].contains(&format!("--model {spent}")), "{runs:?}");
+    let other = format!("--model {FALLBACK_MODEL}");
+    assert!(runs[1].contains(&other), "{runs:?}");
+}
+
 #[test]
 fn a_review_without_a_message_is_refused() {
     let sandbox = Sandbox::new();
