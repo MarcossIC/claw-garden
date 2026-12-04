@@ -54,7 +54,6 @@ Un `review.json` que no se puede leer MUST hacer salir con 1, nombrándolo, sin 
 
 Un CLI que termina sin escribir la línea `init` MUST NOT dejar ninguna fila. `clawg review` muestra entonces su stderr y sale con 1.
 
-
 **Tests:** `the_cursor_arguments_follow_the_options`, `the_cursor_runs_with_the_review_folder_as_its_home_and_powershell_cache`, `the_init_line_gives_the_session`, `the_result_line_gives_the_report_and_the_usage`, `a_missing_usage_reads_as_zero`, `other_lines_are_skipped`, `a_verdict_is_read_from_the_last_line`, `a_report_without_a_verdict_line_reads_as_none`, `the_model_is_the_flag_then_the_project_then_the_profile_then_the_default` (`review/prefs.rs`), `the_cursor_cli_is_found_where_its_installer_puts_it`, `a_missing_cursor_cli_names_the_option` en `review.rs`; `a_review_runs_the_cursor_cli_and_records_its_session`, `a_review_whose_cursor_fails_ends_its_session_as_error`, `a_review_whose_cursor_fails_before_starting_leaves_no_row`, `a_resumed_review_starts_as_resume`, `a_review_uses_the_preferred_model`, `a_review_with_a_broken_review_file_is_refused` en `binary.rs`.
 
 ### El límite de uso
@@ -69,7 +68,7 @@ El segundo intento empieza una sesión nueva, sin `--resume` y con `source` `sta
 
 Ni `review.json` ni `review-model` cambian, y no se guarda qué grupo está agotado: cada revisión prueba primero el modelo elegido.
 
-**Tests:** `grok_and_composer_are_one_group`, `any_other_model_is_the_other_group`, `an_external_model_falls_back_to_grok`, `a_cursor_model_falls_back_to_the_default`, `only_the_usage_limit_is_read_as_one`, `the_fallback_line_names_both_models_in_both_languages` en `review/fallback.rs`; `a_review_at_its_limit_runs_the_other_groups_model`, `a_review_at_its_limit_records_the_failed_try`, `a_review_at_its_limit_records_the_fallback`, `a_review_at_its_limit_says_which_model_it_used`, `a_review_with_both_groups_at_their_limit_stops`, `a_review_that_fails_for_another_reason_is_not_retried`, `a_resumed_review_at_its_limit_starts_a_new_session`, `a_review_with_a_model_flag_falls_back_too`, `a_finished_review_that_quotes_the_limit_is_not_retried` en `binary.rs`.
+**Tests:** `grok_and_composer_are_one_group`, `any_other_model_is_the_other_group`, `an_external_model_falls_back_to_grok`, `a_cursor_model_falls_back_to_the_default`, `only_the_usage_limit_is_read_as_one`, `the_fallback_line_names_both_models_in_both_languages` en `review/fallback.rs`; `a_review_at_its_limit_runs_the_other_groups_model`, `a_review_at_its_limit_records_the_failed_try`, `a_review_at_its_limit_records_the_fallback`, `a_review_at_its_limit_says_which_model_it_used`, `a_review_with_both_groups_at_their_limit_stops`, `a_review_that_fails_for_another_reason_is_not_retried`, `a_resumed_review_at_its_limit_starts_a_new_session`, `a_review_with_a_model_flag_falls_back_too`, `a_finished_review_that_quotes_the_limit_is_not_retried`, `a_review_whose_cli_says_the_limit_only_on_stderr_falls_back` en `binary.rs`.
 
 ## RV4. La salida
 
