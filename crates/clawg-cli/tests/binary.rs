@@ -1210,19 +1210,21 @@ const AT_LIMIT: &str =
 const SPENT_MODEL: &str = "gpt-5.3-codex-high";
 const FALLBACK_MODEL: &str = "grok-4.7-high";
 
-/// One run of a stand-in CLI: its stdout lines and its exit code.
-type FakeRun = (Vec<String>, i32);
+/// One run of a stand-in CLI: its stdout lines, its stderr and its exit
+/// code.
+type FakeRun = (Vec<String>, &'static str, i32);
 
 /// A stand-in for the Cursor CLI in `dir` that answers each run with the
 /// next of `runs` and exits 9 after the last. Each run adds a line with its
 /// arguments to `args.txt`.
 fn fake_cursor_runs(dir: &Path, runs: &[FakeRun]) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
-    for (n, (stream, _)) in runs.iter().enumerate() {
+    for (n, (stream, stderr, _)) in runs.iter().enumerate() {
         let lines: String =
             stream.iter().map(|line| format!("{line}\n")).collect();
         std::fs::write(dir.join(format!("stream{n}.jsonl")), lines)
             .unwrap();
+        std::fs::write(dir.join(format!("stderr{n}.txt")), stderr).unwrap();
     }
     let d = dir.display();
     if cfg!(windows) {
@@ -1232,10 +1234,12 @@ fn fake_cursor_runs(dir: &Path, runs: &[FakeRun]) -> PathBuf {
         let bodies: String = runs
             .iter()
             .enumerate()
-            .map(|(n, (_, code))| {
+            .map(|(n, (_, _, code))| {
                 format!(
                     ":run{n}\r\necho.> \"{d}\\ran{n}\"\r\n\
-                     type \"{d}\\stream{n}.jsonl\"\r\nexit /b {code}\r\n"
+                     type \"{d}\\stream{n}.jsonl\"\r\n\
+                     type \"{d}\\stderr{n}.txt\" 1>&2\r\n\
+                     exit /b {code}\r\n"
                 )
             })
             .collect();
@@ -1250,10 +1254,11 @@ fn fake_cursor_runs(dir: &Path, runs: &[FakeRun]) -> PathBuf {
     let runs_text: String = runs
         .iter()
         .enumerate()
-        .map(|(n, (_, code))| {
+        .map(|(n, (_, _, code))| {
             format!(
                 "if [ ! -e '{d}/ran{n}' ]; then : > '{d}/ran{n}'; \
-                 cat '{d}/stream{n}.jsonl'; exit {code}; fi\n"
+                 cat '{d}/stream{n}.jsonl'; \
+                 cat '{d}/stderr{n}.txt' 1>&2; exit {code}; fi\n"
             )
         })
         .collect();
@@ -1278,7 +1283,7 @@ fn run_at_limit(session_id: &str) -> FakeRun {
         review_init(session_id),
         review_result(session_id, AT_LIMIT, true),
     ];
-    (stream, 1)
+    (stream, "", 1)
 }
 
 /// A run that starts `session_id` and reports `report`.
@@ -1287,7 +1292,7 @@ fn run_that_reports(session_id: &str, report: &str) -> FakeRun {
         review_init(session_id),
         review_result(session_id, report, false),
     ];
-    (stream, 0)
+    (stream, "", 0)
 }
 
 /// The arguments of each run of the stand-in CLI in `dir`.
@@ -1345,6 +1350,30 @@ async fn a_review_at_its_limit_records_the_failed_try() {
 }
 
 #[tokio::test]
+async fn a_review_whose_cli_says_the_limit_only_on_stderr_falls_back() {
+    let sandbox = Sandbox::new();
+    let (root, instructions) = review_repo(&sandbox);
+    let fake = sandbox.home.join("fake-cursor");
+    let runs = [
+        (Vec::new(), AT_LIMIT, 1),
+        run_that_reports("rev-s", "ok\nCLEAN"),
+    ];
+    let cursor = fake_cursor_runs(&fake, &runs);
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+    let args = [
+        "--instructions",
+        instructions.to_str().unwrap(),
+        "--cursor",
+        cursor.to_str().unwrap(),
+    ];
+    let out = review(&sandbox, &root, &args, "review it");
+    stop(&sandbox, &daemon).await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(runs_of(&fake).len(), 2, "{:?}", runs_of(&fake));
+}
+
+#[tokio::test]
 async fn a_finished_review_that_quotes_the_limit_is_not_retried() {
     let sandbox = Sandbox::new();
     let (root, instructions) = review_repo(&sandbox);
@@ -1353,7 +1382,7 @@ async fn a_finished_review_that_quotes_the_limit_is_not_retried() {
         review_init("rev-q"),
         review_result("rev-q", AT_LIMIT, false),
     ];
-    let runs = [(quoted, 1), run_that_reports("rev-r", "ok\nCLEAN")];
+    let runs = [(quoted, "", 1), run_that_reports("rev-r", "ok\nCLEAN")];
     let cursor = fake_cursor_runs(&fake, &runs);
     let daemon = sandbox.serve().await;
     daemon.wait_until_ready().await;
@@ -1427,7 +1456,7 @@ async fn a_review_that_fails_for_another_reason_is_not_retried() {
         review_init("rev-no"),
         review_result("rev-no", "the model refused", true),
     ];
-    let runs = [(refused, 1), run_that_reports("rev-yes", "ok\nCLEAN")];
+    let runs = [(refused, "", 1), run_that_reports("rev-yes", "ok\nCLEAN")];
     let cursor = fake_cursor_runs(&fake, &runs);
     let daemon = sandbox.serve().await;
     daemon.wait_until_ready().await;
