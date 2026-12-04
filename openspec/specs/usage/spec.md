@@ -1,0 +1,150 @@
+# usage — Especificación
+
+Fuente de verdad del comportamiento actual del registro de uso: qué modelo
+corrió cada agente y con cuántos tokens, guardado en `<data>/usage.db`, cómo
+lo llena el daemon a partir de los transcripts de Claude Code y de lo que
+informa `clawg review`, y cómo se lee, se copia y se lleva a otra máquina
+(`clawg usage`, `clawg backup`, `clawg doctor`). Las sesiones y sus
+contadores siguen en [`specs/metrics`](../metrics/spec.md).
+
+**Origen:** [usage-record](../../changes/usage-record/plan.md).
+
+## Definiciones
+
+- **Respuesta:** una respuesta del modelo, nombrada por el `message.id` que
+  el cliente le da. Ocupa una o más líneas de un transcript.
+- **Transcript:** un archivo JSONL de Claude Code, una línea por objeto:
+  `<config>/projects/<carpeta>/<sesión>.jsonl` y
+  `<config>/projects/<carpeta>/<sesión>/subagents/<agente>.jsonl`, donde
+  `<config>` es `$CLAUDE_CONFIG_DIR` o `~/.claude`.
+- **Pasada:** una lectura de los transcripts por el daemon
+  (`crates/clawg-cli/src/daemon/usage.rs`).
+- **Línea no reconocida:** una línea de respuesta que el lector no entiende:
+  sin `message.id`, modelo, hora o `usage` objeto, o que no es JSON.
+- **Llamada de clawg:** una llamada a una herramienta `mcp__clawg__*` o
+  `mcp__clawg-dev__*`.
+
+## U1. Una respuesta se cuenta una vez
+
+Dadas varias líneas con el mismo `message.id`, el lector MUST contar una
+respuesta (`claude_code::read`). Dado un `message.id` en dos archivos,
+`usage.db` MUST guardarlo una vez: la clave es el agente y el id, y una
+respuesta ya guardada no se reemplaza. Un mensaje con modelo `<synthetic>`,
+que el cliente escribe sin que responda un modelo, no es una respuesta.
+
+## U2. Lo que se guarda de una respuesta
+
+Cada respuesta MUST guardarse con su hora, el agente (`claude-code`, o el de
+la sesión de una corrida que informa su uso), el modelo, el proyecto, la
+sesión, el subagente, la máquina, la versión del cliente, la diferencia con
+UTC de donde se registró y los tokens de entrada, salida, caché leída, caché
+escrita y razonamiento. Una respuesta de un archivo de subagente, o una línea
+`isSidechain` en el archivo de la sesión, MUST quedar marcada con su
+subagente (`unknown` en el segundo caso). Un conteo que el cliente no
+escribió MUST quedar sin dato, nunca 0; Claude Code no escribe el de
+razonamiento.
+
+## U3. Nada que identifique a la persona
+
+Ningún texto (de un prompt, una respuesta, una consulta o un resultado),
+ninguna ruta, ningún `cwd` y ningún nombre de usuario o de máquina MUST
+llegar a `usage.db`. Un id que no es de 1 a 128 caracteres ASCII visibles
+sin separador de ruta no se guarda (`plain_id`). La máquina se nombra por un
+id al azar de 32 caracteres hexadecimales, sacado al crear el archivo. De una
+llamada de clawg se guardan su herramienta y los caracteres de su pedido y de
+su respuesta, nunca su texto. Los archivos de origen se recuerdan por su
+sesión y su subagente, no por su ruta.
+
+## U4. Un archivo propio que no olvida
+
+`usage.db` MUST ser un archivo aparte de `memory.db` y de `metrics.db`,
+creado `0600` en Unix, con esquema 1 en `PRAGMA user_version`. Ninguna fila
+MUST borrarse por antigüedad. Un archivo de un esquema más nuevo MUST
+rechazarse sin tocarlo; uno que SQLite no reconoce MUST apartarse como
+`usage.db.corrupt-<ms>` y crearse otro. Un clawg anterior no lo abre.
+
+## U5. Los proyectos
+
+El proyecto de una respuesta es el que clawg ya conoce para la carpeta de la
+sesión, después de cualquier unión, y MUST quedar vacío si ningún proyecto
+registró esa carpeta o si está borrado; leer el uso MUST NOT registrar un
+proyecto (`usage::projects::project_of_folder`). Al unir un proyecto con
+otro, sus filas MUST pasar al que queda; al borrarlo, sus filas MUST quedar
+sin proyecto.
+
+## U6. La pasada
+
+El daemon MUST hacer una pasada al arrancar, cada minuto y al cerrarse una
+sesión. Cada pasada:
+
+- MUST leer de cada archivo sólo lo que creció desde la anterior;
+- MUST leer sólo líneas enteras: una última línea a medias espera a la
+  pasada siguiente;
+- MUST leer entero, sin duplicar, un archivo que se achicó;
+- MUST leer a lo sumo 32 MB entre todos los archivos (`PASS_BUDGET`), salvo
+  una sola línea más larga que eso, que se lee entera;
+- MUST escribir lo de cada archivo en una transacción, junto con hasta dónde
+  lo leyó, y terminar entre dos archivos cuando el daemon se apaga.
+
+Las líneas no reconocidas MUST contarse, una vez cada una, con la versión
+del cliente que las escribió, y la pasada que termina entera MUST quedar
+marcada como la última.
+
+## U7. `CLAWG_METRICS=off` y `clawg review`
+
+Con `CLAWG_METRICS=off`, `usage.db` MUST NOT crearse ni escribirse. El cierre
+de una sesión que informa su uso, como lo manda `clawg review`, MUST quedar
+en el registro como una respuesta con el id de la sesión, su agente, su
+proyecto, su modelo y sus tokens.
+
+## U8. El reporte
+
+`clawg usage [--by day|hour|weekday|model|agent|project|machine|session]
+[--since Nd|Nh] [--profile P]` MUST leer `usage.db` sin el daemon y dar en
+JSON, por grupo y en total, las respuestas, las de subagentes, los tokens por
+tipo, el tiempo activo y las llamadas de clawg, y las líneas no reconocidas
+por versión del cliente (`usage/report.rs`):
+
+- un tipo de token sin dato en ninguna respuesta MUST salir `null`, y cada
+  tipo MUST decir cuántas respuestas no lo tenían;
+- dos respuestas de una sesión a 5 minutos o menos MUST contar el tiempo
+  entre ellas como activo, y un hueco mayor MUST NOT contar;
+- dos sesiones a la vez MUST contar su tiempo compartido una vez en el total;
+- por día, hora o día de la semana, el tiempo MUST repartirse en cada hora
+  local, así que una sesión que cruza la medianoche va a cada día;
+- los tokens de las llamadas de clawg MUST salir como estimados, los
+  caracteres entre 4, y el reporte MUST decirlo.
+
+Sin `usage.db`, MUST salir con 1 nombrando `CLAWG_METRICS=off`, sin crear
+nada.
+
+## U9. Copias y traslados
+
+- `clawg usage export <FILE>` MUST escribir una copia del registro, `0600` en
+  Unix, en un archivo que no existe todavía.
+- `clawg usage import <FILE>` MUST sumar lo que la copia tiene y el registro
+  no, cada fila con la máquina donde se registró, y decir cuánto sumó;
+  importar dos veces MUST NOT sumar filas. Un archivo que no es una copia del
+  registro, o de un esquema más nuevo, MUST rechazarse.
+- Una exportación importada en otro perfil MUST dar el mismo reporte.
+- `clawg backup` MUST escribir, junto a la copia de `memory.db`, la de
+  `usage.db` con el mismo nombre cambiando `memory-` por `usage-`, y nombrarla
+  en stderr; stdout sigue siendo la ruta de la copia del store. Esa copia
+  MUST poder importarse con `clawg usage import`.
+- `clawg restore` MUST NOT tocar `usage.db`.
+
+## U10. `doctor`
+
+Si la última pasada encontró líneas no reconocidas, `clawg doctor` MUST
+avisarlo (`usage_record`, `warn`, `unread_responses`) con la versión del
+cliente que las escribió y cuántas son. Sin `usage.db` no da ningún hallazgo.
+
+## Límites
+
+- El formato de los transcripts es interno de Claude Code y cambia entre sus
+  versiones; por eso U6 cuenta lo que no reconoce y U10 lo avisa.
+- La primera pasada sólo alcanza lo que el cliente no borró todavía (por
+  defecto, 30 días).
+- Las sesiones de Cursor en el editor quedan sin dato: sus hooks no dan
+  tokens.
+- Dos transcripts con el mismo id de sesión comparten hasta dónde se leyeron.

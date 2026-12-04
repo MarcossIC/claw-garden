@@ -629,6 +629,43 @@ Lo que se guarda de una sesión son tres ids (el de la sesión, el del agente y 
 
 Para volver a una versión anterior de clawg: esa versión no abre un `metrics.db` de esta y deja de escribir métricas, sin afectar nada más. Con el daemon parado, apartá o borrá `metrics.db` y el próximo arranque crea uno nuevo. Tu memoria (`memory.db`) no cambia con esta versión. El detalle está en [`docs/reference/data-profiles.md`](docs/reference/data-profiles.md).
 
+### El registro de uso
+
+Aparte de las métricas, el daemon guarda en `usage.db` qué modelo corrió
+cada agente y con cuántos tokens: lo copia de los transcripts que Claude Code
+deja en `~/.claude/projects` (o en `$CLAUDE_CONFIG_DIR/projects`) al arrancar,
+cada minuto y al cerrarse cada sesión, y suma lo que informa cada
+`clawg review`. Una vez copiado no depende de esos archivos, que Claude Code
+borra a los 30 días: el registro no olvida nada por antigüedad.
+
+```
+clawg usage                       # por día local
+clawg usage --by model            # por modelo (o hour, weekday, agent,
+                                  # project, machine, session)
+clawg usage --since 7d            # sólo la última semana
+clawg usage export copia.db       # para llevarlo a otra máquina
+clawg usage import copia.db       # suma lo que falta, sin duplicar
+```
+
+Cada grupo dice las respuestas, los tokens de entrada, salida, caché leída,
+caché escrita y razonamiento (`null` cuando el cliente no los dijo, con
+cuántas respuestas no los tenían), el tiempo activo y las llamadas a las
+herramientas de clawg con sus tokens estimados (caracteres entre 4). El
+tiempo activo cuenta los huecos de 5 minutos o menos entre dos respuestas de
+una sesión, y dos sesiones a la vez cuentan su tiempo una sola vez.
+
+Lo que se guarda son ids, horas y conteos: el id de la respuesta, de la
+sesión, del subagente y del proyecto, el modelo, la versión del cliente y el
+tamaño de cada llamada a clawg. Nunca el texto de un prompt, de una respuesta
+o de una herramienta, ni una ruta, ni una carpeta, ni tu nombre de usuario o
+el de la máquina: cada `usage.db` nombra su máquina con un id al azar,
+sacado al crearlo. `clawg backup` deja una copia `usage-*.db` junto a la del
+store y `clawg restore` no lo toca. Si Claude Code cambia su formato,
+`clawg doctor` avisa cuántas respuestas no pudo leer y de qué versión. Con
+`CLAWG_METRICS=off` no se guarda. Una versión anterior de clawg no lo abre,
+así que volver atrás no pide nada; borrarlo pierde lo que los transcripts ya
+no tengan.
+
 ### Workspace
 
 - `crates/clawg-core`: motor de memoria (almacenamiento, embeddings, ranking, workers en segundo plano).
