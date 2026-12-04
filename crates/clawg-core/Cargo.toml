@@ -10,6 +10,8 @@ rust-version.workspace = true
 # Each file of `tests/` is a module of the one `integration` binary below: a
 # test binary links the whole dependency tree, and cargo links them in parallel.
 # `e5_golden` keeps a binary of its own, which only the `eval` feature builds.
+# `tokenizer_footprint` keeps one too, because its counting allocator would
+# reach every test of the binary it lives in.
 autotests = false
 
 [lints]
@@ -76,6 +78,9 @@ path = "tests/integration.rs"
 [[test]]
 name = "e5_golden"
 required-features = ["eval"]
+
+[[test]]
+name = "tokenizer_footprint"
 
 [dev-dependencies]
 # Enables tokio::time::pause() / advance() and #[tokio::test(start_paused = true)]
