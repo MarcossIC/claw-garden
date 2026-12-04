@@ -40,7 +40,8 @@
   nothing. A session end that reports its usage, as `clawg review` sends it,
   is kept as one response of the session's agent and project. Merging a
   project moves its rows to the one that stays and deleting one keeps its
-  rows without their project. No text, path, folder or user name is stored.
+  rows without their project. No text, path or user name is stored; a
+  project id, as clawg already gives it, starts with its folder's name.
   A file of a newer schema is refused untouched and one SQLite does not
   recognise is kept as `usage.db.corrupt-<ms>` and started again; a failure
   to open is one `warn` and no record until the next start. `CLAWG_METRICS=off`

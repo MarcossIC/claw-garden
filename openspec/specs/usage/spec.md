@@ -91,8 +91,9 @@ sesión. Cada pasada:
   lo leyó, y terminar entre dos archivos cuando el daemon se apaga.
 
 Las líneas no reconocidas MUST contarse, una vez cada una, con la versión
-del cliente que las escribió, y la pasada que termina entera MUST quedar
-marcada como la última.
+del cliente que las escribió, y la pasada que leyó algo y termina entera
+MUST quedar marcada como la última: una pasada sin nada nuevo no la
+reemplaza, así el aviso de U10 dura hasta que llegue lo próximo.
 
 ## U7. `CLAWG_METRICS=off` y `clawg review`
 
@@ -155,4 +156,7 @@ cliente que las escribió y cuántas son. Sin `usage.db` no da ningún hallazgo.
   defecto, 30 días).
 - Las sesiones de Cursor en el editor quedan sin dato: sus hooks no dan
   tokens.
-- Dos transcripts con el mismo id de sesión comparten hasta dónde se leyeron.
+- Dos transcripts con el mismo id de sesión comparten hasta dónde se leyeron:
+  si los dos existen a la vez, cada pasada relee uno de ellos. Claude Code
+  guarda cada sesión en un archivo con su propio id, y en los transcripts
+  medidos ningún id se repetía entre carpetas.
