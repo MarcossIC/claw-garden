@@ -1,11 +1,11 @@
 change: vector-int8
 objective: "1, 3"
 depends_on: [store-compaction, docs-index-footprint]
-phase: explore  # dormido: sube si memory_vectors domina memory.db con 147 y 148 aplicados
+phase: explore  # etapa 4: sube si, con las etapas 1 a 3, la proyección a fines de 2029 pasa 2 GB; la medición puede correr antes
 artifacts:
   exploration: draft  # H6 verificado contra develop (664ee1e); vec_quantize_int8 sólo admite 'unit'
   plan: pending
   apply: pending
   verify: pending
   archive: pending
-updated: 2026-12-03
+updated: 2026-12-04

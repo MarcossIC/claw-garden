@@ -78,15 +78,25 @@ La reimportación del historial se hizo el 2026-11-08, antes del piloto ([histor
 
 El paso que quedaba abierto, capturar en `Stop`, se decidió el 2026-11-22: lo hace [summary-on-stop](changes/archive/2026-11-23-summary-on-stop/exploration.md) (142), arriba. `SubagentStop` sigue sin hook.
 
-## Almacenamiento: primero medir
+## Almacenamiento: 2 GB a fines de 2029
 
-El directorio de `prod` pasó 1 GB. Una investigación sobre el esquema y sqlite-vec 0.1.9, sin ver ese directorio, propuso nueve arreglos; contrastados con el código quedaron cuatro cambios y el resto pasó a [ideas.md](ideas.md). Ninguno se abre antes del **paso 0** (local, lee `prod` sin escribirlo y una copia de su base; está en [store-compaction](changes/store-compaction/exploration.md#paso-0-local-común-a-los-cuatro-cambios-de-almacenamiento)): cuánto pesa cada parte del directorio, la curva de `db.file_bytes`, el peso de cada tabla y la ocupación de cada `vec0`. Con esos números:
+El directorio de `prod` pasó 1 GB. **La meta:** que a fines de 2029 el directorio entero, modelo incluido, quede en 2 GB o menos, sin borrar memorias, historial ni snapshots que hoy se conservan. Sin hacer nada, la proyección lineal da unos 5,5 GB con el ritmo promedio observado (1 GB en 249 días), y 20 a 23 GB si el ritmo de 17 a 20 MB por día que citaba la investigación es el de ahora. Una investigación sobre el esquema y sqlite-vec 0.1.9, que no vio el directorio, propuso nueve arreglos. Contrastados con el código, quedaron en las etapas de abajo; ninguno se descartó sin una alternativa.
 
-1. [store-compaction](changes/store-compaction/exploration.md) (147), si alguna `vec0` usa menos de la mitad de su capacidad: frena el crecimiento que no viene de lo guardado. Nube, con lo que el paso 0 deje escrito; la recuperación de una vez sobre `prod` la hace la persona.
-2. [docs-index-footprint](changes/docs-index-footprint/exploration.md) (148), parte A, si hay muchas raíces indexadas o el FTS de docs pesa: una migración sin re-embeber. Nube. Si va antes que 147, su migración deja el índice de docs compacto una vez y 147 reutiliza su rutina.
-3. [snapshot-footprint](changes/snapshot-footprint/exploration.md) (149) y [vector-int8](changes/vector-int8/exploration.md) (150) quedan dormidos (abajo).
+**Cómo se proyecta.** Proyección = tamaño del directorio hoy + ritmo de los últimos 30 días de `db.file_bytes` (`db`, `wal` y `backups`) × los días hasta el 2029-12-31, más `models/`, `metrics.db` y `logs/`. Se calcula en el paso 0 y otra vez después de cada etapa, y decide si la siguiente abre. Las estimaciones de la tabla son de la investigación, no medidas: el paso 0 las reemplaza.
 
-147 y 148 tocan datos guardados, así que siguen la regla 3: se ensayan sobre una copia antes de llegar a `prod`. Cuentan para el tope de dos abiertos.
+| Etapa | Cambio | Abre si | Dónde | Proyección estimada a fines de 2029 después de la etapa |
+|---|---|---|---|---|
+| 0 | **Paso 0**: el peso de cada parte del directorio, la curva de `db.file_bytes`, el peso de cada tabla y la ocupación de cada `vec0` ([store-compaction](changes/store-compaction/exploration.md#paso-0-local-común-a-los-cambios-de-almacenamiento)) | siempre, primero | local: lee `prod` sin escribirlo y una copia de su base | la línea base real |
+| 1 | [store-compaction](changes/store-compaction/exploration.md) (147): el mantenimiento compacta las `vec0` con huecos y los FTS, y una recuperación de una vez devuelve lo acumulado | alguna `vec0` con huecos en el paso 0 | nube, y la recuperación sobre `prod` la hace la persona | etapas 1 y 2 juntas: 1,5 a 3,5 GB |
+| 2 | [docs-index-footprint](changes/docs-index-footprint/exploration.md) (148), parte A: sin piso de 1,5 MB por raíz y sin la copia del texto del FTS de docs; la parte B, raíces cuya carpeta falta, con su puerta | muchas raíces indexadas o un FTS de docs pesado en el paso 0 | nube | (con la 1) |
+| 3 | [snapshot-footprint](changes/snapshot-footprint/exploration.md) (149): snapshots comprimidos. Su parte D (compresión del sistema de archivos sobre `backups/`) se puede aplicar desde ya, sin código | la proyección después de la 2 pasa 2 GB | nube; D, local | 1 a 2,5 GB |
+| 4 | [vector-int8](changes/vector-int8/exploration.md) (150): vectores int8 con una escala propia, primero los de docs y después los de memorias. Su medición de calidad puede correr antes | la proyección después de la 3 pasa 2 GB, o se quiere bajar de la meta; y su `rag-eval --diff` pasa | la medición, local; el cambio, nube | 0,7 a 1,8 GB |
+| 5 | [storage-extras](changes/storage-extras/exploration.md) (151): A sin vector en las revisiones viejas, B el hash en binario, C el log truncado en caliente | cada parte, con su puerta del paso 0 | nube | 0,1 a 0,2 GB menos entre las tres |
+| — | Cuantizar el modelo a int8 (unos 470 MB a unos 120 MB), pospuesto en [ideas.md](ideas.md) | lo decide [tokenizer-footprint](changes/tokenizer-footprint/exploration.md) (91) y se mide como un brazo de [embedder-bakeoff](changes/embedder-bakeoff/exploration.md) (97) | — | 0,35 GB menos fijos |
+
+Las etapas 1 y 2 son las que más bajan el ritmo, porque sacan lo que crece sin que crezca lo guardado; desde ahí, el crecimiento queda atado a lo que se guarda de verdad (0,5 a 2 MB por día según la investigación). La 3 baja el multiplicador de las copias, y la 4 el costo de cada fila, también de las que ya existen. Con las etapas 1 a 4 la estimación queda debajo de la meta, y con el modelo cuantizado, alrededor de la mitad.
+
+Todas tocan datos guardados salvo la parte C de la 5 y la D de la 3, así que siguen la regla 3: se ensayan sobre una copia antes de llegar a `prod`. Cuentan para el tope de dos abiertos, de a una etapa por vez.
 
 ## Dormidos: suben sólo si aparece su problema
 
@@ -100,8 +110,6 @@ Nadie los relee hasta que pase lo que los despierta.
 | [knn-prefilter](changes/knn-prefilter/proposal.md) | Las búsquedas en un proyecto chico traen poco o nada que sí está guardado. La fracción de filas ajenas es lo que decide la pérdida |
 | [read-connections](changes/read-connections/exploration.md) | Un hook vence sus 3 s detrás de una operación larga y el arranque queda sin contexto |
 | [session-lifecycle](changes/session-lifecycle/exploration.md) | Dos sesiones en paralelo del mismo proyecto reciben el traspaso de la otra |
-| [snapshot-footprint](changes/snapshot-footprint/exploration.md) | Con 147 y 148 aplicados, `backups/` sigue pasando tres veces `memory.db` |
-| [vector-int8](changes/vector-int8/exploration.md) | Con 147 y 148 aplicados, los vectores de `memory_vectors` son la mayor parte de `memory.db` y el crecimiento que queda sigue molestando |
 | [topic-key-warning](changes/topic-key-warning/proposal.md) | No sube: se cierra cuando aparezcan casos reales que verifiquen su criterio |
 
 ## Cerrados sin código el 2026-11-22

@@ -1,0 +1,15 @@
+change: storage-extras
+objective: "transversal"
+depends_on: []
+phase: explore  # tres partes independientes, cada una con su puerta del paso 0
+artifacts:
+  exploration: draft  # H7, H8 y H9 verificados contra develop (664ee1e), cada uno con una alternativa
+  plan: pending
+  apply: pending
+  verify: pending
+  archive: pending
+gates:
+  A: pending  # las filas superseded pesan más del 5 % de memory.db
+  B: pending  # memory con sus índices es más de la mitad de memory.db después de las etapas 1 a 4
+  C: pending  # logs/ pasa 30 MiB
+updated: 2026-12-04

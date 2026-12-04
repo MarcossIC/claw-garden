@@ -2,11 +2,11 @@
 
 | Objetivo | Tamaño | Depende de | Estado |
 |---|---|---|---|
-| transversal (el directorio del perfil acotado) | L si abre: un formato nuevo de snapshot que leen `restore`, `update`, `purge` y `doctor`, y una dependencia nueva | el paso 0 de [store-compaction](../store-compaction/exploration.md) (147), y 147 y [docs-index-footprint](../docs-index-footprint/exploration.md) (148) aplicados | dormido: sube sólo con la condición de abajo |
+| transversal (el directorio del perfil acotado) | L: un formato nuevo de snapshot que leen `restore`, `update`, `purge` y `doctor`, y una dependencia nueva | 147 y [docs-index-footprint](../docs-index-footprint/exploration.md) (148) aplicados; es la etapa 3 del [ROADMAP](../../ROADMAP.md#almacenamiento-2-gb-a-fines-de-2029) | en cola, con la puerta de la meta |
 
-**Tesis:** cada snapshot es una copia entera de `memory.db`, así que `backups/` pesa varias veces la base y crece con ella. Pero el primer arreglo no es comprimir: 147 y 148 achican `memory.db`, y cada snapshot nuevo se achica en la misma proporción sin tocar su formato. Comprimir sólo se justifica si, con eso aplicado, `backups/` sigue siendo la mayor parte del directorio.
+**Tesis:** cada snapshot es una copia entera de `memory.db`, así que `backups/` pesa varias veces la base y crece con ella: cada MB que se agrega a la base se paga una vez más por cada copia que se conserva. 147 y 148 achican cada copia nueva sin tocar el formato, pero no cambian el multiplicador. Comprimir lo baja de 1,5 a 2,5 veces según la investigación, y es la etapa que más acerca la proyección a la meta de 2 GB a fines de 2029 después de las dos primeras.
 
-**Sube si**, con 147 y 148 aplicados, el paso 0 repetido muestra `backups/` por encima de tres veces `memory.db`.
+**Sube si**, con 147 y 148 aplicados, la proyección del [ROADMAP](../../ROADMAP.md#almacenamiento-2-gb-a-fines-de-2029) a fines de 2029 sigue pasando los 2 GB. Mientras tanto, la parte D (abajo) se puede aplicar ya, sin código.
 
 **De dónde sale.** Del hallazgo H4 de la investigación sobre el crecimiento del almacenamiento que describe [store-compaction](../store-compaction/exploration.md).
 
@@ -22,11 +22,21 @@
 
 ## Enfoques
 
-**A. Nada propio: 147 y 148 primero (recomendado).** Cada snapshot nuevo pesa lo que pese `memory.db` compacta. Los viejos salen solos por la poda a medida que entran nuevos, salvo los `manual` y el último de cada motivo raro.
+**A. 147 y 148 primero (va siempre, y es previo).** Cada snapshot nuevo pesa lo que pese `memory.db` compacta. Los viejos salen solos por la poda a medida que entran nuevos, salvo los `manual` y el último de cada motivo raro.
 
-**B. Comprimir al escribir (`.db.zst`).** La investigación midió 1,5 a 2,5 veces con zstd nivel 3 en décimas de segundo; los vectores float32 casi no comprimen y el texto sí. Pide un nombre nuevo que `parse_snapshot_name` acepte, descomprimir a un archivo temporal en cada lector de arriba (y espacio libre para eso), y decidir si se comprimen los snapshots que ya existen. Un snapshot deja de abrirse directo con `sqlite3`.
+**B. Comprimir al escribir (`.db.zst`) (recomendado si la puerta abre).** La investigación midió 1,5 a 2,5 veces con zstd nivel 3 en décimas de segundo; los vectores float32 casi no comprimen y el texto sí. Pide un nombre nuevo que `parse_snapshot_name` acepte, descomprimir a un archivo temporal en cada lector de arriba (y espacio libre para eso), y decidir si se comprimen los snapshots que ya existen. Un snapshot deja de abrirse directo con `sqlite3`.
 
 **C. Dejar el índice de docs fuera de los snapshots.** Es derivado del disco, y con muchas raíces es buena parte de la base. Pero `VACUUM INTO` no excluye tablas: habría que abrir la copia, vaciar esas tablas y compactarla otra vez, y después de un `restore` el índice se rehace entero re-embebiendo (la medición de [docs-index-cost](../archive/2026-10-31-docs-index-cost/proposal.md) dio 2.407 s en debug para 17.584 pasajes). Se descarta salvo que el paso 0 muestre que el índice de docs es la mayor parte de cada copia.
+
+**D. Compresión del sistema de archivos sólo sobre `backups/` (operativa, ya).** NTFS (`compact /c` sobre la carpeta), btrfs (`chattr +c`) y APFS comprimen archivos de forma transparente. Sobre la base viva fragmentan y encarecen cada escritura del WAL, y por eso se descartan ahí. Sobre los snapshots, que se escriben una vez y casi no se leen, no hacen daño, y ningún lector de arriba cambia. Ahorra lo mismo que B en los sistemas que la soportan (ext4 no). Va en [docs/reference/data-profiles.md](../../../docs/reference/data-profiles.md) como un paso que se recomienda, y no reemplaza a B, que vale en cualquier sistema.
+
+## Diseño de B, para el plan
+
+- Escribir el `VACUUM INTO` al `.db.tmp` como hoy, comprimirlo a `.db.zst.tmp` y renombrar. El snapshot sin comprimir no queda.
+- Un solo lugar que abre un snapshot: `open_snapshot(path) -> (Connection, TempGuard)` descomprime a un temporal en el mismo `backups/` cuando el nombre termina en `.zst`. Los lectores de arriba que abren un snapshot pasan por ahí, y `parse_snapshot_name` acepta las dos terminaciones.
+- Los snapshots que ya existen se comprimen en una pasada del mantenimiento, de a uno, sin borrar ninguno.
+- El espacio libre para descomprimir se comprueba antes, como ya hace `restore` con la copia.
+- Medición: el tamaño de `backups/` antes y después sobre una copia del directorio real, y el tiempo de `restore` y de `purge` con snapshots comprimidos.
 
 ## Fuera de alcance
 

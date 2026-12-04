@@ -2,11 +2,11 @@
 
 | Objetivo | Tamaño | Depende de | Estado |
 |---|---|---|---|
-| 1 y 3 (lo guardado cuesta menos), medido | L: cambia el formato de los vectores guardados, el contrato de embedding y las distancias con que se rankea | el paso 0 de [store-compaction](../store-compaction/exploration.md) (147); se mide como un brazo junto a [embedder-bakeoff](../embedder-bakeoff/exploration.md) (97) y re-embebe por [model-reembed](../model-reembed/exploration.md) (17) si hace falta | dormido: sube sólo con la condición de abajo |
+| 1 y 3 (lo guardado cuesta menos), medido | L: cambia el formato de los vectores guardados, el contrato de embedding y las distancias con que se rankea | 147, 148 y, si abrió, [snapshot-footprint](../snapshot-footprint/exploration.md) (149); es la etapa 4 del [ROADMAP](../../ROADMAP.md#almacenamiento-2-gb-a-fines-de-2029). Se mide como un brazo junto a [embedder-bakeoff](../embedder-bakeoff/exploration.md) (97) | en cola, con la puerta de la meta y la de `rag-eval` |
 
 **Tesis:** el vector float32 es la mitad de cada fila de `memory` (la investigación midió 1.639 de unos 3.200 B), y guardarlo en `int8[384]` lo deja en 384 B, también para lo ya guardado y para el índice de docs. Es la mayor ganancia de largo plazo y la única propuesta de almacenamiento que cambia el ranking, así que se decide midiendo con `rag-eval --diff` contra el golden propio y con el umbral fijado antes, y no con la cifra de otra fuente.
 
-**Sube si**, con 147 y [docs-index-footprint](../docs-index-footprint/exploration.md) (148) aplicados, el paso 0 muestra que los bloques de `memory_vectors` son la mayor parte de `memory.db` y que el ritmo de crecimiento que queda sigue siendo un problema. Antes de eso, el crecimiento viene de huecos y copias, no de lo que pesa cada fila.
+**Sube si**, con las etapas 1 a 3 aplicadas, la proyección del [ROADMAP](../../ROADMAP.md#almacenamiento-2-gb-a-fines-de-2029) a fines de 2029 sigue pasando los 2 GB, o si se quiere bajar de la meta. La medición de calidad (abajo) se puede correr antes, en local, porque no cambia el producto. Así, cuando la puerta abra, ya se sabe si int8 pasa.
 
 **De dónde sale.** Del hallazgo H6 de la investigación sobre el crecimiento del almacenamiento que describe [store-compaction](../store-compaction/exploration.md).
 
@@ -20,9 +20,25 @@
 | La distancia exacta importa en otros lugares | **Cierta, y en más de los que cita.** El ranking lee la distancia L2 del KNN y de `vec_distance_l2` (`crates/clawg-core/src/memory/retrieval/search.rs:978-1014`), y un test exige que las dos sean idénticas (`lexical_scoring_distance_is_bit_identical_to_the_dense_knn_distance`, `search.rs:3630`). El piso de coseno 0,79 se calibró sobre los cosenos de e5 en float (`crates/clawg-core/src/memory/retrieval/score.rs:156-161`), y el detector de contradicciones tiene sus umbrales (`CONTRADICTION_THRESHOLD` 0,42, `NEAR_DUPLICATE_FLOOR` 0,10, `ESCALATE_BELOW` 0,40; `crates/clawg-core/src/memory/revision/contradiction.rs:38`, `:46`, `:64`). `crowding.rs:528` y `eval_api.rs:976` también miden distancias |
 | Binario (`bit[384]`) no conviene con este modelo y búsqueda entre idiomas | **De acuerdo.** El cruce `es>en` ya es la debilidad medida del store (`openspec/config.yaml`, el contexto de `rag-eval`), y binario pierde más que int8 |
 
+## Diseño: int8 con una escala propia
+
+`vec_quantize_int8(..., 'unit')` es demasiado gruesa (arriba), así que se descarta como cuantizador, pero no la idea. La alternativa es que clawg cuantice:
+
+- **Una escala global, no por dimensión.** `q = round(x · s)`, recortado a [-127, 127], con `s = 127 / c` y `c` un percentil alto (por ejemplo, p99,9) del valor absoluto de las componentes de los vectores guardados. Con una sola escala, la distancia L2 entre dos vectores int8 es `s` veces la distancia float, salvo el error de redondeo. El ranking por distancia se conserva, y el piso de coseno y los umbrales del detector se traducen con una fórmula (`cos = 1 − (d / s)² / 2` para vectores normalizados), sin recalibrarlos a ojo. Una escala por dimensión ganaría precisión, pero deformaría la L2 que calcula `vec0`.
+- **La consulta se cuantiza con la misma `s`.** `s` se guarda en el contrato de embedding: cambiar de modelo o de escala es un re-embebido, como hoy un cambio de modelo.
+- **La migración cuantiza los float ya guardados.** Se hace en Rust por tandas, sin pasar el modelo: lee cada blob float, lo escribe int8 en una `vec0` nueva con el mismo `rowid` (la reconstrucción de 147) y deja el snapshot `pre-migration` como vuelta atrás.
+- **El test de paridad** (`search.rs:3630`) sigue valiendo: compara el KNN contra `vec_distance_l2` sobre la misma columna, que pasa a ser int8 en los dos lados.
+
+**Variantes, por riesgo creciente:**
+
+1. **Sólo el índice de docs.** Es derivado del disco y su búsqueda fusiona por rangos, sin piso de coseno ni detector (`openspec/specs/project-docs/spec.md:516`). Se mide con el golden de docs de [docs-search-quality](../archive/2026-10-31-docs-search-quality/proposal.md). Es el primer paso.
+2. **Las memorias.** Con el brazo completo de abajo.
+
+**Lo que se descarta, con su razón:** `rescore` de sqlite-vec 0.1.10 guarda el vector cuantizado además del completo, así que no ahorra disco (y está en alfa). Guardar int8 para el KNN y el float aparte para reordenar tampoco ahorra. Binario (`bit[384]`) pierde demasiado en el cruce de idiomas.
+
 ## Lo que pide antes de un plan
 
-1. **Un brazo de `rag-eval --real --diff`** con los vectores de memorias y docs cuantizados con una escala calibrada, contra la línea base de `config.yaml`, leyendo las filas por par de idiomas. Necesita el modelo real y el golden de `docs/eval/`, que está fuera de git: va en local. El umbral se fija antes de medir (por ejemplo, ningún caso de R@5 perdido en `es>en` y menos de 6 casos moviéndose en contra en total, la regla de `--diff`).
+1. **Un brazo de `rag-eval --real --diff`** con los vectores de memorias cuantizados con la escala de arriba, contra la línea base de `config.yaml`, leyendo las filas por par de idiomas. Necesita el modelo real y el golden de `docs/eval/`, que está fuera de git: va en local. El umbral se fija antes de medir (por ejemplo, ningún caso de R@5 perdido en `es>en` y menos de 6 casos moviéndose en contra en total, la regla de `--diff`).
 2. **El detector de contradicciones** medido con `conflict-eval` sobre los mismos vectores, porque sus umbrales son de distancia.
 3. **El contrato de embedding**: el formato del vector entra en el contrato que fija `the_embedding_contract_is_pinned` (`crates/clawg-core/src/memory/embedding/embedder.rs:1685`), y una base con vectores float tiene que seguir abriéndose (la regla de `config.yaml` sobre datos guardados). La migración puede cuantizar el float guardado en SQL o en Rust, sin pasar el modelo.
 

@@ -1,11 +1,11 @@
 change: snapshot-footprint
 objective: "transversal"
 depends_on: [store-compaction, docs-index-footprint]
-phase: explore  # dormido: sube si backups/ pasa tres veces memory.db con 147 y 148 aplicados
+phase: explore  # etapa 3: sube si, con 147 y 148, la proyección a fines de 2029 pasa 2 GB; D (compresión del sistema de archivos) ya
 artifacts:
   exploration: draft  # H4 verificado contra develop (664ee1e)
   plan: pending
   apply: pending
   verify: pending
   archive: pending
-updated: 2026-12-03
+updated: 2026-12-04
