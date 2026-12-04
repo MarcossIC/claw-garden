@@ -413,7 +413,12 @@ impl UsageDb {
         let target = path
             .to_str()
             .ok_or_else(|| UsageError::NonUtf8Path(path.to_path_buf()))?;
-        self.conn.execute("VACUUM INTO ?1", [target])?;
+        // Empty and owner-only before SQLite fills it.
+        create_private(path)?;
+        if let Err(e) = self.conn.execute("VACUUM INTO ?1", [target]) {
+            let _ = std::fs::remove_file(path);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -876,6 +881,42 @@ mod tests {
         db.write(&batch).unwrap();
 
         assert_eq!(db.read_to().unwrap().get(&key), Some(&4096));
+    }
+
+    #[test]
+    fn only_a_copy_of_a_record_is_imported() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        let other = dir.path().join("other.db");
+        Connection::open(&other)
+            .unwrap()
+            .execute_batch("CREATE TABLE response (x);")
+            .unwrap();
+
+        let refused = db.import_from(&other);
+
+        assert!(matches!(refused, Err(UsageError::NotUsage(_))));
+        let missing = db.import_from(&dir.path().join("missing.db"));
+        assert!(matches!(missing, Err(UsageError::NotUsage(_))));
+        assert!(db.responses_since(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_copy_holds_the_record_and_is_never_written_over() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        db.write(&responses(vec![response("msg_1", None)])).unwrap();
+        let copy = dir.path().join("copy.db");
+
+        db.copy_to(&copy).unwrap();
+        let again = db.copy_to(&copy);
+
+        assert!(matches!(again, Err(UsageError::Exists(_))));
+        let other = crate::test_dir::test_dir();
+        let mut target = opened(&other);
+        let added = target.import_from(&copy).unwrap();
+        assert_eq!(added.responses, 1);
+        assert_eq!(target.responses_since(0).unwrap().len(), 1);
     }
 
     #[cfg(unix)]

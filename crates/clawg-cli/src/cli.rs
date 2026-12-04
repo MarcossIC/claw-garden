@@ -271,8 +271,12 @@ pub enum Command {
     /// Read the usage record kept in `<data>/usage.db`: the responses of
     /// each model, their tokens by kind, the active time and the calls of
     /// clawg's tools, summed by `--by`, as JSON. Read-only; works with the
-    /// daemon running or stopped.
+    /// daemon running or stopped. `export` and `import` carry the record
+    /// to another profile or machine.
+    #[command(args_conflicts_with_subcommands = true)]
     Usage {
+        #[command(subcommand)]
+        action: Option<UsageAction>,
         #[arg(long, value_enum, default_value_t = UsageBy::Day)]
         by: UsageBy,
         /// Only what happened since then, in days (`30d`) or hours (`12h`);
@@ -778,6 +782,27 @@ impl MetricsAction {
             MetricsAction::Report { profile, .. } | MetricsAction::Sessions { profile, .. } => profile,
         }
     }
+}
+
+/// What `clawg usage` does besides its report.
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+pub enum UsageAction {
+    /// Write a copy of the usage record to a file another profile or
+    /// machine can import. On Unix only its owner can read it.
+    Export {
+        /// The file to write. It must not exist yet.
+        file: PathBuf,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Add what a copy of a usage record has and this one lacks: a file of
+    /// `clawg usage export`, or a `usage-*.db` that `clawg backup` wrote.
+    /// What is already here is left as it is.
+    Import {
+        file: PathBuf,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 /// What `clawg usage` groups by.
@@ -1970,21 +1995,41 @@ mod tests {
     }
 
     #[test]
-    fn usage_takes_a_grouping_and_an_age() {
-        let Command::Usage { by, since, .. } =
+    fn usage_takes_a_grouping_an_age_and_its_actions() {
+        let Command::Usage { action, by, since, .. } =
             parse(&["clawg", "usage"]).command
         else {
             panic!("usage")
         };
-        assert_eq!((by, since), (UsageBy::Day, None));
+        assert_eq!((action, by, since), (None, UsageBy::Day, None));
         let args = ["clawg", "usage", "--by", "model", "--since", "7d"];
         let Command::Usage { by, since, .. } = parse(&args).command else {
             panic!("usage")
         };
         let week = std::time::Duration::from_secs(7 * 86_400);
         assert_eq!((by, since), (UsageBy::Model, Some(week)));
-        let refused = ["clawg", "usage", "--by", "version"];
-        assert!(Cli::try_parse_from(refused).is_err());
+        let args = ["clawg", "usage", "export", "out.db", "--profile", "dev"];
+        let Command::Usage { action: Some(action), .. } = parse(&args).command
+        else {
+            panic!("usage export")
+        };
+        let dev = ProfileArg { profile: Some("dev".into()) };
+        let file = "out.db".into();
+        let export = UsageAction::Export { file, profile: dev };
+        assert_eq!(action, export);
+        let args = ["clawg", "usage", "import", "usage-1.db"];
+        let Command::Usage { action: Some(action), .. } = parse(&args).command
+        else {
+            panic!("usage import")
+        };
+        assert!(matches!(action, UsageAction::Import { .. }));
+        for refused in [
+            &["clawg", "usage", "--by", "version"][..],
+            &["clawg", "usage", "--by", "model", "export", "x.db"],
+            &["clawg", "usage", "import"],
+        ] {
+            assert!(Cli::try_parse_from(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! `clawg usage`: reads `usage.db` without the daemon, as `clawg metrics`
-//! reads `metrics.db`.
+//! reads `metrics.db`, and carries it to another profile or machine.
 
 use std::path::Path;
 use std::time::Duration;
@@ -8,7 +8,31 @@ use clawg_core::preferences::Lang;
 use clawg_core::usage::report::{report, By};
 use clawg_core::usage::store::{UsageDb, UsageError, USAGE_FILE};
 
-use crate::cli::UsageBy;
+use crate::cli::{UsageAction, UsageBy};
+
+/// What `clawg usage` was asked for: its report, or an export or an
+/// import.
+pub struct Asked<'a> {
+    pub action: Option<&'a UsageAction>,
+    pub by: UsageBy,
+    pub since: Option<Duration>,
+}
+
+/// What to print, or why it could not be done, in `lang`.
+pub fn command(
+    lang: Lang,
+    base_dir: &Path,
+    asked: &Asked<'_>,
+    now_ms: i64,
+) -> Result<String, String> {
+    match asked.action {
+        None => usage_report(lang, base_dir, asked.by, asked.since, now_ms),
+        Some(UsageAction::Export { file, .. }) => export(lang, base_dir, file),
+        Some(UsageAction::Import { file, .. }) => {
+            import(lang, base_dir, file, now_ms)
+        }
+    }
+}
 
 fn grouping(by: UsageBy) -> By {
     match by {
@@ -71,4 +95,40 @@ fn unreadable(lang: Lang, base_dir: &Path, e: UsageError) -> String {
         Lang::En => format!("could not read {shown}: {e}"),
         Lang::Es => format!("no se pudo leer {shown}: {e}"),
     }
+}
+
+/// Writes a copy of the record at `file` and says where.
+fn export(lang: Lang, base_dir: &Path, file: &Path) -> Result<String, String> {
+    let db = open(lang, base_dir)?;
+    db.copy_to(file).map_err(|e| match lang {
+        Lang::En => format!("could not write {}: {e}", file.display()),
+        Lang::Es => format!("no se pudo escribir {}: {e}", file.display()),
+    })?;
+    Ok(file.display().to_string())
+}
+
+/// Adds what the copy at `file` has to the record of `base_dir`, which is
+/// created when there is none, and says what it added as JSON.
+fn import(
+    lang: Lang,
+    base_dir: &Path,
+    file: &Path,
+    now_ms: i64,
+) -> Result<String, String> {
+    let failed = |e: UsageError| match lang {
+        Lang::En => format!("could not import {}: {e}", file.display()),
+        Lang::Es => format!("no se pudo importar {}: {e}", file.display()),
+    };
+    clawg_core::private_dir::ensure_private_dir(base_dir)
+        .map_err(|e| failed(UsageError::Io(e)))?;
+    let mut db =
+        UsageDb::open(&base_dir.join(USAGE_FILE), now_ms).map_err(failed)?;
+    let added = db.import_from(file).map_err(failed)?;
+    let body = serde_json::json!({
+        "imported_from": file.display().to_string(),
+        "responses": added.responses,
+        "calls": added.calls,
+        "unread": added.unread,
+    });
+    serde_json::to_string_pretty(&body).map_err(|e| e.to_string())
 }

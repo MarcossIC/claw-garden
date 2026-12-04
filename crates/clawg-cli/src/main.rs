@@ -16,6 +16,7 @@ use clawg_cli::backup;
 use clawg_cli::cli::{
     is_bare_invocation, is_hook_invocation, preferences_profile, sharing_profile, Cli, Command,
     PreferencesAction, ProfileArg, SetPreference, SetupClient, UnsetPreference,
+    UsageAction,
 };
 use clawg_cli::daemon::lifecycle::now_ms;
 use clawg_cli::daemon::serve;
@@ -274,12 +275,19 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Command::Usage { by, since, profile } => {
+        Command::Usage { action, by, since, profile } => {
+            let profile = match &action {
+                Some(
+                    UsageAction::Export { profile, .. }
+                    | UsageAction::Import { profile, .. },
+                ) => profile,
+                None => &profile,
+            };
             let base_dir = data_dir(profile.resolve()?)?;
+            let asked = usage::Asked { action: action.as_ref(), by, since };
             let lang = language(&base_dir);
             let now = now_ms() as i64;
-            let printed =
-                usage::usage_report(lang, &base_dir, by, since, now);
+            let printed = usage::command(lang, &base_dir, &asked, now);
             println!("{}", printed.map_err(CliError::Failed)?);
             Ok(ExitCode::SUCCESS)
         }

@@ -1025,6 +1025,57 @@ async fn the_usage_report_reads_the_file_without_a_daemon() {
     assert_eq!(by_day["groups"][0]["responses"], 2, "{by_day}");
 }
 
+#[tokio::test]
+async fn usage_travels_to_another_profile() {
+    let sandbox = Sandbox::new();
+    write_transcript(&sandbox, "sess-1", &two_responses());
+    record_transcripts(&sandbox, 2).await;
+    let file = sandbox.home.join("usage-export.db");
+    let file_arg = file.to_str().unwrap();
+    let out = sandbox.run(&["usage", "export", file_arg, "--profile", "dev"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    #[cfg(unix)]
+    assert_eq!(mode_of(&file), 0o600);
+
+    let other = Sandbox::new();
+    let out = other.run(&["usage", "import", file_arg, "--profile", "dev"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+
+    for by in ["model", "machine", "day"] {
+        let here = usage_report(&sandbox, &["--by", by]);
+        let there = usage_report(&other, &["--by", by]);
+        assert_eq!(here, there, "by {by}");
+    }
+}
+
+#[tokio::test]
+async fn importing_usage_twice_adds_nothing() {
+    let sandbox = Sandbox::new();
+    write_transcript(&sandbox, "sess-1", &two_responses());
+    record_transcripts(&sandbox, 2).await;
+    let file = sandbox.home.join("usage-export.db");
+    let file_arg = file.to_str().unwrap();
+    let out = sandbox.run(&["usage", "export", file_arg, "--profile", "dev"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let other = Sandbox::new();
+    let import = || {
+        let out =
+            other.run(&["usage", "import", file_arg, "--profile", "dev"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+        serde_json::from_slice::<Value>(&out.stdout).expect("JSON")
+    };
+
+    let first = import();
+    let before = usage_report(&other, &["--by", "session"]);
+    let second = import();
+
+    let added =
+        |said: &Value| (said["responses"].clone(), said["unread"].clone());
+    assert_eq!(added(&first), (json!(2), json!(1)));
+    assert_eq!(added(&second), (json!(0), json!(0)), "nothing is added again");
+    assert_eq!(usage_report(&other, &["--by", "session"]), before);
+}
+
 // ── Sessions ────────────────────────────────────────────────────────────────
 
 const SMOKE_HOOK: [&str; 4] = ["--agent", "smoke", "--profile", "dev"];
