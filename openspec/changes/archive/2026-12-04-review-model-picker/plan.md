@@ -147,10 +147,10 @@ Lo que ningún test alcanza, porque necesita una consola real: que el modo crudo
 - `9e969bde` junta varios arreglos en un commit, contra la regla de un cambio coherente por commit. No se pierde nada; partirlo es reescribir la historia, y no se hizo.
 - El comentario de `RawTerminal::read` y una línea de Registro decían que una lectura interrumpida recoge un cambio de tamaño. No es así: nada despierta la lectura cuando la terminal cambia de tamaño. Corregidos los dos textos; el código no cambia.
 
-### Pendiente en local
+### La prueba a mano
 
-El cambio no se archiva hasta que esta comprobación quede anotada acá:
+Se pedía el selector en una consola real, en Windows (Windows Terminal y la consola clásica) y en una terminal de Unix. Con la entrada y la salida en la terminal, `clawg preferences set review-model` abre el selector; `↑` y `↓` mueven la barra; Enter o Espacio abren una familia y una versión; Esc vuelve un paso; una pulsación marca un modelo y otra sobre el marcado lo guarda en `review.json`; `q` y Ctrl-C salen con 0 y dejan el archivo como estaba; al salir, la consola muestra lo que tenía y vuelve a hacer eco de lo que se escribe.
 
-1. **El selector en una consola real**, en Windows (Windows Terminal y la consola clásica) y en una terminal de Unix. Con la entrada y la salida en la terminal, `clawg preferences set review-model` abre el selector; `↑` y `↓` mueven la barra; Enter o Espacio abren una familia y una versión; Esc vuelve un paso; una pulsación marca un modelo y otra sobre el marcado lo guarda en `review.json`; `q` y Ctrl-C salen con 0 y dejan el archivo como estaba; al salir, la consola muestra lo que tenía y vuelve a hacer eco de lo que se escribe. Si las flechas no llegan como secuencias en Windows, se lee con `ReadConsoleInputW`, como dice Decisión.
-
-H19 en Linux, la otra comprobación que quedaba, ya corrió: está en «Lo que se corrió».
+- 2026-12-04. La persona lo dio por validado con el uso en prod: «ya se valido en prod y esta bien». El selector salió en 0.97.0 y su último arreglo, `9428ce3d`, en 0.98.1, la versión instalada. No dijo en qué consola de Windows lo usó.
+- En una terminal de Unix no se probó a mano. Lo cubre sólo el CI (H19, en «Lo que se corrió»), que compila ese lado y comprueba el `termios`, pero nadie lo usó con flechas. La persona eligió cerrar el cambio sin esa prueba.
+- La lista del CLI de Cursor del 2026-12-04 tiene 350 modelos. Agrupada con `families`, en un test temporal que no se commiteó, da las mismas 11 familias en el mismo orden. GPT pasó de 75 a 151 modelos, en 17 versiones. Ninguna pantalla pasa de 20 filas: la versión más grande, Claude Opus 4.7 1M, tiene 20 modelos.
