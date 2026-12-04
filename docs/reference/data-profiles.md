@@ -44,7 +44,13 @@
   `project_change`, with the project it had and the merge's or delete's
   number in `memory.db`, so that undoing the merge gives the source back its
   rows still in the target, and undoing the delete gives the project back
-  its rows still without one. What came after stays where it is. No text, path or user name is stored; a
+  its rows still without one. What came after stays where it is. The daemon
+  answers a merge, a delete or an undo once its write to `usage.db` is in.
+  The table joins schema 1: a clawg from before it opens the file, ignores
+  the table and keeps recording, and what it merges or deletes is not noted,
+  so undoing that gives the memories back and not the usage. Taking the table
+  out by hand, with the daemon stopped: `sqlite3 <data>/usage.db "DROP TABLE
+  project_change;"`. No text, path or user name is stored; a
   project id, as clawg already gives it, starts with its folder's name.
   A file of a newer schema is refused untouched and one SQLite does not
   recognise is kept as `usage.db.corrupt-<ms>` and started again; a failure

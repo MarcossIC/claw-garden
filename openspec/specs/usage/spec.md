@@ -86,7 +86,9 @@ devolver al proyecto las filas anotadas como suyas que siguen sin proyecto.
 Lo que el destino recibió después de la unión, lo que se registró mientras el
 proyecto estaba borrado y una fila que pasó a otro proyecto después MUST
 quedar donde están. Un deshacer en seco o rechazado MUST NOT tocar
-`usage.db`. La tabla se suma al esquema 1: un archivo que no la tiene MUST
+`usage.db`. El daemon MUST responder una unión, un borrado o un deshacer
+después de que su escritura en `usage.db` terminó, así un deshacer que se
+pide después encuentra lo que anotó su unión o su borrado. La tabla se suma al esquema 1: un archivo que no la tiene MUST
 abrirse con sus filas y recibirla.
 
 ## U6. La pasada
@@ -183,3 +185,5 @@ cliente que las escribió y cuántas son. Sin `usage.db` no da ningún hallazgo.
   memorias pero no el uso.
 - Un proyecto borrado que vuelve por un save, sin deshacer el borrado, no
   recupera su uso.
+- Lo anotado de un borrado que se purgó queda en `project_change`, aunque ese
+  borrado ya no se puede deshacer.
