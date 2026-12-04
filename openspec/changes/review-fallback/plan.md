@@ -55,6 +55,14 @@ Recordar el límite ahorraría el intento fallido (13 s en una corrida medida), 
 
 ## Registro
 
+- Plan aprobado por la persona el 2026-12-04.
+- Los pasos 1 y 2 van en un solo commit: `review/fallback.rs` sin el uso de `run` sería código muerto fuera de los tests, y un aviso del compilador es un error.
+- El límite se lee en el informe del `result` o en el stderr del CLI, porque su texto no está documentado y no se sabe por cuál de los dos sale.
+- Una corrida en el límite que no llegó a escribir `init` también pasa al respaldo; no deja sesión que cerrar.
+- Del primer intento no se imprime nada en stdout: su sesión se cierra `error` y sólo la línea de stderr de H9 lo nombra. El informe y la línea de resumen son los del respaldo.
+- Se sumó `the_fallback_line_names_both_models_in_both_languages`, que fija la oración de H9 en los dos idiomas.
+- Los tests de H6 a H13 usan `fake_cursor_runs`, un CLI de prueba que responde cada corrida con la siguiente de una lista, en `sh` y en `cmd`.
+
 ## Verificación
 
 Pendiente en local: una revisión real con el grupo externo agotado. El caso contrario, Grok agotado, no se puede probar hasta que pase.
