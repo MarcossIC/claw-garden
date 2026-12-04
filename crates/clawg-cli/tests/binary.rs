@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use clawg_cli::client::{Call, DaemonClient};
 use clawg_core::metrics::store::{MetricsDb, METRICS_FILE};
+use clawg_core::usage::store::{UsageDb, USAGE_FILE};
 use serde_json::{json, Value};
 
 const BIN: &str = env!("CARGO_BIN_EXE_clawg");
@@ -878,6 +879,87 @@ async fn metrics_off_leaves_no_metrics_file() {
     let out = sandbox.run(&["metrics", "report", "--profile", "dev", "--metric", "http.duration"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr_of(&out).contains("CLAWG_METRICS=off"), "{}", stderr_of(&out));
+}
+
+// ── Usage record ────────────────────────────────────────────────────────────
+
+/// A response line of a Claude Code transcript.
+fn transcript_line(id: &str, at: &str, output: u64) -> String {
+    let line = json!({
+        "type": "assistant", "uuid": format!("line-{id}"),
+        "sessionId": "sess-1", "version": "2.1.330", "cwd": "/work/app",
+        "timestamp": at,
+        "message": {
+            "id": id, "model": "claude-opus-4-5",
+            "content": [{ "type": "text", "text": "done" }],
+            "usage": { "input_tokens": 3, "output_tokens": output,
+                       "cache_read_input_tokens": 1000,
+                       "cache_creation_input_tokens": 50 }
+        }
+    });
+    format!("{line}\n")
+}
+
+/// Writes `lines` as the transcript of `session` in the sandbox's Claude
+/// Code configuration.
+fn write_transcript(sandbox: &Sandbox, session: &str, lines: &[String]) {
+    let projects = sandbox.home.join(".claude").join("projects");
+    let folder = projects.join("-work-app");
+    std::fs::create_dir_all(&folder).expect("transcripts folder");
+    let path = folder.join(format!("{session}.jsonl"));
+    std::fs::write(path, lines.concat()).expect("transcript");
+}
+
+fn usage_db(sandbox: &Sandbox) -> UsageDb {
+    UsageDb::open_read_only(&sandbox.data_dir().join(USAGE_FILE))
+        .expect("usage.db")
+}
+
+#[tokio::test]
+async fn usage_is_off_with_metrics() {
+    let sandbox = Sandbox::new();
+    let line = transcript_line("msg_1", "2026-12-03T10:00:00Z", 10);
+    write_transcript(&sandbox, "sess-1", &[line]);
+    let args = ["serve", "--profile", "dev", "--port", "0"];
+    let daemon = sandbox.serve_as(&args, &[("CLAWG_METRICS", "off")]).await;
+    daemon.wait_until_ready().await;
+    stop(&sandbox, &daemon).await;
+
+    assert!(!sandbox.data_dir().join(USAGE_FILE).exists());
+}
+
+#[tokio::test]
+async fn a_review_is_in_the_usage_record() {
+    let sandbox = Sandbox::new();
+    let (root, instructions) = review_repo(&sandbox);
+    let fake = sandbox.home.join("fake-cursor");
+    let stream = [
+        review_init("rev-u"),
+        review_result("rev-u", "Fine.\nCLEAN", false),
+    ];
+    let cursor = fake_cursor(&fake, &stream, "", 0);
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+
+    let args = [
+        "--instructions",
+        instructions.to_str().unwrap(),
+        "--cursor",
+        cursor.to_str().unwrap(),
+    ];
+    let out = review(&sandbox, &root, &args, "review it");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    stop(&sandbox, &daemon).await;
+
+    let db = usage_db(&sandbox);
+    let rows = db.responses_since(0).expect("responses");
+    let row = rows.iter().find(|r| r.response_id == "rev-u");
+    let row = row.unwrap_or_else(|| panic!("no row of the review: {rows:?}"));
+    assert_eq!(row.agent, "cursor-review");
+    assert_eq!(row.model, "gpt-5.3-codex-high");
+    let tokens = (row.tokens.input, row.tokens.output, row.tokens.cache_read);
+    assert_eq!(tokens, (Some(2100), Some(120), Some(900)));
+    assert_eq!(row.machine_id, db.machine_id());
 }
 
 // ── Sessions ────────────────────────────────────────────────────────────────

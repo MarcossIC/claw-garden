@@ -7,6 +7,8 @@ use clawg_core::memory::merge::MergeReport;
 use clawg_core::metrics::sessions::{
     Activity, CLIENTS, END_REASONS, Ended, HookEvent, label, OTHER, SOURCES, UNSPECIFIED, Usage, VERDICTS, Who,
 };
+use clawg_core::usage::store::ResponseRow;
+use clawg_core::usage::Tokens;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -142,12 +144,16 @@ pub(super) async fn register_session(
 pub(super) async fn end_session(State(app): State<Arc<AppCtx>>, Json(body): Json<SessionEndRequest>) -> ApiResult<StatusCode> {
     check_session_id(&body.session_id).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let reason = body.reason.as_deref().map_or(OTHER, |reason| label(&END_REASONS, reason));
+    let who = app.sessions.who(&body.session_id);
     app.sessions.forget(&body.session_id);
+    // What the session's last answers were is in its transcript by now.
+    app.usage.wake();
     let sessions = app.runtime.metrics.sessions();
     if body.usage.is_none() && body.model.is_none() && body.verdict.is_none() {
         sessions.end(&body.session_id, now_ms() as i64, reason);
         return Ok(StatusCode::NO_CONTENT);
     }
+    let reported = body.usage.is_some();
     let usage = body.usage.unwrap_or_default();
     let ended = Ended {
         usage: Usage {
@@ -161,7 +167,42 @@ pub(super) async fn end_session(State(app): State<Arc<AppCtx>>, Json(body): Json
         verdict: body.verdict.as_deref().map_or("none", |verdict| label(&VERDICTS, verdict)),
     };
     sessions.end_with(&body.session_id, now_ms() as i64, reason, &ended);
+    if reported {
+        let run = run_usage(&body.session_id, who, &ended.model, &usage);
+        app.usage.record(run);
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// What a run that reports its own usage spent, as one response of the
+/// agent and the project its session was registered for. The machine is
+/// the record's to fill.
+fn run_usage(
+    session_id: &str,
+    who: Option<(String, Option<String>)>,
+    model: &str,
+    usage: &UsageBody,
+) -> ResponseRow {
+    let (agent, project_id) = who.unwrap_or_else(|| (OTHER.to_string(), None));
+    ResponseRow {
+        agent,
+        response_id: session_id.to_string(),
+        at_ms: now_ms() as i64,
+        utc_offset_s: crate::daemon::process::utc_offset_s(),
+        model: model.to_string(),
+        project_id,
+        session_id: session_id.to_string(),
+        subagent_id: None,
+        machine_id: String::new(),
+        client_version: None,
+        tokens: Tokens {
+            input: Some(usage.input),
+            output: Some(usage.output),
+            cache_read: Some(usage.cache_read),
+            cache_write: Some(usage.cache_write),
+            reasoning: Some(usage.reasoning),
+        },
+    }
 }
 
 /// Says whether the hook at the end of a turn asks the agent of
