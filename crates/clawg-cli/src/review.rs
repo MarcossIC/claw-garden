@@ -13,6 +13,7 @@
 //! Everything that decides is a pure function over text and paths; [`run`]
 //! is the only part that reads, writes or starts anything.
 
+mod fallback;
 mod picker;
 pub mod prefs;
 mod terminal;
@@ -321,16 +322,106 @@ fn message_cut_note(lang: Lang) -> &'static str {
 }
 
 /// What a run of the CLI gave: the session it named, its last line, its
-/// exit status and what it wrote on stderr.
+/// exit status, what it wrote on stderr and how long it took.
 struct Ran {
     session_id: Option<String>,
     outcome: Option<Outcome>,
     succeeded: bool,
     stderr: String,
+    seconds: u64,
+}
+
+impl Ran {
+    /// Whether the run failed because Cursor's usage limit was reached,
+    /// as its report or its stderr says.
+    fn failed_at_limit(&self) -> bool {
+        let outcome = self.outcome.as_ref();
+        let is_completed =
+            self.succeeded && outcome.is_some_and(|o| !o.is_error);
+        // Only a report the CLI marks as an error can be its own words: a
+        // finished review may quote the phrase.
+        let report = outcome
+            .filter(|o| o.is_error)
+            .map(|o| o.report.as_str())
+            .unwrap_or_default();
+        let says_limit = [report, self.stderr.as_str()]
+            .into_iter()
+            .any(fallback::is_usage_limit);
+        !is_completed && says_limit
+    }
+}
+
+/// How a review's session closes when its run ended well.
+const STATUS_COMPLETED: &str = "completed";
+
+/// How a review's session closes when its run failed.
+const STATUS_ERROR: &str = "error";
+
+/// What every run of the CLI in one review shares.
+struct Launch<'a> {
+    cursor: &'a Path,
+    workspace: &'a Path,
+    review_home: &'a Path,
+    prompt: String,
+    client: &'a DaemonClient,
+    agent: &'a str,
+    project: Option<&'a str>,
+}
+
+/// Runs the CLI once with `model`, resuming `resume` when given.
+async fn run_cursor(
+    launch: &Launch<'_>,
+    model: &str,
+    resume: Option<&str>,
+) -> Result<Ran, CliError> {
+    let started = std::time::Instant::now();
+    let mut command = Command::new(launch.cursor);
+    command
+        .args(cursor_args(launch.workspace, model, resume))
+        .envs(cursor_env(launch.review_home))
+        .current_dir(launch.workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let source = if resume.is_some() { "resume" } else { "startup" };
+    let prompt = launch.prompt.clone();
+    let (client, agent) = (launch.client, launch.agent);
+    let mut ran =
+        drive(command, prompt, client, agent, launch.project, source).await?;
+    ran.seconds = started.elapsed().as_secs();
+    Ok(ran)
+}
+
+/// Closes a session in the daemon as `status`. A failure is only logged:
+/// the review still ends as it ran.
+async fn end_session(
+    client: &DaemonClient,
+    session_id: &str,
+    status: &str,
+    ended: &EndedRun<'_>,
+) {
+    if let Err(e) = client.end_session_with(session_id, status, ended).await
+    {
+        log::warn!(
+            "the review's session could not be closed in the daemon: {e}"
+        );
+    }
+}
+
+/// Closes the session of a run that reached its usage limit, if it
+/// started one, as `error` with its model and what it spent.
+async fn end_spent(client: &DaemonClient, ran: &Ran, model: &str) {
+    let Some(session_id) = ran.session_id.as_deref() else { return };
+    let outcome = ran.outcome.clone().unwrap_or_default();
+    let said = verdict(&outcome.report);
+    let ended = EndedRun { usage: outcome.usage, model, verdict: said };
+    end_session(client, session_id, STATUS_ERROR, &ended).await;
 }
 
 /// Runs a review: the message from stdin, the CLI in this folder, the
 /// session recorded in the profile's daemon, started if it is not running.
+/// A run at Cursor's usage limit runs once more with the other group's
+/// model, as a new session.
 pub async fn run(opts: ReviewOpts, profile: Profile, base_dir: &Path) -> Result<ExitCode, CliError> {
     let lang = preferences::language_in(base_dir).unwrap_or(Lang::En);
     let stdin = std::io::stdin();
@@ -358,7 +449,8 @@ pub async fn run(opts: ReviewOpts, profile: Profile, base_dir: &Path) -> Result<
     let spawner = ProcessSpawner { base_dir: base_dir.to_path_buf() };
     let client = crate::client::ensure_running(profile, true, &spawner).await?;
     let project = crate::hook::project_of(&client, &workspace).await;
-    let model = prefs::resolve(opts.model.as_deref(), &chosen, project.as_deref());
+    let chosen_model =
+        prefs::resolve(opts.model.as_deref(), &chosen, project.as_deref());
 
     let review_home = base_dir.join("review").join("cursor");
     let dot_cursor = review_home.join(".cursor");
@@ -368,18 +460,29 @@ pub async fn run(opts: ReviewOpts, profile: Profile, base_dir: &Path) -> Result<
     std::fs::write(dot_cursor.join("cli-config.json"), config_file(&opts.allow))?;
     std::fs::write(dot_cursor.join("hooks.json"), hooks_file())?;
 
-    let started = std::time::Instant::now();
-    let mut command = Command::new(&cursor);
-    command
-        .args(cursor_args(&workspace, &model, opts.resume.as_deref()))
-        .envs(cursor_env(&review_home))
-        .current_dir(&workspace)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let source = if opts.resume.is_some() { "resume" } else { "startup" };
-    let ran = drive(command, prompt(&instructions, &message), &client, &opts.agent, project.as_deref(), source).await?;
-    let seconds = started.elapsed().as_secs();
+    let launch = Launch {
+        cursor: &cursor,
+        workspace: &workspace,
+        review_home: &review_home,
+        prompt: prompt(&instructions, &message),
+        client: &client,
+        agent: &opts.agent,
+        project: project.as_deref(),
+    };
+    let resume = opts.resume.as_deref();
+    let first = run_cursor(&launch, &chosen_model, resume).await?;
+    let (ran, model) = if first.failed_at_limit() {
+        end_spent(&client, &first, &chosen_model).await;
+        let other = fallback::fallback(&chosen_model);
+        let line = fallback::falling_back(lang, &chosen_model, other);
+        eprintln!("clawg: {line}");
+        // The other model starts a session of its own: the one it would
+        // resume is the spent model's.
+        (run_cursor(&launch, other, None).await?, other.to_string())
+    } else {
+        (first, chosen_model)
+    };
+    let seconds = ran.seconds;
 
     let Some(session_id) = ran.session_id else {
         eprint!("{}", ran.stderr);
@@ -403,9 +506,8 @@ pub async fn run(opts: ReviewOpts, profile: Profile, base_dir: &Path) -> Result<
         None
     };
     let ended = EndedRun { usage: outcome.usage, model: &model, verdict: said };
-    if let Err(e) = client.end_session_with(&session_id, if completed { "completed" } else { "error" }, &ended).await {
-        log::warn!("the review's session could not be closed in the daemon: {e}");
-    }
+    let status = if completed { STATUS_COMPLETED } else { STATUS_ERROR };
+    end_session(&client, &session_id, status, &ended).await;
     println!("{}", outcome.report.trim_end());
     println!();
     println!("{}", summary_line(lang, &session_id, &model, said, seconds, &outcome.usage, saved));
@@ -702,7 +804,8 @@ async fn drive(
     let _ = writer.join();
     let _ = reader.join();
     let stderr = errors.join().unwrap_or_default();
-    Ok(Ran { session_id, outcome, succeeded: status.success(), stderr })
+    let succeeded = status.success();
+    Ok(Ran { session_id, outcome, succeeded, stderr, seconds: 0 })
 }
 
 #[cfg(test)]

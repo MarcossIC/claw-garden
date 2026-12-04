@@ -93,6 +93,16 @@ impl SessionRegistry {
         self.current(agent_id, project_id).or_else(|| project_id.and_then(|_| self.current(agent_id, None)))
     }
 
+    /// The agent and the project `session_id` is registered for, the one
+    /// registered last when it is registered for several.
+    pub fn who(&self, session_id: &str) -> Option<(String, Option<String>)> {
+        let sessions = self.lock();
+        let of_session = sessions.by_key.iter();
+        let registered = of_session.filter(|(_, (s, _))| s == session_id);
+        let last = registered.max_by_key(|(_, (_, order))| *order);
+        last.map(|(key, _)| key.clone())
+    }
+
     /// Forgets `session_id` wherever it is registered, once its client says it
     /// ended: a save or a call made after that belongs to no session until
     /// another one registers, instead of to one that is over.
@@ -139,6 +149,19 @@ mod tests {
         assert_eq!(registry.current("a", None).as_deref(), Some("s3"));
         assert_eq!(registry.current("b", Some("p")), None);
         assert_eq!(registry.current("a", Some("q")), None);
+    }
+
+    #[test]
+    fn a_session_names_its_agent_and_project() {
+        let registry = SessionRegistry::default();
+        registry.register("a", Some("p"), "s1");
+        registry.register("a", Some("q"), "s1");
+        registry.register("b", None, "s2");
+
+        let in_q = Some(("a".to_string(), Some("q".to_string())));
+        assert_eq!(registry.who("s1"), in_q);
+        assert_eq!(registry.who("s2"), Some(("b".to_string(), None)));
+        assert_eq!(registry.who("s3"), None);
     }
 
     #[test]

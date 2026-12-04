@@ -7,6 +7,8 @@ use clawg_core::memory::merge::MergeReport;
 use clawg_core::metrics::sessions::{
     Activity, CLIENTS, END_REASONS, Ended, HookEvent, label, OTHER, SOURCES, UNSPECIFIED, Usage, VERDICTS, Who,
 };
+use clawg_core::usage::store::ResponseRow;
+use clawg_core::usage::{Tokens, plain_id};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -63,6 +65,10 @@ pub struct UsageBody {
     #[serde(default)]
     pub reasoning: u64,
 }
+
+/// Joins a review's session id and the time its run ended into the id of
+/// the run in the usage record.
+const RUN_SEPARATOR: char = '@';
 
 /// The longest model id kept.
 const MAX_MODEL_LEN: usize = 64;
@@ -142,12 +148,16 @@ pub(super) async fn register_session(
 pub(super) async fn end_session(State(app): State<Arc<AppCtx>>, Json(body): Json<SessionEndRequest>) -> ApiResult<StatusCode> {
     check_session_id(&body.session_id).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let reason = body.reason.as_deref().map_or(OTHER, |reason| label(&END_REASONS, reason));
+    let who = app.sessions.who(&body.session_id);
     app.sessions.forget(&body.session_id);
+    // What the session's last answers were is in its transcript by now.
+    app.usage.wake();
     let sessions = app.runtime.metrics.sessions();
     if body.usage.is_none() && body.model.is_none() && body.verdict.is_none() {
         sessions.end(&body.session_id, now_ms() as i64, reason);
         return Ok(StatusCode::NO_CONTENT);
     }
+    let reported = body.usage.is_some();
     let usage = body.usage.unwrap_or_default();
     let ended = Ended {
         usage: Usage {
@@ -161,7 +171,48 @@ pub(super) async fn end_session(State(app): State<Arc<AppCtx>>, Json(body): Json
         verdict: body.verdict.as_deref().map_or("none", |verdict| label(&VERDICTS, verdict)),
     };
     sessions.end_with(&body.session_id, now_ms() as i64, reason, &ended);
+    if reported {
+        let at_ms = now_ms() as i64;
+        let run =
+            run_usage(&body.session_id, who, &ended.model, &usage, at_ms);
+        app.usage.record(run);
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// What a run that reports its own usage spent, as one response of the
+/// agent and the project its session was registered for. A resumed review
+/// keeps its session, so each run is told apart by when it ended. An agent
+/// id that is not a plain id is kept as `other`. The machine is the
+/// record's to fill.
+fn run_usage(
+    session_id: &str,
+    who: Option<(String, Option<String>)>,
+    model: &str,
+    usage: &UsageBody,
+    at_ms: i64,
+) -> ResponseRow {
+    let (agent, project_id) = who.unwrap_or_else(|| (OTHER.to_string(), None));
+    let agent = plain_id(&agent).unwrap_or(OTHER).to_string();
+    ResponseRow {
+        agent,
+        response_id: format!("{session_id}{RUN_SEPARATOR}{at_ms}"),
+        at_ms,
+        utc_offset_s: crate::daemon::process::utc_offset_s(),
+        model: model.to_string(),
+        project_id,
+        session_id: session_id.to_string(),
+        subagent_id: None,
+        machine_id: String::new(),
+        client_version: None,
+        tokens: Tokens {
+            input: Some(usage.input),
+            output: Some(usage.output),
+            cache_read: Some(usage.cache_read),
+            cache_write: Some(usage.cache_write),
+            reasoning: Some(usage.reasoning),
+        },
+    }
 }
 
 /// Says whether the hook at the end of a turn asks the agent of
@@ -202,12 +253,14 @@ pub(super) fn count_empty_search(app: &AppCtx, agent_id: &str, projects: Option<
 }
 
 /// The sessions of a merged project go to the one that stays, in the log
-/// and in what the saves that follow are stamped with. A dry run, or a merge
-/// that wrote nothing, moves none.
-pub(super) fn sessions_follow(app: &AppCtx, merged: &MergeReport) {
-    if merged.merge_id.is_some() && !merged.dry_run {
+/// and in what the saves that follow are stamped with, and so does its usage,
+/// before the merge is answered. A dry run, or a merge that wrote nothing,
+/// moves none.
+pub(super) async fn sessions_follow(app: &AppCtx, merged: &MergeReport) {
+    if let (Some(merge_id), false) = (merged.merge_id, merged.dry_run) {
         app.runtime.metrics.sessions().merge_project(&merged.source, &merged.target);
         app.sessions.merge_project(&merged.source, &merged.target);
+        app.usage.merge_project(&merged.source, &merged.target, merge_id).await;
     }
 }
 
@@ -228,5 +281,26 @@ mod tests {
         assert!(summary_due(&saves(&[("unspecified", 1)])), "a save without a type counts");
         assert!(!summary_due(&saves(&[("session_summary", 1), ("semantic_fact", 3)])), "the summary is there");
         assert!(!summary_due(&saves(&[("session_summary", 1)])));
+    }
+
+    fn review_run(agent: &str, at_ms: i64) -> ResponseRow {
+        let who = Some((agent.to_string(), None));
+        let usage = UsageBody::default();
+        run_usage("rev-1", who, "gpt-5", &usage, at_ms)
+    }
+
+    #[test]
+    fn each_run_of_a_resumed_review_is_its_own_response() {
+        let first = review_run("cursor-review", 1_000);
+        let second = review_run("cursor-review", 2_000);
+
+        assert_ne!(first.response_id, second.response_id);
+        assert_eq!(first.session_id, second.session_id);
+    }
+
+    #[test]
+    fn an_agent_that_is_not_an_id_is_kept_as_other() {
+        assert_eq!(review_run("cursor-review", 1).agent, "cursor-review");
+        assert_eq!(review_run("Jane's laptop/review", 1).agent, OTHER);
     }
 }

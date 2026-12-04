@@ -1,0 +1,11 @@
+change: review-model-picker
+objective: "4"
+depends_on: []
+phase: archive
+artifacts:
+  exploration: skipped  # la lista real del CLI y el código que se toca van en el plan, bajo Problema
+  plan: done  # aprobado por la persona el 2026-11-26
+  apply: done
+  verify: done  # la persona lo validó con el uso en prod; en una terminal de Unix no se probó a mano
+  archive: done
+updated: 2026-12-04

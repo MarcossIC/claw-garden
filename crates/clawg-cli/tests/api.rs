@@ -233,7 +233,7 @@ impl Harness {
 
     /// Daemon whose model is loading, with an undrained queue of `capacity`.
     async fn start_loading_with_queue(capacity: usize) -> Self {
-        Self::start_with(EmbedderState::LoadingWithoutWorker, capacity).await
+        Self::start_with(EmbedderState::LoadingWithoutWorker, capacity, false).await
     }
 
     /// Daemon whose embedder holds every batch until the returned gate lets it through.
@@ -243,10 +243,15 @@ impl Harness {
     }
 
     async fn start_inner(embedder: EmbedderState) -> Self {
-        Self::start_with(embedder, INGEST_QUEUE_CAPACITY).await
+        Self::start_with(embedder, INGEST_QUEUE_CAPACITY, false).await
     }
 
-    async fn start_with(embedder: EmbedderState, capacity: usize) -> Self {
+    /// Normal daemon that keeps the usage record in its data directory.
+    async fn start_with_usage() -> Self {
+        Self::start_with(EmbedderState::Ready, INGEST_QUEUE_CAPACITY, true).await
+    }
+
+    async fn start_with(embedder: EmbedderState, capacity: usize, usage: bool) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let (runtime, rx) =
             MemoryRuntime::new_for_test_with_capacity(dir.path().to_path_buf(), capacity).await;
@@ -364,6 +369,7 @@ impl Harness {
             save_timeout,
             sessions: Default::default(),
             imports: Default::default(),
+            usage: clawg_cli::daemon::usage::UsageLink::open(dir.path(), usage, 1_796_292_000_000),
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -7218,4 +7224,215 @@ async fn a_session_end_keeps_a_verdict_of_its_set() {
         row.counts.keys().filter(|(kind, _)| *kind == CountKind::Verdict).map(|(_, n)| n.clone()).collect::<Vec<_>>()
     };
     assert_eq!((verdict("r-1"), verdict("r-2"), verdict("r-3")), (vec!["blocked".to_string()], vec!["none".to_string()], vec!["other".to_string()]));
+}
+
+// ── Usage record ────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn no_text_path_or_user_reaches_the_usage_record() {
+    use clawg_cli::daemon::usage::{UsageLink, UsageTask};
+    use clawg_core::usage::store::{UsageDb, USAGE_FILE};
+
+    let home = tempfile::tempdir().expect("tempdir");
+    let data = home.path().join("data");
+    std::fs::create_dir_all(&data).expect("data dir");
+    let cwd = home.path().join("jane-doe").join("secret-project");
+    let transcripts = home.path().join("projects");
+    let folder = transcripts.join("-home-jane-doe-secret-project");
+    std::fs::create_dir_all(&folder).expect("transcripts");
+    let line = |kind: &str, message: Value| {
+        json!({
+            "type": kind, "uuid": format!("u-{kind}"), "sessionId": "sess-1",
+            "version": "2.1.330", "cwd": cwd, "gitBranch": "jane-branch",
+            "userType": "external", "timestamp": "2026-12-03T10:00:00Z",
+            "message": message
+        })
+        .to_string()
+    };
+    let prompt =
+        json!({ "role": "user", "content": "the launch code is 0000" });
+    let asked = line("user", prompt);
+    let answered = line(
+        "assistant",
+        json!({
+            "id": "msg_1", "model": "claude-opus-4-5",
+            "content": [
+                { "type": "text", "text": "the launch code is 0000" },
+                { "type": "tool_use", "id": "toolu_1",
+                  "name": "mcp__clawg__search_memory",
+                  "input": { "query": "where is the vault" } }
+            ],
+            "usage": { "input_tokens": 1, "output_tokens": 2 }
+        }),
+    );
+    let result = line(
+        "user",
+        json!({ "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "toolu_1",
+              "content": "the vault is in the attic" }
+        ]}),
+    );
+    let text = format!("{asked}\n{answered}\n{result}\n");
+    std::fs::write(folder.join("sess-1.jsonl"), text).expect("transcript");
+
+    let (runtime, _rx) = MemoryRuntime::new_for_test(data.clone()).await;
+    let link = UsageLink::open(&data, true, 1_796_292_000_000);
+    let store = runtime.store.clone();
+    let task = UsageTask::spawn(&link, store, Some(transcripts.clone()))
+        .expect("a pass");
+    let path = data.join(USAGE_FILE);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let db = UsageDb::open_read_only(&path).expect("usage.db");
+        let calls = db.calls_since(0).expect("calls");
+        if calls.first().is_some_and(|c| c.response_chars.is_some()) {
+            assert_eq!(db.responses_since(0).expect("responses").len(), 1);
+            break;
+        }
+        assert!(Instant::now() < deadline, "the pass wrote nothing");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    task.close(Duration::from_secs(5)).await;
+    drop(link);
+
+    let bytes = std::fs::read(&path).expect("read usage.db");
+    let kept = String::from_utf8_lossy(&bytes).to_lowercase();
+    // `USER` on Unix, `USERNAME` on Windows.
+    let names = ["USER", "USERNAME"].map(|var| std::env::var(var).unwrap_or_default().to_lowercase());
+    let forbidden = [
+        "launch code".to_string(),
+        "vault".to_string(),
+        "attic".to_string(),
+        "jane".to_string(),
+        "secret-project".to_string(),
+        cwd.to_string_lossy().to_lowercase(),
+        transcripts.to_string_lossy().to_lowercase(),
+        home.path().to_string_lossy().to_lowercase(),
+    ];
+    for word in forbidden.iter().chain(names.iter().filter(|name| name.len() > 3)) {
+        assert!(!kept.contains(word.as_str()), "usage.db holds {word:?}");
+    }
+    let ids = kept.contains("msg_1") && kept.contains("search_memory");
+    assert!(ids, "the ids are kept");
+}
+
+/// One response of a model under `project`.
+fn usage_row(id: &str, project: &str) -> clawg_core::usage::store::ResponseRow {
+    clawg_core::usage::store::ResponseRow {
+        agent: "claude-code".into(),
+        response_id: id.into(),
+        at_ms: 1_796_292_000_000,
+        utc_offset_s: 0,
+        model: "claude-opus-4-5".into(),
+        project_id: Some(project.into()),
+        session_id: "sess-1".into(),
+        subagent_id: None,
+        machine_id: String::new(),
+        client_version: None,
+        tokens: Default::default(),
+    }
+}
+
+/// Waits until the responses of the usage record of `h` are `want`, by id
+/// with their project.
+async fn usage_becomes(h: &Harness, want: &[(&str, Option<&str>)]) {
+    use clawg_core::usage::store::{UsageDb, USAGE_FILE};
+    let want: Vec<(String, Option<String>)> =
+        want.iter().map(|(id, project)| (id.to_string(), project.map(str::to_string))).collect();
+    let path = h.ctx.runtime.base_dir.join(USAGE_FILE);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let db = UsageDb::open_read_only(&path).expect("usage.db");
+        let mut kept: Vec<_> =
+            db.responses_since(0).expect("responses").into_iter().map(|r| (r.response_id, r.project_id)).collect();
+        drop(db);
+        kept.sort();
+        if kept == want {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the usage record has {kept:?}, not {want:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Asserts that the responses of the usage record of `h` are `want` now.
+fn usage_is(h: &Harness, want: &[(&str, Option<&str>)]) {
+    use clawg_core::usage::store::{UsageDb, USAGE_FILE};
+    let want: Vec<(String, Option<String>)> =
+        want.iter().map(|(id, project)| (id.to_string(), project.map(str::to_string))).collect();
+    let db = UsageDb::open_read_only(&h.ctx.runtime.base_dir.join(USAGE_FILE)).expect("usage.db");
+    let mut kept: Vec<_> =
+        db.responses_since(0).expect("responses").into_iter().map(|r| (r.response_id, r.project_id)).collect();
+    kept.sort();
+    assert_eq!(kept, want);
+}
+
+/// Deletes the empty project `project` through the daemon and answers the
+/// delete's number, once its usage is without it.
+async fn delete_with_usage(h: &Harness, project: &str) -> i64 {
+    h.ctx.usage.record(usage_row("msg_1", project));
+    usage_becomes(h, &[("msg_1", Some(project))]).await;
+    let (status, deleted) = h.post_json("/v1/projects/delete", json!({ "project_id": project })).await;
+    assert_eq!(status, 200, "{deleted}");
+    usage_becomes(h, &[("msg_1", None)]).await;
+    deleted["delete_id"].as_i64().expect("a delete")
+}
+
+#[tokio::test]
+async fn undoing_a_project_delete_gives_its_usage_back() {
+    let h = Harness::start_with_usage().await;
+    let app = registered(&h, "/work/app").await;
+    let delete_id = delete_with_usage(&h, &app).await;
+
+    let (status, undone) = h.post_json("/v1/projects/delete", json!({ "undo": delete_id })).await;
+
+    assert_eq!(status, 200, "{undone}");
+    usage_becomes(&h, &[("msg_1", Some(&app))]).await;
+}
+
+#[tokio::test]
+async fn undoing_a_project_merge_gives_its_usage_back() {
+    let h = Harness::start_with_usage().await;
+    let (app, web) = (registered(&h, "/work/app").await, registered(&h, "/work/web").await);
+    save_in(&h, &app, "the parser of app is written by hand").await;
+    h.ctx.usage.record(usage_row("msg_app", &app));
+    h.ctx.usage.record(usage_row("msg_web", &web));
+    usage_becomes(&h, &[("msg_app", Some(&app)), ("msg_web", Some(&web))]).await;
+    let (status, merged) = h.post_json("/v1/projects/merge", json!({ "source": app, "target": web })).await;
+    assert_eq!(status, 200, "{merged}");
+    usage_becomes(&h, &[("msg_app", Some(&web)), ("msg_web", Some(&web))]).await;
+
+    let (status, undone) = h.post_json("/v1/projects/merge", json!({ "undo": merged["merge_id"] })).await;
+
+    assert_eq!(status, 200, "{undone}");
+    usage_becomes(&h, &[("msg_app", Some(&app)), ("msg_web", Some(&web))]).await;
+}
+
+#[tokio::test]
+async fn an_undo_that_writes_nothing_leaves_the_usage_as_it_was() {
+    let h = Harness::start_with_usage().await;
+    let (app, web, other) =
+        (registered(&h, "/work/app").await, registered(&h, "/work/web").await, registered(&h, "/work/other").await);
+    let deleted = registered(&h, "/work/gone").await;
+    let delete_id = delete_with_usage(&h, &deleted).await;
+    save_in(&h, &app, "the parser of app is written by hand").await;
+    save_in(&h, &web, "the parser of web is generated").await;
+    h.ctx.usage.record(usage_row("msg_app", &app));
+    usage_becomes(&h, &[("msg_1", None), ("msg_app", Some(&app))]).await;
+    let (_, first) = h.post_json("/v1/projects/merge", json!({ "source": app, "target": web })).await;
+    let (_, second) = h.post_json("/v1/projects/merge", json!({ "source": web, "target": other })).await;
+    let as_it_was = [("msg_1", None), ("msg_app", Some(other.as_str()))];
+    usage_becomes(&h, &as_it_was).await;
+
+    // Each answer comes once what it wrote to the usage record is in, so
+    // the record is read right after it.
+    let (status, dry) = h.post_json("/v1/projects/delete", json!({ "undo": delete_id, "dry_run": true })).await;
+    assert_eq!((status, dry["dry_run"].as_bool()), (200, Some(true)), "{dry}");
+    usage_is(&h, &as_it_was);
+    let (status, dry) = h.post_json("/v1/projects/merge", json!({ "undo": second["merge_id"], "dry_run": true })).await;
+    assert_eq!((status, dry["dry_run"].as_bool()), (200, Some(true)), "{dry}");
+    usage_is(&h, &as_it_was);
+    let (status, refused) = h.post_json("/v1/projects/merge", json!({ "undo": first["merge_id"] })).await;
+    assert_eq!((status, refused["error"].as_str()), (409, Some("merged_later")), "{refused}");
+    usage_is(&h, &as_it_was);
 }

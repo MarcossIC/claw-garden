@@ -51,6 +51,12 @@ Se publica lo anterior y se instalan los hooks de Claude Code en un repositorio 
 
 **Hecho:** [review-memory](changes/archive/2026-11-30-review-memory/plan.md) (146), archivado el 2026-11-30, que sale en 0.98.0. `clawg review` revisa a ciegas, sin el servidor de clawg, porque la memoria guarda el razonamiento de las sesiones que escribieron el cambio. El informe queda guardado en el proyecto revisado como hallazgos sin verificar, con el veredicto, el modelo y la sesión. El modelo y los tokens ya se registraban, y con ellos se calcula el precio. Queda en local, después de publicar, mirar en `clawg metrics sessions --with-reviews` un save y ninguna llamada por revisión.
 
+**Hecho:** [review-model-picker](changes/archive/2026-12-04-review-model-picker/plan.md) (152), archivado el 2026-12-04. El selector salió en 0.97.0 y su último arreglo en 0.98.1. `clawg preferences set review-model` sin modelo ya no imprime cientos de líneas numeradas: en una terminal abre un selector que se recorre con las flechas, por familia, versión y modelo. Se validó con el uso en prod. En una terminal de Unix lo cubre sólo el CI.
+
+**Hecho:** [usage-record](changes/archive/2026-12-04-usage-record/plan.md) (153), archivado el 2026-12-04, que sale en 0.100.0. Retoma lo que session-tokens dejó para la comparación de cursor-review: clawg guarda en `usage.db` cada respuesta de Claude Code con su modelo, sus tokens y su tiempo, y `clawg usage` lo reporta. Con los transcripts reales, el registro coincide con una cuenta independiente y la lectura cuesta 25 MiB de memoria sin empeorar las búsquedas. Queda, después de publicar, una semana de uso con el reporte comparado con los transcripts. Lo sigue, en curso, [usage-undo](changes/usage-undo/plan.md) (154): que deshacer el borrado o la unión de un proyecto devuelva también su uso.
+
+**Hecho:** [review-fallback](changes/archive/2026-12-04-review-fallback/plan.md) (155), archivado el 2026-12-04, que sale en 0.102.0. Cuando Cursor agota el uso de un grupo de modelos, `clawg review` sigue con el modelo del otro grupo en vez de terminar en error. Queda, después de publicar, una revisión real con el grupo externo agotado.
+
 **Hecho:** [cursor-review](changes/archive/2026-11-26-cursor-review/plan.md) (144), archivado el 2026-11-26, que sale en 0.96.0. Es una función nueva que la etapa no traía, pedida para aprovechar los modelos de una suscripción de Cursor en la revisión. `clawg review` lanza el CLI de Cursor como revisor: lee el código y la memoria del proyecto y no escribe. Su sesión queda registrada con sus llamadas, sus tokens, su modelo y su veredicto. Un cambio mediano lo revisa sólo `clawg review`, y uno grande `change-reviewer` y `clawg review` en paralelo. Contar los tokens de Claude Code, la otra mitad de la comparación, queda como un cambio aparte que retoma [session-tokens](changes/archive/2026-11-22-session-tokens/exploration.md).
 
 [session-usage](changes/archive/2026-11-11-session-usage/proposal.md) (121), partes A, B, C y D, archivado el 2026-11-11, sale en 0.81.0 ([verify](changes/archive/2026-11-11-session-usage/verify.md)). Va ahora y no después del corte porque mide: lo que entre en una versión al empezar la semana deja contadas las sesiones del piloto. El conteo dice cuántas sesiones buscan, cuántas guardan, cuántas cierran con resumen y cuántas compactan, el dato que agent-eval y la parte B de session-lifecycle esperan para decidir. No toca `memory.db`, así que subir una versión durante el piloto no arriesga las memorias. La parte D entra en la misma versión: quien ya corrió `setup` lo corre otra vez para tener el hook de cierre. Lo que sólo se ve con los clientes del piloto pasó al párrafo del piloto. [store-boundary](changes/archive/2026-11-12-store-boundary/proposal.md) (104) se implementó en la nube durante el piloto, cuando session-usage, el otro cambio que tocaba `crates/clawg-cli/src/daemon/api.rs`, ya estaba en `develop`. Su PR entró a `develop` el 2026-11-12 y el cambio está archivado ese día, y sale en 0.84.0 ([verify](changes/archive/2026-11-12-store-boundary/verify.md)).
@@ -78,13 +84,33 @@ La reimportación del historial se hizo el 2026-11-08, antes del piloto ([histor
 
 El paso que quedaba abierto, capturar en `Stop`, se decidió el 2026-11-22: lo hace [summary-on-stop](changes/archive/2026-11-23-summary-on-stop/exploration.md) (142), arriba. `SubagentStop` sigue sin hook.
 
+## Almacenamiento: 2 GB a fines de 2029
+
+El directorio de `prod` pasó 1 GB. **La meta:** que a fines de 2029 el directorio entero, modelo incluido, quede en 2 GB o menos, sin borrar memorias, historial ni snapshots que hoy se conservan. Sin hacer nada, la proyección lineal da unos 5,5 GB con el ritmo promedio observado (1 GB en 249 días), y 20 a 23 GB si el ritmo de 17 a 20 MB por día que citaba la investigación es el de ahora. Una investigación sobre el esquema y sqlite-vec 0.1.9, que no vio el directorio, propuso nueve arreglos. Contrastados con el código, quedaron en las etapas de abajo; ninguno se descartó sin una alternativa.
+
+**Cómo se proyecta.** Proyección = tamaño del directorio hoy + ritmo de los últimos 30 días de `db.file_bytes` (`db`, `wal` y `backups`) × los días hasta el 2029-12-31, más `models/`, `metrics.db` y `logs/`. Se calcula en el paso 0 y otra vez después de cada etapa, y decide si la siguiente abre. Las estimaciones de la tabla son de la investigación, no medidas: el paso 0 las reemplaza.
+
+| Etapa | Cambio | Abre si | Dónde | Proyección estimada a fines de 2029 después de la etapa |
+|---|---|---|---|---|
+| 0 | **Paso 0**: el peso de cada parte del directorio, la curva de `db.file_bytes`, el peso de cada tabla y la ocupación de cada `vec0` ([store-compaction](changes/store-compaction/exploration.md#paso-0-local-común-a-los-cambios-de-almacenamiento)) | siempre, primero | local: lee `prod` sin escribirlo y una copia de su base | la línea base real |
+| 1 | [store-compaction](changes/store-compaction/exploration.md) (147): el mantenimiento compacta las `vec0` con huecos y los FTS, y una recuperación de una vez devuelve lo acumulado | alguna `vec0` con huecos en el paso 0 | nube, y la recuperación sobre `prod` la hace la persona | etapas 1 y 2 juntas: 1,5 a 3,5 GB |
+| 2 | [docs-index-footprint](changes/docs-index-footprint/exploration.md) (148), parte A: sin piso de 1,5 MB por raíz y sin la copia del texto del FTS de docs; la parte B, raíces cuya carpeta falta, con su puerta | muchas raíces indexadas o un FTS de docs pesado en el paso 0 | nube | (con la 1) |
+| 3 | [snapshot-footprint](changes/snapshot-footprint/exploration.md) (149): snapshots comprimidos. Su parte D (compresión del sistema de archivos sobre `backups/`) se puede aplicar desde ya, sin código | la proyección después de la 2 pasa 2 GB | nube; D, local | 1 a 2,5 GB |
+| 4 | [vector-int8](changes/vector-int8/exploration.md) (150): vectores int8 con una escala propia, primero los de docs y después los de memorias. Su medición de calidad puede correr antes | la proyección después de la 3 pasa 2 GB, o se quiere bajar de la meta; y su `rag-eval --diff` pasa | la medición, local; el cambio, nube | 0,7 a 1,8 GB |
+| 5 | [storage-extras](changes/storage-extras/exploration.md) (151): A sin vector en las revisiones viejas, B el hash en binario, C el log truncado en caliente | cada parte, con su puerta del paso 0 | nube | 0,1 a 0,2 GB menos entre las tres |
+| — | Cuantizar el modelo a int8 (unos 470 MB a unos 120 MB), pospuesto en [ideas.md](ideas.md) | lo decide [tokenizer-footprint](changes/archive/2026-12-04-tokenizer-footprint/plan.md) (91, archivado) y se mide como un brazo de [embedder-bakeoff](changes/embedder-bakeoff/exploration.md) (97) | — | 0,35 GB menos fijos |
+
+Las etapas 1 y 2 son las que más bajan el ritmo, porque sacan lo que crece sin que crezca lo guardado; desde ahí, el crecimiento queda atado a lo que se guarda de verdad (0,5 a 2 MB por día según la investigación). La 3 baja el multiplicador de las copias, y la 4 el costo de cada fila, también de las que ya existen. Con las etapas 1 a 4 la estimación queda debajo de la meta, y con el modelo cuantizado, alrededor de la mitad.
+
+Todas tocan datos guardados salvo la parte C de la 5 y la D de la 3, así que siguen la regla 3: se ensayan sobre una copia antes de llegar a `prod`. Cuentan para el tope de dos abiertos, de a una etapa por vez.
+
 ## Dormidos: suben sólo si aparece su problema
 
 Nadie los relee hasta que pase lo que los despierta.
 
 | Cambio | Sube si |
 |---|---|
-| [tokenizer-footprint](changes/tokenizer-footprint/exploration.md) | La RAM del daemon molesta en uso real |
+| Un trie de Unigram compacto (idea sin carpeta: las [opciones medidas](changes/archive/2026-12-04-tokenizer-footprint/plan.md#lo-que-sigue-para-más-adelante) de tokenizer-footprint, 91, archivado; la fila en [ideas.md](ideas.md#mejoras-propuestas)) | La RAM del daemon molesta en uso real |
 | [embedder-bakeoff](changes/embedder-bakeoff/exploration.md) | Aparece un modelo de embeddings candidato a reemplazar el actual |
 | [model-reembed](changes/model-reembed/exploration.md) | Un modelo candidato pasa el umbral de embedder-bakeoff |
 | [knn-prefilter](changes/knn-prefilter/proposal.md) | Las búsquedas en un proyecto chico traen poco o nada que sí está guardado. La fracción de filas ajenas es lo que decide la pérdida |

@@ -218,11 +218,17 @@ pub(super) async fn merge_projects(
     let backups = clawg_core::paths::backups_dir(&app.runtime.base_dir);
     let (store, workspaces) = (&app.runtime.store, app.runtime.workspaces());
     let report = match (body.undo, body.source, body.target) {
-        (Some(merge_id), None, None) => undo_merge_core(store, &workspaces, &backups, merge_id, body.dry_run).await,
+        (Some(merge_id), None, None) => {
+            let undone = undo_merge_core(store, &workspaces, &backups, merge_id, body.dry_run).await;
+            if let Ok(MergeReport { dry_run: false, source, target, .. }) = &undone {
+                app.usage.undo_merge(merge_id, source, target).await;
+            }
+            undone
+        }
         (None, Some(source), Some(target)) => {
             let merged = merge_core(store, &workspaces, &backups, &source, &target, body.dry_run).await;
             if let Ok(merged) = &merged {
-                sessions_follow(&app, merged);
+                sessions_follow(&app, merged).await;
             }
             merged
         }
@@ -280,13 +286,19 @@ pub(super) async fn delete_projects(
     let report = match body {
         DeleteRequest { undo: Some(delete_id), project_id: None, with_memories: false, confirm: None, dry_run } => {
             let embedder = app.runtime.embedder.get().cloned();
-            undo_delete_core(store, embedder.as_deref(), &backups, delete_id, dry_run).await
+            let undone = undo_delete_core(store, embedder.as_deref(), &backups, delete_id, dry_run).await;
+            if let Ok(DeleteReport { dry_run: false, project_id, .. }) = &undone {
+                app.usage.undo_delete(delete_id, project_id).await;
+            }
+            undone
         }
         DeleteRequest { undo: None, project_id: Some(project_id), with_memories, confirm, dry_run: false } => {
             let deleted = delete_core(store, &workspaces, &backups, &project_id, with_memories, confirm.as_deref()).await;
-            // So that a deleted project leaves no trace: its sessions go too.
-            if let Ok(DeleteReport { delete_id: Some(_), project_id, .. }) = &deleted {
+            // So that a deleted project leaves no trace: its sessions go too,
+            // and its usage stays without it.
+            if let Ok(DeleteReport { delete_id: Some(delete_id), project_id, .. }) = &deleted {
                 app.runtime.metrics.sessions().delete_project(project_id);
+                app.usage.delete_project(project_id, *delete_id).await;
             }
             deleted
         }
@@ -400,7 +412,7 @@ pub(super) async fn answer_suggestion(
     let (answer, merge) = match answered {
         Answered::Apart => (SuggestionAnswer::Apart, None),
         Answered::Merged(merged) => {
-            sessions_follow(&app, &merged);
+            sessions_follow(&app, &merged).await;
             (SuggestionAnswer::Merge, Some(AnsweredMerge { report: merged, trajectories: 0, skills: 0 }))
         }
     };
@@ -489,7 +501,7 @@ pub(super) async fn locate_project(State(app): State<Arc<AppCtx>>, Json(body): J
     let merge = match located {
         Located::Already => None,
         Located::Merged(merged) => {
-            sessions_follow(&app, &merged);
+            sessions_follow(&app, &merged).await;
             Some(merged)
         }
     };
@@ -553,7 +565,7 @@ async fn declare(app: &Arc<AppCtx>, root: &str, subpath: &str, target: &str) -> 
             SubfolderError::Store(_) => ApiError::internal(e),
         })?;
     if let Some(merged) = &declared.merge {
-        sessions_follow(app, merged);
+        sessions_follow(app, merged).await;
     }
     Ok(LocatedBody {
         project_id: declared.project_id,

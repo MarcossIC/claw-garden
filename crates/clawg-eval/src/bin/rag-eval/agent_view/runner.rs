@@ -191,6 +191,7 @@ async fn start(input: &AgentViewInput<'_>, scratch: &Path) -> Result<Session, Ru
         save_timeout: SAVE_CONFIRM_TIMEOUT,
         sessions: Default::default(),
         imports: Default::default(),
+        usage: Default::default(),
     });
     let (addr, server) = match serve_ephemeral(app.clone()).await {
         Ok(served) => served,
