@@ -284,9 +284,11 @@ pub(super) async fn delete_projects(
         }
         DeleteRequest { undo: None, project_id: Some(project_id), with_memories, confirm, dry_run: false } => {
             let deleted = delete_core(store, &workspaces, &backups, &project_id, with_memories, confirm.as_deref()).await;
-            // So that a deleted project leaves no trace: its sessions go too.
+            // So that a deleted project leaves no trace: its sessions go too,
+            // and its usage stays without it.
             if let Ok(DeleteReport { delete_id: Some(_), project_id, .. }) = &deleted {
                 app.runtime.metrics.sessions().delete_project(project_id);
+                app.usage.delete_project(project_id);
             }
             deleted
         }

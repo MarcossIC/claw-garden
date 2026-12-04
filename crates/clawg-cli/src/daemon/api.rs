@@ -90,6 +90,8 @@ pub struct AppCtx {
     pub sessions: SessionRegistry,
     /// The import job that runs and the last one that ended.
     pub imports: ImportJobs,
+    /// The usage record, when it is kept.
+    pub usage: crate::daemon::usage::UsageLink,
 }
 
 /// How long a save waits for the worker. Long enough for a multi-chunk save
@@ -541,6 +543,7 @@ mod tests {
             save_timeout: SAVE_CONFIRM_TIMEOUT,
             sessions: Default::default(),
             imports: Default::default(),
+            usage: Default::default(),
         });
 
         let (addr, server) = serve_ephemeral(app).await.expect("bind an ephemeral loopback port");

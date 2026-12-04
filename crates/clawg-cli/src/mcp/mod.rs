@@ -212,6 +212,7 @@ mod tests {
                 save_timeout: SAVE_CONFIRM_TIMEOUT,
                 sessions: Default::default(),
                 imports: Default::default(),
+                usage: Default::default(),
             });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let addr = listener.local_addr().expect("addr");

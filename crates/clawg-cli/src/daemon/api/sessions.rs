@@ -208,6 +208,7 @@ pub(super) fn sessions_follow(app: &AppCtx, merged: &MergeReport) {
     if merged.merge_id.is_some() && !merged.dry_run {
         app.runtime.metrics.sessions().merge_project(&merged.source, &merged.target);
         app.sessions.merge_project(&merged.source, &merged.target);
+        app.usage.merge_project(&merged.source, &merged.target);
     }
 }
 

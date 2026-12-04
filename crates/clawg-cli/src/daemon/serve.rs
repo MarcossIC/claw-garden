@@ -27,6 +27,9 @@ use clawg_core::runtime::{MemoryRuntime, Workers};
 
 use super::api::{router_on, AppCtx, SAVE_CONFIRM_TIMEOUT};
 use super::metrics::{metrics_path, Transport, Writer, WriterTask, METRICS_VAR};
+use super::usage::{
+    transcripts_dir, UsageLink, UsageTask, CLAUDE_CONFIG_VAR,
+};
 use super::process::utc_offset_s;
 use super::socket::{bind_socket, serves_without_socket, Listener, SocketError};
 use super::lifecycle::{
@@ -227,6 +230,25 @@ pub async fn run(profile: Profile, port: Option<u16>) -> Result<(), ServeError> 
     };
     let writer = WriterTask::spawn(writer, resident);
 
+    // Kept or not as the metrics are: `CLAWG_METRICS=off` writes neither.
+    let usage = {
+        let base_dir = base_dir.clone();
+        let var = std::env::var(METRICS_VAR).ok();
+        let enabled = metrics_path(&base_dir, var.as_deref()).is_some();
+        let opening = move || {
+            UsageLink::open(&base_dir, enabled, now_ms() as i64)
+        };
+        tokio::task::spawn_blocking(opening)
+            .await
+            .map_err(|e| ServeError::Server(std::io::Error::other(e)))?
+    };
+    let transcripts = transcripts_dir(
+        clawg_core::paths::home_dir().as_deref(),
+        std::env::var_os(CLAUDE_CONFIG_VAR),
+    );
+    let usage_task =
+        UsageTask::spawn(&usage, runtime.store.clone(), transcripts);
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let ctx = Arc::new(AppCtx {
         runtime,
@@ -237,6 +259,7 @@ pub async fn run(profile: Profile, port: Option<u16>) -> Result<(), ServeError> 
         save_timeout: SAVE_CONFIRM_TIMEOUT,
         sessions: Default::default(),
         imports: Default::default(),
+        usage,
     });
 
     let store_probe = super::store_probe::spawn(ctx.runtime.store.clone(), base_dir.clone(), ctx.runtime.metrics.clone());
@@ -315,6 +338,11 @@ pub async fn run(profile: Profile, port: Option<u16>) -> Result<(), ServeError> 
     let draining = Instant::now();
     let finished = ctx.runtime.shutdown(workers).await;
     ctx.runtime.metrics.event(EventKind::Shutdown, &shutdown_detail(http, draining.elapsed(), finished));
+
+    // Between two files: what a pass did not write is read again next start.
+    if let Some(usage_task) = usage_task {
+        usage_task.close(METRICS_CLOSE).await;
+    }
 
     // No request comes in and nothing is ingested any more, so the last minute
     // is complete, the shutdown's own event with it.

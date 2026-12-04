@@ -5,6 +5,7 @@
 //! folder or a user name.
 
 pub mod claude_code;
+pub mod projects;
 pub mod store;
 
 /// The agent the transcripts of Claude Code are recorded under.
