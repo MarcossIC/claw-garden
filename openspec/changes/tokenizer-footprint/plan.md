@@ -69,7 +69,7 @@ Antes de medir se parsea el archivo una vez y se suelta, para que lo que se inic
 
 **La medición queda en el repositorio, como un binario de test ignorado propio.**
 
-- **Elegido:** `crates/clawg-core/tests/tokenizer_footprint.rs`, declarado como su propio `[[test]]`, porque un `#[global_allocator]` vale para todo el binario y no puede entrar en `integration`. Usa sólo `tokenizers` y `serde_json`, que ya son dependencias de `clawg-core`, así que no enlaza el resto del árbol. Se vuelve a correr con un comando cuando suba `tokenizers` o si se toma B. Cuesta un `unsafe impl GlobalAlloc` de unas 30 líneas y un binario chico más en la suite.
+- **Elegido:** `crates/clawg-core/tests/tokenizer_footprint.rs`, declarado como su propio `[[test]]`, porque un `#[global_allocator]` vale para todo el binario y no puede entrar en `integration`. Usa sólo `tokenizers`, `serde_json` y `sha2`, que ya son dependencias de `clawg-core`, así que no enlaza el resto del árbol. Se vuelve a correr con un comando cuando suba `tokenizers` o si se toma B. Cuesta un `unsafe impl GlobalAlloc` de unas 30 líneas y un binario chico más en la suite.
 - **Un test temporal que no se commitea**, como el de ram-footprint-gates (`openspec/changes/archive/2026-10-29-ram-footprint-gates/exploration.md:131`): no deja código, pero la medición no se puede repetir.
 - **Un binario de `clawg-eval`:** suma `tokenizers` como dependencia de `clawg-eval`, y el asignador contador valdría para todo ese binario.
 
@@ -91,6 +91,8 @@ Antes de medir se parsea el archivo una vez y se suelta, para que lo que se inic
 - 2026-12-04: la persona aprobó el plan tal como está, con sus tres decisiones: la medición queda en el repositorio, no se mide en Linux y la puerta es de 150 MiB.
 - Pasos 1 y 2 en `a5b84811` y `5a9e9679`. Desvío en el paso 2: M2 y M3 clonan el vocabulario con `clone()` en vez de `to_vec()`; ocupan lo mismo.
 - Paso 3: el daemon de comparación tuvo arranques que no leen `tokenizer.json`, por una carrera que sólo existe con el embedder de prueba. Se dejaron afuera, y la causa está en **Verificación**. No se cambia el código: está fuera de alcance y no afecta a producción.
+- Revisión: `clawg review` no pudo correr, porque la cuenta de Cursor llegó a su límite de uso hasta el 2026-12-23 (sesión `481c5e5d`, veredicto NONE). La tomó `change-reviewer`, como pide el flujo sin el CLI de Cursor.
+- Desvío por la revisión: se tocó también `docs/reference/testing.md`, que el criterio «No cambia nada fuera de…» dejaba afuera. Era un hueco del plan: la referencia decía que el único binario propio de clawg-core era `e5_golden`.
 
 ## Verificación
 
@@ -131,6 +133,22 @@ El mismo día y el mismo build: `target-test/debug/clawg.exe` de `cargo test --w
 - **Lo que daría B en el daemon, estimado:** de unos 264 MiB a unos 30 MiB con el modelo suelto (7 del daemon, 15 del Unigram compacto, 1 del resto y unos pocos MiB de la caché y de lo que agregue el heap). No está medido: lo mediría el plan de B.
 
 **Una carrera del embedder de prueba.** En 5 de 12 arranques con el archivo presente no aparece `tokenizer.json parsed` y el daemon queda en unos 8 MiB. Esas corridas se dejaron afuera de la tabla. Con `CLAWG_TEST_EMBEDDER=fake`, la carga del modelo falso llena la celda compartida con el tokenizer de palabras de los tests (`crates/clawg-core/src/memory/upkeep/bootstrap.rs:479`). Si llega antes que el worker de ingesta, el `get_or_try_init` del worker encuentra la celda llena y no lee el archivo (`crates/clawg-core/src/memory/ingest/worker.rs:1213`). Seis arranques con `RUST_LOG=debug` lo confirman: los tres sin la línea de parse terminan el bootstrap sin parsear, y los seis tienen la ingesta en 0 pendientes y 0 fallidos. En producción no pasa, porque la carga real del modelo parsea el mismo `tokenizer.json` en la misma celda. Para medir el daemon con el procedimiento de 46 hay que quedarse sólo con las corridas cuyo log tiene la línea de parse.
+
+### Controles de cierre
+
+En Windows, sobre `2db101b3`, con `--target-dir target-test`: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` y `cargo clippy -p clawg-cli -- -D warnings` salen con código 0. La suite pasa, con la medición nueva ignorada. Después de los arreglos de la revisión se volvieron a correr los tests y el clippy del binario tocado, y la medición: las mismas cifras.
+
+### Revisión
+
+Una ronda de `change-reviewer`, veredicto **WARNINGS**. Volvió a correr la medición con su propia copia del archivo y obtuvo las mismas cifras, y comprobó H1 a H8 y las citas de `tokenizers`.
+
+| Hallazgo | Qué se hizo |
+|---|---|
+| WARNING: `docs/reference/testing.md:35` decía que el único binario propio de clawg-core era `e5_golden` | Corregido: nombra `tokenizer_footprint`, por qué tiene binario propio y cómo se corre |
+| SUGGESTION: la **Decisión** no nombraba `sha2` | Corregido |
+| SUGGESTION: `state.yaml` seguía en `apply` | Pasó a `verify` |
+| SUGGESTION: la tabla impresa usaba los ids de fila del plan (M1 a M5) | Corregido: cada fila se nombra por lo que mide (`4b3738fa`) |
+| SUGGESTION: la carrera del embedder de prueba (`bootstrap.rs:479` frente a `worker.rs:1213`) | Sin cambio: está fuera de alcance, no afecta a producción y queda descrita arriba |
 
 ### Lo que no se midió
 

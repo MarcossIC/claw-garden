@@ -1,7 +1,7 @@
 change: tokenizer-footprint
 objective: "transversal"
 depends_on: [ram-footprint-gates]
-phase: apply
+phase: verify
 artifacts:
   exploration: done
   plan: done
