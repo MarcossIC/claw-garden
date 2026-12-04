@@ -76,6 +76,19 @@ otro, sus filas MUST pasar al que queda; al borrarlo, sus filas MUST quedar
 sin proyecto. Una subcarpeta declarada de un repositorio no se distingue:
 sus sesiones van al proyecto del repositorio.
 
+Unir y borrar MUST anotar, en la misma transacción, cada fila que cambian,
+con el proyecto que tenía y el número de la unión o del borrado en
+`memory.db` (`project_change`). Anotar un número que ya tiene filas
+anotadas MUST reemplazarlas: un `memory.db` restaurado de una copia vuelve a
+dar números que ya se usaron. Deshacer una unión MUST devolver al origen las
+filas anotadas como suyas que siguen en el destino; deshacer un borrado MUST
+devolver al proyecto las filas anotadas como suyas que siguen sin proyecto.
+Lo que el destino recibió después de la unión, lo que se registró mientras el
+proyecto estaba borrado y una fila que pasó a otro proyecto después MUST
+quedar donde están. Un deshacer en seco o rechazado MUST NOT tocar
+`usage.db`. La tabla se suma al esquema 1: un archivo que no la tiene MUST
+abrirse con sus filas y recibirla.
+
 ## U6. La pasada
 
 El daemon MUST hacer una pasada al arrancar, cada minuto y al cerrarse una
@@ -131,7 +144,9 @@ nada.
   Unix, en un archivo que no existe todavía.
 - `clawg usage import <FILE>` MUST sumar lo que la copia tiene y el registro
   no, cada fila con la máquina donde se registró, y decir cuánto sumó;
-  importar dos veces MUST NOT sumar filas. Un archivo que no es una copia del
+  importar dos veces MUST NOT sumar filas. Lo anotado de las uniones y los
+  borrados MUST NOT importarse: sus números son los de la base de memorias
+  del perfil de origen. Un archivo que no es una copia del
   registro, o de un esquema más nuevo, MUST rechazarse.
 - Una exportación importada en otro perfil MUST dar el mismo reporte.
 - `clawg backup` MUST escribir, junto a la copia de `memory.db`, la de
@@ -163,5 +178,8 @@ cliente que las escribió y cuántas son. Sin `usage.db` no da ningún hallazgo.
 - La pasada resuelve el proyecto de cada carpeta antes de escribir: una
   unión o un borrado que llega entre los dos momentos deja las filas de esa
   pasada con el id del proyecto anterior.
-- Deshacer el borrado o la unión de un proyecto no devuelve su uso: lo hará
-  [usage-undo](../../changes/usage-undo/exploration.md).
+- Un clawg anterior a la anotación abre el archivo y la ignora: lo que ese
+  clawg una o borre queda sin anotar, y deshacerlo después devuelve las
+  memorias pero no el uso.
+- Un proyecto borrado que vuelve por un save, sin deshacer el borrado, no
+  recupera su uso.

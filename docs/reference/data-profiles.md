@@ -40,14 +40,18 @@
   nothing. A session end that reports its usage, as `clawg review` sends it,
   is kept as one response of the session's agent and project. Merging a
   project moves its rows to the one that stays and deleting one keeps its
-  rows without their project. No text, path or user name is stored; a
+  rows without their project; both note each row they change in
+  `project_change`, with the project it had and the merge's or delete's
+  number in `memory.db`, so that undoing the merge gives the source back its
+  rows still in the target, and undoing the delete gives the project back
+  its rows still without one. What came after stays where it is. No text, path or user name is stored; a
   project id, as clawg already gives it, starts with its folder's name.
   A file of a newer schema is refused untouched and one SQLite does not
   recognise is kept as `usage.db.corrupt-<ms>` and started again; a failure
   to open is one `warn` and no record until the next start. `CLAWG_METRICS=off`
   keeps no record. `clawg backup` copies it beside each snapshot and
   `clawg restore` leaves it; `clawg usage` reads it and carries it to
-  another profile. A clawg from before it never opens it, so going back
+  another profile, without `project_change`. A clawg from before it never opens it, so going back
   needs nothing; deleting it loses what the transcripts no longer hold.
 - `review.json` in the data directory holds the model `clawg review` runs (`crates/clawg-cli/src/review/prefs.rs`): `{"version": 1, "model": …, "projects": {"<project_id>": …}}`, `deny_unknown_fields`, written through a temporary file and a rename, apart from `preferences.json` so that an earlier clawg, which refuses a key it does not know there, keeps the language. Without it the review uses `gpt-5.3-codex-high`; one that cannot be read, of another `version`, or with a model that is not an id (edited by hand, say), stops a review and `clawg preferences`, and is never overwritten. A project's entry is keyed by its id, and does not follow a merge or a delete.
 - `<data>/review/cursor` is the home `clawg review` gives the Cursor CLI, a private directory: its `.cursor/` (`mcp.json`, `cli-config.json`, `hooks.json`) is written on every run, the CLI keeps its chats there, which `--resume` goes back to, and PowerShell keeps its module cache in `powershell/`. Deleting it loses only those chats and that cache.
