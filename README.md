@@ -657,11 +657,12 @@ una sesión, y dos sesiones a la vez cuentan su tiempo una sola vez.
 Lo que se guarda son ids, horas y conteos: el id de la respuesta, de la
 sesión, del subagente y del proyecto, el modelo, la versión del cliente y el
 tamaño de cada llamada a clawg. Nunca el texto de un prompt, de una respuesta
-o de una herramienta, ni una ruta, ni una carpeta, ni tu nombre de usuario o
-el de la máquina: cada `usage.db` nombra su máquina con un id al azar,
-sacado al crearlo. `clawg backup` deja una copia `usage-*.db` junto a la del
-store y `clawg restore` no lo toca. Si Claude Code cambia su formato,
-`clawg doctor` avisa cuántas respuestas no pudo leer y de qué versión. Con
+o de una herramienta, ni una ruta, ni tu nombre de usuario o el de la
+máquina: cada `usage.db` nombra su máquina con un id al azar, sacado al
+crearlo. El id de un proyecto sí empieza por el nombre de su carpeta.
+`clawg backup` deja una copia `usage-*.db` junto a la del store y
+`clawg restore` no lo toca. Si Claude Code cambia su formato, `clawg doctor`
+avisa cuántas respuestas no pudo leer y de qué versión. Con
 `CLAWG_METRICS=off` no se guarda. Una versión anterior de clawg no lo abre,
 así que volver atrás no pide nada; borrarlo pierde lo que los transcripts ya
 no tengan.

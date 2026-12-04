@@ -42,14 +42,17 @@ escrita y razonamiento. Una respuesta de un archivo de subagente, o una línea
 `isSidechain` en el archivo de la sesión, MUST quedar marcada con su
 subagente (`unknown` en el segundo caso). Un conteo que el cliente no
 escribió MUST quedar sin dato, nunca 0; Claude Code no escribe el de
-razonamiento.
+razonamiento. Una corrida de `clawg review` guarda los conteos tal como los
+informa, y la revisión cuenta como 0 uno que Cursor no dio.
 
 ## U3. Nada que identifique a la persona
 
 Ningún texto (de un prompt, una respuesta, una consulta o un resultado),
 ninguna ruta, ningún `cwd` y ningún nombre de usuario o de máquina MUST
 llegar a `usage.db`. Un id que no es de 1 a 128 caracteres ASCII visibles
-sin separador de ruta no se guarda (`plain_id`). La máquina se nombra por un
+sin separador de ruta no se guarda (`plain_id`); el agente de una corrida
+que informa su uso queda como `other`. El id de un proyecto es el que clawg
+ya le dio, que empieza por el nombre de su carpeta. La máquina se nombra por un
 id al azar de 32 caracteres hexadecimales, sacado al crear el archivo. De una
 llamada de clawg se guardan su herramienta y los caracteres de su pedido y de
 su respuesta, nunca su texto. Los archivos de origen se recuerdan por su
@@ -70,7 +73,8 @@ sesión, después de cualquier unión, y MUST quedar vacío si ningún proyecto
 registró esa carpeta o si está borrado; leer el uso MUST NOT registrar un
 proyecto (`usage::projects::project_of_folder`). Al unir un proyecto con
 otro, sus filas MUST pasar al que queda; al borrarlo, sus filas MUST quedar
-sin proyecto.
+sin proyecto. Una subcarpeta declarada de un repositorio no se distingue:
+sus sesiones van al proyecto del repositorio.
 
 ## U6. La pasada
 
@@ -92,10 +96,12 @@ marcada como la última.
 
 ## U7. `CLAWG_METRICS=off` y `clawg review`
 
-Con `CLAWG_METRICS=off`, `usage.db` MUST NOT crearse ni escribirse. El cierre
+Con `CLAWG_METRICS=off`, el daemon MUST NOT crear ni escribir `usage.db`;
+`clawg usage import` lo escribe igual, porque la persona lo pidió. El cierre
 de una sesión que informa su uso, como lo manda `clawg review`, MUST quedar
-en el registro como una respuesta con el id de la sesión, su agente, su
-proyecto, su modelo y sus tokens.
+en el registro como una respuesta de su sesión, con su agente, su proyecto,
+su modelo y sus tokens. Cada ronda de una revisión reanudada MUST quedar
+como otra respuesta: su id es el de la sesión y la hora en que terminó.
 
 ## U8. El reporte
 
@@ -130,7 +136,9 @@ nada.
 - `clawg backup` MUST escribir, junto a la copia de `memory.db`, la de
   `usage.db` con el mismo nombre cambiando `memory-` por `usage-`, y nombrarla
   en stderr; stdout sigue siendo la ruta de la copia del store. Esa copia
-  MUST poder importarse con `clawg usage import`.
+  MUST poder importarse con `clawg usage import`. Un registro de un esquema
+  más nuevo no se copia, lo dice en stderr, y la copia del store sale igual
+  con 0.
 - `clawg restore` MUST NOT tocar `usage.db`.
 
 ## U10. `doctor`
