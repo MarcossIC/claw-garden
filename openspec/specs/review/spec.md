@@ -54,13 +54,27 @@ Un `review.json` que no se puede leer MUST hacer salir con 1, nombrándolo, sin 
 
 Un CLI que termina sin escribir la línea `init` MUST NOT dejar ninguna fila. `clawg review` muestra entonces su stderr y sale con 1.
 
+### El límite de uso
+
+Cursor cuenta el uso en dos grupos: sus modelos, los que llevan la palabra `grok` o `composer` entre los guiones de su id, y todos los demás, `auto` incluido (`crates/clawg-cli/src/review/fallback.rs`). Cuando una corrida no termina `completed` y su informe o su stderr dicen `usage limit`, sin importar mayúsculas, `clawg review` MUST:
+
+- cerrar la sesión de esa corrida, si la empezó, como `error` con su modelo y sus tokens;
+- decir en stderr qué modelo llegó al límite y con cuál corre otra vez;
+- correr una sola vez más con el modelo del otro grupo: `grok-4.7-high` para un modelo de afuera, `gpt-5.3-codex-high` para uno de Cursor. Vale también con `--model`.
+
+El segundo intento empieza una sesión nueva, sin `--resume` y con `source` `startup`, aunque el primero lo llevara, porque la sesión que se reanudaba es la del modelo agotado. Desde ahí sigue como cualquier corrida: su informe, su sesión, su guardado y su código de salida. Si también llega al límite, sale con 1 sin un tercer intento. Cualquier otro error no se reintenta.
+
+Ni `review.json` ni `review-model` cambian, y no se guarda qué grupo está agotado: cada revisión prueba primero el modelo elegido.
+
+**Tests:** `grok_and_composer_are_one_group`, `any_other_model_is_the_other_group`, `an_external_model_falls_back_to_grok`, `a_cursor_model_falls_back_to_the_default`, `only_the_usage_limit_is_read_as_one`, `the_fallback_line_names_both_models_in_both_languages` en `review/fallback.rs`; `a_review_at_its_limit_runs_the_other_groups_model`, `a_review_at_its_limit_records_the_failed_try`, `a_review_at_its_limit_records_the_fallback`, `a_review_at_its_limit_says_which_model_it_used`, `a_review_with_both_groups_at_their_limit_stops`, `a_review_that_fails_for_another_reason_is_not_retried`, `a_resumed_review_at_its_limit_starts_a_new_session`, `a_review_with_a_model_flag_falls_back_too` en `binary.rs`.
+
 **Tests:** `the_cursor_arguments_follow_the_options`, `the_cursor_runs_with_the_review_folder_as_its_home_and_powershell_cache`, `the_init_line_gives_the_session`, `the_result_line_gives_the_report_and_the_usage`, `a_missing_usage_reads_as_zero`, `other_lines_are_skipped`, `a_verdict_is_read_from_the_last_line`, `a_report_without_a_verdict_line_reads_as_none`, `the_model_is_the_flag_then_the_project_then_the_profile_then_the_default` (`review/prefs.rs`), `the_cursor_cli_is_found_where_its_installer_puts_it`, `a_missing_cursor_cli_names_the_option` en `review.rs`; `a_review_runs_the_cursor_cli_and_records_its_session`, `a_review_whose_cursor_fails_ends_its_session_as_error`, `a_review_whose_cursor_fails_before_starting_leaves_no_row`, `a_resumed_review_starts_as_resume`, `a_review_uses_the_preferred_model`, `a_review_with_a_broken_review_file_is_refused` en `binary.rs`.
 
 ## RV4. La salida
 
 `clawg review` MUST imprimir en stdout el informe, una línea en blanco y la línea `clawg review: session <id> · model <modelo> · verdict <VEREDICTO> · <s> s · tokens <n> in, <n> out, <n> cache read · memory #<id> · next round: --resume <id>`, en el idioma de la preferencia del perfil. Cuando el informe no se guardó (RV5), dice `memory not saved` en lugar de `memory #<id>`.
 
-MUST salir con 0 cuando la sesión cerró `completed`. Con `error`, MUST salir con 1 y mostrar el stderr del CLI.
+MUST salir con 0 cuando la sesión cerró `completed`. Con `error`, MUST salir con 1 y mostrar el stderr del CLI. Después de un límite de uso (RV3), el informe, la línea y el código de salida son los del segundo intento.
 
 **Tests:** `the_summary_line_names_the_saved_memory` en `review.rs`; `a_review_runs_the_cursor_cli_and_records_its_session` en `binary.rs`.
 
@@ -93,4 +107,6 @@ Una sesión `error` MUST NOT guardar nada. Sin proyecto para la carpeta tampoco 
 - El login del CLI con otro home sólo se comprobó en Windows.
 - `usage` no está en la documentación del CLI: si deja de venir, los tokens se cuentan como cero.
 - Si Cursor deja de ofrecer `gpt-5.3-codex-high`, una revisión sin preferencia falla como un CLI que no arranca.
+- El grupo de un modelo se deduce de su id, y el texto del límite no está documentado: si Cursor cambia uno u otro, una revisión en el límite falla como antes, sin segundo intento.
+- Una revisión en el límite gasta el primer intento antes del respaldo (13 s en una corrida medida). Con el grupo de Cursor agotado, el respaldo sólo se probó con el CLI de prueba.
 - La preferencia de un proyecto está bajo su id: después de unir o borrar el proyecto ya no aplica.
