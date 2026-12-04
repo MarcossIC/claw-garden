@@ -253,13 +253,14 @@ pub(super) fn count_empty_search(app: &AppCtx, agent_id: &str, projects: Option<
 }
 
 /// The sessions of a merged project go to the one that stays, in the log
-/// and in what the saves that follow are stamped with. A dry run, or a merge
-/// that wrote nothing, moves none.
-pub(super) fn sessions_follow(app: &AppCtx, merged: &MergeReport) {
+/// and in what the saves that follow are stamped with, and so does its usage,
+/// before the merge is answered. A dry run, or a merge that wrote nothing,
+/// moves none.
+pub(super) async fn sessions_follow(app: &AppCtx, merged: &MergeReport) {
     if let (Some(merge_id), false) = (merged.merge_id, merged.dry_run) {
         app.runtime.metrics.sessions().merge_project(&merged.source, &merged.target);
         app.sessions.merge_project(&merged.source, &merged.target);
-        app.usage.merge_project(&merged.source, &merged.target, merge_id);
+        app.usage.merge_project(&merged.source, &merged.target, merge_id).await;
     }
 }
 

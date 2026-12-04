@@ -395,48 +395,68 @@ impl UsageLink {
         write: impl FnOnce(&mut UsageDb) -> Result<(), UsageError>
             + Send
             + 'static,
-    ) {
-        let Some(shared) = self.0.clone() else { return };
-        tokio::task::spawn_blocking(move || {
+    ) -> Option<JoinHandle<()>> {
+        let shared = self.0.clone()?;
+        Some(tokio::task::spawn_blocking(move || {
             let mut db = shared.db.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = write(&mut db) {
                 log::warn!("could not record {what} in the usage record: {e}");
             }
-        });
+        }))
+    }
+
+    /// [`Self::write_with`], answered once the write is in: a merge, a
+    /// delete or an undo is answered after it, so an undo the user asks for
+    /// next finds what its merge or delete noted.
+    async fn write_awaited(
+        &self,
+        what: &'static str,
+        write: impl FnOnce(&mut UsageDb) -> Result<(), UsageError>
+            + Send
+            + 'static,
+    ) {
+        let Some(writing) = self.write_with(what, write) else { return };
+        if let Err(e) = writing.await {
+            log::warn!("could not record {what} in the usage record: {e}");
+        }
     }
 
     /// The rows of `from` are `into`'s from now on, noted under merge
     /// `merge_id`.
-    pub fn merge_project(&self, from: &str, into: &str, merge_id: i64) {
+    pub async fn merge_project(&self, from: &str, into: &str, merge_id: i64) {
         let (from, into) = (from.to_string(), into.to_string());
-        self.write_with("a project merge", move |db| {
+        self.write_awaited("a project merge", move |db| {
             db.merge_project(&from, &into, merge_id)
-        });
+        })
+        .await;
     }
 
     /// The rows of a deleted project stay, without it, noted under delete
     /// `delete_id`.
-    pub fn delete_project(&self, project_id: &str, delete_id: i64) {
+    pub async fn delete_project(&self, project_id: &str, delete_id: i64) {
         let project_id = project_id.to_string();
-        self.write_with("a project delete", move |db| {
+        self.write_awaited("a project delete", move |db| {
             db.delete_project(&project_id, delete_id)
-        });
+        })
+        .await;
     }
 
     /// Gives `source` back the rows merge `merge_id` moved to `target`.
-    pub fn undo_merge(&self, merge_id: i64, source: &str, target: &str) {
+    pub async fn undo_merge(&self, merge_id: i64, source: &str, target: &str) {
         let (source, target) = (source.to_string(), target.to_string());
-        self.write_with("a project merge's undo", move |db| {
+        self.write_awaited("a project merge's undo", move |db| {
             db.undo_merge(merge_id, &source, &target)
-        });
+        })
+        .await;
     }
 
     /// Gives `project_id` back the rows delete `delete_id` left without it.
-    pub fn undo_delete(&self, delete_id: i64, project_id: &str) {
+    pub async fn undo_delete(&self, delete_id: i64, project_id: &str) {
         let project_id = project_id.to_string();
-        self.write_with("a project delete's undo", move |db| {
+        self.write_awaited("a project delete's undo", move |db| {
             db.undo_delete(delete_id, &project_id)
-        });
+        })
+        .await;
     }
 
     /// Keeps what a run that reports its own usage spent, as one response.
@@ -812,6 +832,57 @@ mod tests {
             .map(|r| (r.session_id.as_str(), r.subagent_id.as_deref()))
             .collect();
         assert_eq!(of_subagent, [("s1", None), ("s1", Some("agent-a1"))]);
+    }
+
+    #[tokio::test]
+    async fn a_project_merge_answers_once_its_rows_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USAGE_FILE);
+        let mut row = ResponseRow {
+            agent: CLAUDE_CODE.into(),
+            response_id: "msg_1".into(),
+            at_ms: NOW,
+            utc_offset_s: 0,
+            model: "claude-opus-4-5".into(),
+            project_id: Some("a".into()),
+            session_id: "s1".into(),
+            subagent_id: None,
+            machine_id: String::new(),
+            client_version: None,
+            tokens: Default::default(),
+        };
+        {
+            let mut db = UsageDb::open(&path, NOW).unwrap();
+            row.machine_id = db.machine_id().to_string();
+            db.write(&Batch { responses: vec![row], ..Batch::default() })
+                .unwrap();
+        }
+        let link = UsageLink::open(dir.path(), true, NOW);
+        let shared = link.0.clone().unwrap();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        // A pass holding the record while the merge comes in.
+        let pass = std::thread::spawn(move || {
+            let _db = shared.db.lock().unwrap();
+            locked.send(()).unwrap();
+            released.recv().ok();
+        });
+        is_locked.recv().unwrap();
+
+        let mut merging = Box::pin(link.merge_project("a", "b", 1));
+        let early =
+            tokio::time::timeout(Duration::from_millis(100), &mut merging)
+                .await;
+        release.send(()).unwrap();
+        pass.join().unwrap();
+        merging.await;
+
+        assert!(early.is_err(), "answered before its rows moved");
+        let db = UsageDb::open_read_only(&path).unwrap();
+        let project = db.responses_since(0).unwrap()[0].project_id.clone();
+        assert_eq!(project.as_deref(), Some("b"));
+        drop(db);
+        drop(link);
     }
 
     #[tokio::test]

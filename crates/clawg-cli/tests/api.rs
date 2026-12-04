@@ -7355,6 +7355,18 @@ async fn usage_becomes(h: &Harness, want: &[(&str, Option<&str>)]) {
     }
 }
 
+/// Asserts that the responses of the usage record of `h` are `want` now.
+fn usage_is(h: &Harness, want: &[(&str, Option<&str>)]) {
+    use clawg_core::usage::store::{UsageDb, USAGE_FILE};
+    let want: Vec<(String, Option<String>)> =
+        want.iter().map(|(id, project)| (id.to_string(), project.map(str::to_string))).collect();
+    let db = UsageDb::open_read_only(&h.ctx.runtime.base_dir.join(USAGE_FILE)).expect("usage.db");
+    let mut kept: Vec<_> =
+        db.responses_since(0).expect("responses").into_iter().map(|r| (r.response_id, r.project_id)).collect();
+    kept.sort();
+    assert_eq!(kept, want);
+}
+
 /// Deletes the empty project `project` through the daemon and answers the
 /// delete's number, once its usage is without it.
 async fn delete_with_usage(h: &Harness, project: &str) -> i64 {
@@ -7399,18 +7411,28 @@ async fn undoing_a_project_merge_gives_its_usage_back() {
 #[tokio::test]
 async fn an_undo_that_writes_nothing_leaves_the_usage_as_it_was() {
     let h = Harness::start_with_usage().await;
-    let app = registered(&h, "/work/app").await;
-    let delete_id = delete_with_usage(&h, &app).await;
+    let (app, web, other) =
+        (registered(&h, "/work/app").await, registered(&h, "/work/web").await, registered(&h, "/work/other").await);
+    let deleted = registered(&h, "/work/gone").await;
+    let delete_id = delete_with_usage(&h, &deleted).await;
+    save_in(&h, &app, "the parser of app is written by hand").await;
+    save_in(&h, &web, "the parser of web is generated").await;
+    h.ctx.usage.record(usage_row("msg_app", &app));
+    usage_becomes(&h, &[("msg_1", None), ("msg_app", Some(&app))]).await;
+    let (_, first) = h.post_json("/v1/projects/merge", json!({ "source": app, "target": web })).await;
+    let (_, second) = h.post_json("/v1/projects/merge", json!({ "source": web, "target": other })).await;
+    let as_it_was = [("msg_1", None), ("msg_app", Some(other.as_str()))];
+    usage_becomes(&h, &as_it_was).await;
 
+    // Each answer comes once what it wrote to the usage record is in, so
+    // the record is read right after it.
     let (status, dry) = h.post_json("/v1/projects/delete", json!({ "undo": delete_id, "dry_run": true })).await;
     assert_eq!((status, dry["dry_run"].as_bool()), (200, Some(true)), "{dry}");
-    let (status, refused) = h.post_json("/v1/projects/delete", json!({ "undo": delete_id + 1 })).await;
-    assert_eq!(status, 404, "{refused}");
-    let (status, refused) = h.post_json("/v1/projects/merge", json!({ "undo": 99 })).await;
-    assert_eq!(status, 404, "{refused}");
-
-    // Recorded after the three answers: once it is in, a write any of them
-    // had started is in too.
-    h.ctx.usage.record(usage_row("msg_2", "other"));
-    usage_becomes(&h, &[("msg_1", None), ("msg_2", Some("other"))]).await;
+    usage_is(&h, &as_it_was);
+    let (status, dry) = h.post_json("/v1/projects/merge", json!({ "undo": second["merge_id"], "dry_run": true })).await;
+    assert_eq!((status, dry["dry_run"].as_bool()), (200, Some(true)), "{dry}");
+    usage_is(&h, &as_it_was);
+    let (status, refused) = h.post_json("/v1/projects/merge", json!({ "undo": first["merge_id"] })).await;
+    assert_eq!((status, refused["error"].as_str()), (409, Some("merged_later")), "{refused}");
+    usage_is(&h, &as_it_was);
 }
