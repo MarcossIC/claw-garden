@@ -57,7 +57,7 @@ Recordar el límite ahorraría el intento fallido (13 s en una corrida medida), 
 
 - Plan aprobado por la persona el 2026-12-04.
 - Los pasos 1 y 2 van en un solo commit: `review/fallback.rs` sin el uso de `run` sería código muerto fuera de los tests, y un aviso del compilador es un error.
-- El límite se lee en el informe del `result` o en el stderr del CLI, porque su texto no está documentado y no se sabe por cuál de los dos sale.
+- El límite se lee en el stderr del CLI o en un informe marcado `is_error`, porque su texto no está documentado y no se sabe por cuál de los dos sale. Un informe sin `is_error` no cuenta: una revisión terminada puede citar la frase (`a_finished_review_that_quotes_the_limit_is_not_retried`).
 - Una corrida en el límite que no llegó a escribir `init` también pasa al respaldo; no deja sesión que cerrar.
 - Del primer intento no se imprime nada en stdout: su sesión se cierra `error` y sólo la línea de stderr de H9 lo nombra. El informe y la línea de resumen son los del respaldo.
 - Se sumó `the_fallback_line_names_both_models_in_both_languages`, que fija la oración de H9 en los dos idiomas.
@@ -65,4 +65,31 @@ Recordar el límite ahorraría el intento fallido (13 s en una corrida medida), 
 
 ## Verificación
 
-Pendiente en local: una revisión real con el grupo externo agotado. El caso contrario, Grok agotado, no se puede probar hasta que pase.
+### Lo que se corrió
+
+- En Linux, `cargo test --workspace` y `cargo clippy --workspace --all-targets -- -D warnings`, sobre `675fa0a`: salida 0 los dos. Sin acceso a `cdn.pyke.io`, `ort-sys` se enlazó contra la `libonnxruntime` 1.24.2 de la rueda de PyPI con `ORT_LIB_LOCATION` y `ORT_PREFER_DYNAMIC_LINK`.
+- Después de los arreglos de la revisión: `cargo test -p clawg-cli --lib review`, `cargo test -p clawg-cli --test integration review` y `cargo clippy -p clawg-cli --all-targets -- -D warnings`, sin fallos.
+- Mutación: con `Ran::failed_at_limit` forzado a `false` fallan los tests de H6 a H10, H12 y H13; sin leer el stderr falla `a_review_whose_cli_says_the_limit_only_on_stderr_falls_back`.
+- La rama de Windows de `fake_cursor_runs` no corrió acá: la corre el CI de Windows.
+
+### Revisión
+
+Sin el CLI de Cursor en la nube, revisó `change-reviewer` en lugar de `clawg review`.
+
+| Hallazgo | Ronda | Qué se hizo |
+|---|---|---|
+| C1: el test de H7 pasaba sin el cambio | 1 | ahora afirma las dos corridas y los tokens de la sesión agotada; falla con la mutación |
+| Un informe terminado que cita `usage limit` se reintentaba | 1 | el informe cuenta sólo con `is_error`; `a_finished_review_that_quotes_the_limit_is_not_retried` |
+| `"error"` y `"completed"` sueltos | 1 | `STATUS_ERROR` y `STATUS_COMPLETED` |
+| `CURSOR_FALLBACK`, `Group` y `group` públicos sin uso afuera | 1 | privados |
+| La subsección del límite quedaba antes de la línea de tests de RV3 | 1 | movida, con su propia línea de tests |
+| Un `--resume` después del respaldo vuelve al modelo elegido | 1 | límite conocido en `specs/review` |
+| El mensaje de un commit nombra una fase del flujo | 1 | no se reescribe la historia; los commits siguientes no lo hacen |
+| Ningún test leía el límite sólo en stderr | 2 | `a_review_whose_cli_says_the_limit_only_on_stderr_falls_back`, sin línea `init` |
+
+La ronda 2 terminó en `WARNINGS`, con ese último hallazgo, arreglado después.
+
+### Pendiente en local
+
+- Una revisión real con el grupo externo agotado. El caso contrario, Grok agotado, no se puede probar hasta que pase.
+- Por dónde sale el texto del límite en el CLI real, el informe o el stderr: el código lee los dos.
