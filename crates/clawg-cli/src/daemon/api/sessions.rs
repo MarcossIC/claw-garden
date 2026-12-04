@@ -8,7 +8,7 @@ use clawg_core::metrics::sessions::{
     Activity, CLIENTS, END_REASONS, Ended, HookEvent, label, OTHER, SOURCES, UNSPECIFIED, Usage, VERDICTS, Who,
 };
 use clawg_core::usage::store::ResponseRow;
-use clawg_core::usage::Tokens;
+use clawg_core::usage::{Tokens, plain_id};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -65,6 +65,10 @@ pub struct UsageBody {
     #[serde(default)]
     pub reasoning: u64,
 }
+
+/// Joins a review's session id and the time its run ended into the id of
+/// the run in the usage record.
+const RUN_SEPARATOR: char = '@';
 
 /// The longest model id kept.
 const MAX_MODEL_LEN: usize = 64;
@@ -168,26 +172,32 @@ pub(super) async fn end_session(State(app): State<Arc<AppCtx>>, Json(body): Json
     };
     sessions.end_with(&body.session_id, now_ms() as i64, reason, &ended);
     if reported {
-        let run = run_usage(&body.session_id, who, &ended.model, &usage);
+        let at_ms = now_ms() as i64;
+        let run =
+            run_usage(&body.session_id, who, &ended.model, &usage, at_ms);
         app.usage.record(run);
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// What a run that reports its own usage spent, as one response of the
-/// agent and the project its session was registered for. The machine is
-/// the record's to fill.
+/// agent and the project its session was registered for. A resumed review
+/// keeps its session, so each run is told apart by when it ended. An agent
+/// id that is not a plain id is kept as `other`. The machine is the
+/// record's to fill.
 fn run_usage(
     session_id: &str,
     who: Option<(String, Option<String>)>,
     model: &str,
     usage: &UsageBody,
+    at_ms: i64,
 ) -> ResponseRow {
     let (agent, project_id) = who.unwrap_or_else(|| (OTHER.to_string(), None));
+    let agent = plain_id(&agent).unwrap_or(OTHER).to_string();
     ResponseRow {
         agent,
-        response_id: session_id.to_string(),
-        at_ms: now_ms() as i64,
+        response_id: format!("{session_id}{RUN_SEPARATOR}{at_ms}"),
+        at_ms,
         utc_offset_s: crate::daemon::process::utc_offset_s(),
         model: model.to_string(),
         project_id,
@@ -270,5 +280,26 @@ mod tests {
         assert!(summary_due(&saves(&[("unspecified", 1)])), "a save without a type counts");
         assert!(!summary_due(&saves(&[("session_summary", 1), ("semantic_fact", 3)])), "the summary is there");
         assert!(!summary_due(&saves(&[("session_summary", 1)])));
+    }
+
+    fn review_run(agent: &str, at_ms: i64) -> ResponseRow {
+        let who = Some((agent.to_string(), None));
+        let usage = UsageBody::default();
+        run_usage("rev-1", who, "gpt-5", &usage, at_ms)
+    }
+
+    #[test]
+    fn each_run_of_a_resumed_review_is_its_own_response() {
+        let first = review_run("cursor-review", 1_000);
+        let second = review_run("cursor-review", 2_000);
+
+        assert_ne!(first.response_id, second.response_id);
+        assert_eq!(first.session_id, second.session_id);
+    }
+
+    #[test]
+    fn an_agent_that_is_not_an_id_is_kept_as_other() {
+        assert_eq!(review_run("cursor-review", 1).agent, "cursor-review");
+        assert_eq!(review_run("Jane's laptop/review", 1).agent, OTHER);
     }
 }

@@ -953,13 +953,44 @@ async fn a_review_is_in_the_usage_record() {
 
     let db = usage_db(&sandbox);
     let rows = db.responses_since(0).expect("responses");
-    let row = rows.iter().find(|r| r.response_id == "rev-u");
+    let row = rows.iter().find(|r| r.session_id == "rev-u");
     let row = row.unwrap_or_else(|| panic!("no row of the review: {rows:?}"));
     assert_eq!(row.agent, "cursor-review");
     assert_eq!(row.model, "gpt-5.3-codex-high");
     let tokens = (row.tokens.input, row.tokens.output, row.tokens.cache_read);
     assert_eq!(tokens, (Some(2100), Some(120), Some(900)));
     assert_eq!(row.machine_id, db.machine_id());
+}
+
+#[tokio::test]
+async fn every_round_of_a_review_is_in_the_usage_record() {
+    let sandbox = Sandbox::new();
+    let (root, instructions) = review_repo(&sandbox);
+    let fake = sandbox.home.join("fake-cursor");
+    let stream = [
+        review_init("rev-r"),
+        review_result("rev-r", "Fine.\nCLEAN", false),
+    ];
+    let cursor = fake_cursor(&fake, &stream, "", 0);
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+
+    let first = [
+        "--instructions",
+        instructions.to_str().unwrap(),
+        "--cursor",
+        cursor.to_str().unwrap(),
+    ];
+    let resumed = [&first[..], &["--resume", "rev-r"]].concat();
+    for args in [&first[..], &resumed[..]] {
+        let out = review(&sandbox, &root, args, "review it");
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    }
+    stop(&sandbox, &daemon).await;
+
+    let rows = usage_db(&sandbox).responses_since(0).expect("responses");
+    let rounds = rows.iter().filter(|r| r.session_id == "rev-r").count();
+    assert_eq!(rounds, 2, "{rows:?}");
 }
 
 /// Runs a daemon over the sandbox's transcripts until its record holds
