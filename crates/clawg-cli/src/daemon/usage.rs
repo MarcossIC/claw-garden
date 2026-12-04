@@ -571,10 +571,12 @@ mod tests {
         format!("{line}\n")
     }
 
+    // Fields drop in order: the record closes before its folder is removed,
+    // which Windows refuses while the file is open.
     struct Fixture {
-        _dir: tempfile::TempDir,
-        projects: PathBuf,
         db: UsageDb,
+        projects: PathBuf,
+        _dir: tempfile::TempDir,
     }
 
     impl Fixture {
