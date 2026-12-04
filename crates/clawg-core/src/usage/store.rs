@@ -1044,6 +1044,44 @@ mod tests {
         assert_eq!(owners(&db), [owned("msg_a", "a"), owned("msg_b", "b")]);
     }
 
+    /// Schema 1 as a clawg from before the journal of project changes wrote
+    /// it.
+    const SCHEMA_BEFORE_JOURNAL: &str = "
+    CREATE TABLE meta (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE response (
+        agent TEXT NOT NULL, response_id TEXT NOT NULL,
+        at_ms INTEGER NOT NULL, utc_offset_s INTEGER NOT NULL,
+        model TEXT NOT NULL, project_id TEXT, session_id TEXT NOT NULL,
+        subagent_id TEXT, machine_id TEXT NOT NULL, client_version TEXT,
+        input INTEGER, output INTEGER, cache_read INTEGER,
+        cache_write INTEGER, reasoning INTEGER,
+        PRIMARY KEY (agent, response_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE clawg_call (
+        agent TEXT NOT NULL, call_id TEXT NOT NULL, tool TEXT NOT NULL,
+        at_ms INTEGER NOT NULL, utc_offset_s INTEGER NOT NULL,
+        project_id TEXT, session_id TEXT NOT NULL, machine_id TEXT NOT NULL,
+        request_chars INTEGER NOT NULL, response_chars INTEGER,
+        PRIMARY KEY (agent, call_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE unread_line (
+        agent TEXT NOT NULL, line_id TEXT NOT NULL,
+        client_version TEXT NOT NULL, seen_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (agent, line_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE source (
+        agent TEXT NOT NULL, session_id TEXT NOT NULL,
+        subagent_id TEXT NOT NULL, read_to INTEGER NOT NULL,
+        PRIMARY KEY (agent, session_id, subagent_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX response_by_time ON response (at_ms);
+    CREATE INDEX response_by_project ON response (project_id);
+    CREATE INDEX call_by_id ON clawg_call (call_id);
+    CREATE INDEX call_by_project ON clawg_call (project_id);
+    ";
+
     #[test]
     fn a_record_without_the_journal_opens_and_keeps_its_rows() {
         let dir = crate::test_dir::test_dir();
@@ -1054,9 +1092,13 @@ mod tests {
             ..Batch::default()
         };
         {
-            let mut db = UsageDb::open(&path, NOW).unwrap();
-            db.write(&batch).unwrap();
-            db.conn.execute_batch("DROP TABLE project_change;").unwrap();
+            let mut old = Connection::open(&path).unwrap();
+            old.execute_batch(SCHEMA_BEFORE_JOURNAL).unwrap();
+            old.pragma_update(None, "user_version", 1).unwrap();
+            let tx = old.transaction().unwrap();
+            insert_response(&tx, &batch.responses[0]).unwrap();
+            insert_call(&tx, &batch.calls[0]).unwrap();
+            tx.commit().unwrap();
         }
 
         let mut db = UsageDb::open(&path, NOW).unwrap();
