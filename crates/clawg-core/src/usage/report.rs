@@ -458,6 +458,28 @@ mod tests {
     }
 
     #[test]
+    fn time_is_split_at_the_local_midnight() {
+        let offset_s = -3 * 3600;
+        let local_midnight = AT + 14 * 60 * MINUTE - offset_s * 1000;
+        let mut late = response("s", local_midnight - 2 * MINUTE);
+        let mut early = response("s", local_midnight + 3 * MINUTE);
+        late.utc_offset_s = offset_s;
+        early.utc_offset_s = offset_s;
+
+        let report = report(&[late, early], &[], &[], By::Day, None);
+
+        let days: Vec<(Option<&str>, i64)> = report
+            .groups
+            .iter()
+            .map(|g| (g.key.as_deref(), g.sums.active_ms))
+            .collect();
+        assert_eq!(
+            days,
+            [(Some("2026-12-03"), 2 * MINUTE), (Some("2026-12-04"), 3 * MINUTE)]
+        );
+    }
+
+    #[test]
     fn the_local_day_follows_the_offset() {
         let mut row = response("s", AT - 9 * 60 * MINUTE);
         row.utc_offset_s = -3 * 3600;
