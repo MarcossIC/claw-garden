@@ -680,6 +680,7 @@ mod tests {
         let mut db = opened(&dir);
         let mut row = response("msg_1", Some("app-1a2b"));
         row.subagent_id = Some("agent-a1".into());
+        row.tokens.reasoning = Some(7);
 
         db.write(&responses(vec![row.clone()])).unwrap();
 

@@ -1054,6 +1054,8 @@ async fn the_usage_report_reads_the_file_without_a_daemon() {
     assert_eq!(report["unread"], unread, "{report}");
     let by_day = usage_report(&sandbox, &[]);
     assert_eq!(by_day["groups"][0]["responses"], 2, "{by_day}");
+    let last_hour = usage_report(&sandbox, &["--since", "1h"]);
+    assert_eq!(last_hour["total"]["responses"], 0, "{last_hour}");
 }
 
 #[tokio::test]
