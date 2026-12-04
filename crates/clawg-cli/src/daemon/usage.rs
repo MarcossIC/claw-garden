@@ -423,6 +423,22 @@ impl UsageLink {
         });
     }
 
+    /// Gives `source` back the rows merge `merge_id` moved to `target`.
+    pub fn undo_merge(&self, merge_id: i64, source: &str, target: &str) {
+        let (source, target) = (source.to_string(), target.to_string());
+        self.write_with("a project merge's undo", move |db| {
+            db.undo_merge(merge_id, &source, &target)
+        });
+    }
+
+    /// Gives `project_id` back the rows delete `delete_id` left without it.
+    pub fn undo_delete(&self, delete_id: i64, project_id: &str) {
+        let project_id = project_id.to_string();
+        self.write_with("a project delete's undo", move |db| {
+            db.undo_delete(delete_id, &project_id)
+        });
+    }
+
     /// Keeps what a run that reports its own usage spent, as one response.
     pub fn record(&self, mut row: ResponseRow) {
         self.write_with("a run", move |db| {

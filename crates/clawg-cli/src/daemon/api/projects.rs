@@ -218,7 +218,13 @@ pub(super) async fn merge_projects(
     let backups = clawg_core::paths::backups_dir(&app.runtime.base_dir);
     let (store, workspaces) = (&app.runtime.store, app.runtime.workspaces());
     let report = match (body.undo, body.source, body.target) {
-        (Some(merge_id), None, None) => undo_merge_core(store, &workspaces, &backups, merge_id, body.dry_run).await,
+        (Some(merge_id), None, None) => {
+            let undone = undo_merge_core(store, &workspaces, &backups, merge_id, body.dry_run).await;
+            if let Ok(MergeReport { dry_run: false, source, target, .. }) = &undone {
+                app.usage.undo_merge(merge_id, source, target);
+            }
+            undone
+        }
         (None, Some(source), Some(target)) => {
             let merged = merge_core(store, &workspaces, &backups, &source, &target, body.dry_run).await;
             if let Ok(merged) = &merged {
@@ -280,7 +286,11 @@ pub(super) async fn delete_projects(
     let report = match body {
         DeleteRequest { undo: Some(delete_id), project_id: None, with_memories: false, confirm: None, dry_run } => {
             let embedder = app.runtime.embedder.get().cloned();
-            undo_delete_core(store, embedder.as_deref(), &backups, delete_id, dry_run).await
+            let undone = undo_delete_core(store, embedder.as_deref(), &backups, delete_id, dry_run).await;
+            if let Ok(DeleteReport { dry_run: false, project_id, .. }) = &undone {
+                app.usage.undo_delete(delete_id, project_id);
+            }
+            undone
         }
         DeleteRequest { undo: None, project_id: Some(project_id), with_memories, confirm, dry_run: false } => {
             let deleted = delete_core(store, &workspaces, &backups, &project_id, with_memories, confirm.as_deref()).await;

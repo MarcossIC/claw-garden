@@ -233,7 +233,7 @@ impl Harness {
 
     /// Daemon whose model is loading, with an undrained queue of `capacity`.
     async fn start_loading_with_queue(capacity: usize) -> Self {
-        Self::start_with(EmbedderState::LoadingWithoutWorker, capacity).await
+        Self::start_with(EmbedderState::LoadingWithoutWorker, capacity, false).await
     }
 
     /// Daemon whose embedder holds every batch until the returned gate lets it through.
@@ -243,10 +243,15 @@ impl Harness {
     }
 
     async fn start_inner(embedder: EmbedderState) -> Self {
-        Self::start_with(embedder, INGEST_QUEUE_CAPACITY).await
+        Self::start_with(embedder, INGEST_QUEUE_CAPACITY, false).await
     }
 
-    async fn start_with(embedder: EmbedderState, capacity: usize) -> Self {
+    /// Normal daemon that keeps the usage record in its data directory.
+    async fn start_with_usage() -> Self {
+        Self::start_with(EmbedderState::Ready, INGEST_QUEUE_CAPACITY, true).await
+    }
+
+    async fn start_with(embedder: EmbedderState, capacity: usize, usage: bool) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let (runtime, rx) =
             MemoryRuntime::new_for_test_with_capacity(dir.path().to_path_buf(), capacity).await;
@@ -364,7 +369,7 @@ impl Harness {
             save_timeout,
             sessions: Default::default(),
             imports: Default::default(),
-            usage: Default::default(),
+            usage: clawg_cli::daemon::usage::UsageLink::open(dir.path(), usage, 1_796_292_000_000),
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -7309,4 +7314,103 @@ async fn no_text_path_or_user_reaches_the_usage_record() {
     }
     let ids = kept.contains("msg_1") && kept.contains("search_memory");
     assert!(ids, "the ids are kept");
+}
+
+/// One response of a model under `project`.
+fn usage_row(id: &str, project: &str) -> clawg_core::usage::store::ResponseRow {
+    clawg_core::usage::store::ResponseRow {
+        agent: "claude-code".into(),
+        response_id: id.into(),
+        at_ms: 1_796_292_000_000,
+        utc_offset_s: 0,
+        model: "claude-opus-4-5".into(),
+        project_id: Some(project.into()),
+        session_id: "sess-1".into(),
+        subagent_id: None,
+        machine_id: String::new(),
+        client_version: None,
+        tokens: Default::default(),
+    }
+}
+
+/// Waits until the responses of the usage record of `h` are `want`, by id
+/// with their project.
+async fn usage_becomes(h: &Harness, want: &[(&str, Option<&str>)]) {
+    use clawg_core::usage::store::{UsageDb, USAGE_FILE};
+    let want: Vec<(String, Option<String>)> =
+        want.iter().map(|(id, project)| (id.to_string(), project.map(str::to_string))).collect();
+    let path = h.ctx.runtime.base_dir.join(USAGE_FILE);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let db = UsageDb::open_read_only(&path).expect("usage.db");
+        let mut kept: Vec<_> =
+            db.responses_since(0).expect("responses").into_iter().map(|r| (r.response_id, r.project_id)).collect();
+        drop(db);
+        kept.sort();
+        if kept == want {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the usage record has {kept:?}, not {want:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Deletes the empty project `project` through the daemon and answers the
+/// delete's number, once its usage is without it.
+async fn delete_with_usage(h: &Harness, project: &str) -> i64 {
+    h.ctx.usage.record(usage_row("msg_1", project));
+    usage_becomes(h, &[("msg_1", Some(project))]).await;
+    let (status, deleted) = h.post_json("/v1/projects/delete", json!({ "project_id": project })).await;
+    assert_eq!(status, 200, "{deleted}");
+    usage_becomes(h, &[("msg_1", None)]).await;
+    deleted["delete_id"].as_i64().expect("a delete")
+}
+
+#[tokio::test]
+async fn undoing_a_project_delete_gives_its_usage_back() {
+    let h = Harness::start_with_usage().await;
+    let app = registered(&h, "/work/app").await;
+    let delete_id = delete_with_usage(&h, &app).await;
+
+    let (status, undone) = h.post_json("/v1/projects/delete", json!({ "undo": delete_id })).await;
+
+    assert_eq!(status, 200, "{undone}");
+    usage_becomes(&h, &[("msg_1", Some(&app))]).await;
+}
+
+#[tokio::test]
+async fn undoing_a_project_merge_gives_its_usage_back() {
+    let h = Harness::start_with_usage().await;
+    let (app, web) = (registered(&h, "/work/app").await, registered(&h, "/work/web").await);
+    save_in(&h, &app, "the parser of app is written by hand").await;
+    h.ctx.usage.record(usage_row("msg_app", &app));
+    h.ctx.usage.record(usage_row("msg_web", &web));
+    usage_becomes(&h, &[("msg_app", Some(&app)), ("msg_web", Some(&web))]).await;
+    let (status, merged) = h.post_json("/v1/projects/merge", json!({ "source": app, "target": web })).await;
+    assert_eq!(status, 200, "{merged}");
+    usage_becomes(&h, &[("msg_app", Some(&web)), ("msg_web", Some(&web))]).await;
+
+    let (status, undone) = h.post_json("/v1/projects/merge", json!({ "undo": merged["merge_id"] })).await;
+
+    assert_eq!(status, 200, "{undone}");
+    usage_becomes(&h, &[("msg_app", Some(&app)), ("msg_web", Some(&web))]).await;
+}
+
+#[tokio::test]
+async fn an_undo_that_writes_nothing_leaves_the_usage_as_it_was() {
+    let h = Harness::start_with_usage().await;
+    let app = registered(&h, "/work/app").await;
+    let delete_id = delete_with_usage(&h, &app).await;
+
+    let (status, dry) = h.post_json("/v1/projects/delete", json!({ "undo": delete_id, "dry_run": true })).await;
+    assert_eq!((status, dry["dry_run"].as_bool()), (200, Some(true)), "{dry}");
+    let (status, refused) = h.post_json("/v1/projects/delete", json!({ "undo": delete_id + 1 })).await;
+    assert_eq!(status, 404, "{refused}");
+    let (status, refused) = h.post_json("/v1/projects/merge", json!({ "undo": 99 })).await;
+    assert_eq!(status, 404, "{refused}");
+
+    // Recorded after the three answers: once it is in, a write any of them
+    // had started is in too.
+    h.ctx.usage.record(usage_row("msg_2", "other"));
+    usage_becomes(&h, &[("msg_1", None), ("msg_2", Some("other"))]).await;
 }
