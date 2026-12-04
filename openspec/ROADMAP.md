@@ -96,7 +96,7 @@ El directorio de `prod` pasó 1 GB. **La meta:** que a fines de 2029 el director
 | 3 | [snapshot-footprint](changes/snapshot-footprint/exploration.md) (149): snapshots comprimidos. Su parte D (compresión del sistema de archivos sobre `backups/`) se puede aplicar desde ya, sin código | la proyección después de la 2 pasa 2 GB | nube; D, local | 1 a 2,5 GB |
 | 4 | [vector-int8](changes/vector-int8/exploration.md) (150): vectores int8 con una escala propia, primero los de docs y después los de memorias. Su medición de calidad puede correr antes | la proyección después de la 3 pasa 2 GB, o se quiere bajar de la meta; y su `rag-eval --diff` pasa | la medición, local; el cambio, nube | 0,7 a 1,8 GB |
 | 5 | [storage-extras](changes/storage-extras/exploration.md) (151): A sin vector en las revisiones viejas, B el hash en binario, C el log truncado en caliente | cada parte, con su puerta del paso 0 | nube | 0,1 a 0,2 GB menos entre las tres |
-| — | Cuantizar el modelo a int8 (unos 470 MB a unos 120 MB), pospuesto en [ideas.md](ideas.md) | lo decide [tokenizer-footprint](changes/tokenizer-footprint/exploration.md) (91) y se mide como un brazo de [embedder-bakeoff](changes/embedder-bakeoff/exploration.md) (97) | — | 0,35 GB menos fijos |
+| — | Cuantizar el modelo a int8 (unos 470 MB a unos 120 MB), pospuesto en [ideas.md](ideas.md) | lo decide [tokenizer-footprint](changes/archive/2026-12-04-tokenizer-footprint/plan.md) (91, archivado) y se mide como un brazo de [embedder-bakeoff](changes/embedder-bakeoff/exploration.md) (97) | — | 0,35 GB menos fijos |
 
 Las etapas 1 y 2 son las que más bajan el ritmo, porque sacan lo que crece sin que crezca lo guardado; desde ahí, el crecimiento queda atado a lo que se guarda de verdad (0,5 a 2 MB por día según la investigación). La 3 baja el multiplicador de las copias, y la 4 el costo de cada fila, también de las que ya existen. Con las etapas 1 a 4 la estimación queda debajo de la meta, y con el modelo cuantizado, alrededor de la mitad.
 
@@ -108,7 +108,7 @@ Nadie los relee hasta que pase lo que los despierta.
 
 | Cambio | Sube si |
 |---|---|
-| [tokenizer-footprint](changes/tokenizer-footprint/exploration.md) | La RAM del daemon molesta en uso real |
+| Un trie de Unigram compacto (idea sin carpeta: las [opciones medidas](changes/archive/2026-12-04-tokenizer-footprint/plan.md#lo-que-sigue-para-más-adelante) de tokenizer-footprint, 91, archivado; la fila en [ideas.md](ideas.md#mejoras-propuestas)) | La RAM del daemon molesta en uso real |
 | [embedder-bakeoff](changes/embedder-bakeoff/exploration.md) | Aparece un modelo de embeddings candidato a reemplazar el actual |
 | [model-reembed](changes/model-reembed/exploration.md) | Un modelo candidato pasa el umbral de embedder-bakeoff |
 | [knn-prefilter](changes/knn-prefilter/proposal.md) | Las búsquedas en un proyecto chico traen poco o nada que sí está guardado. La fracción de filas ajenas es lo que decide la pérdida |

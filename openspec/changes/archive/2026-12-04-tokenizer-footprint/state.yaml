@@ -1,0 +1,11 @@
+change: tokenizer-footprint
+objective: "transversal"
+depends_on: [ram-footprint-gates]
+phase: archive
+artifacts:
+  exploration: done
+  plan: done  # sólo el paso 0, la medición; aprobado por la persona el 2026-12-04
+  apply: done  # el binario de test ignorado tokenizer_footprint y los arreglos de la revisión
+  verify: done  # Windows, el 2026-12-04; la puerta de 150 MiB pasa con 219,2 MiB
+  archive: done  # 2026-12-04; lo que sigue queda en ideas.md, sin carpeta, para más adelante
+updated: 2026-12-04

@@ -93,6 +93,7 @@ Antes de medir se parsea el archivo una vez y se suelta, para que lo que se inic
 - Paso 3: el daemon de comparación tuvo arranques que no leen `tokenizer.json`, por una carrera que sólo existe con el embedder de prueba. Se dejaron afuera, y la causa está en **Verificación**. No se cambia el código: está fuera de alcance y no afecta a producción.
 - Revisión: `clawg review` no pudo correr, porque la cuenta de Cursor llegó a su límite de uso hasta el 2026-12-23 (sesión `481c5e5d`, veredicto NONE). La tomó `change-reviewer`, como pide el flujo sin el CLI de Cursor.
 - Desvío por la revisión: se tocó también `docs/reference/testing.md`, que el criterio «No cambia nada fuera de…» dejaba afuera. Era un hueco del plan: la referencia decía que el único binario propio de clawg-core era `e5_golden`.
+- 2026-12-04: con la puerta pasada, la persona decidió no hacer nada ahora. Pidió anotar las opciones con datos verificados, empezando por proponer el arreglo upstream o partir de un fork mantenido por otros, sin escribir algo desde cero. Quedaron bajo **Verificación**, en «Lo que sigue, para más adelante». El cambio se archiva con lo medido, y la idea va a `ideas.md` sin abrir una carpeta, por el tope de dos cambios abiertos del roadmap.
 
 ## Verificación
 
@@ -149,6 +150,40 @@ Una ronda de `change-reviewer`, veredicto **WARNINGS**. Volvió a correr la medi
 | SUGGESTION: `state.yaml` seguía en `apply` | Pasó a `verify` |
 | SUGGESTION: la tabla impresa usaba los ids de fila del plan (M1 a M5) | Corregido: cada fila se nombra por lo que mide (`4b3738fa`) |
 | SUGGESTION: la carrera del embedder de prueba (`bootstrap.rs:479` frente a `worker.rs:1213`) | Sin cambio: está fuera de alcance, no afecta a producción y queda descrita arriba |
+
+### Lo que sigue, para más adelante
+
+La puerta pasó, pero no se hace ahora. La persona pidió dejar anotadas las opciones con datos, mirar primero qué hay mantenido por otros (proponerlo upstream o partir de un fork) antes de escribir algo desde cero, y dejar la decisión para otro momento. Todo lo de abajo se verificó el 2026-12-04, contra el repositorio upstream con la API de GitHub o con un cálculo sobre el `tokenizer.json` fijado.
+
+**El cálculo del trie se validó contra la medición.** Un modelo del crecimiento de `hashbrown`, con las 594.676 cantidades de hijos de cada nodo, da 213.541.828 bytes: exactamente lo medido. Con el mismo modelo, el trie con los hijos en un `Vec<(u8, Node)>` ocuparía:
+
+| Hijos en `Vec` | Trie | Ahorro sobre el Unigram | ¿Pasa la puerta? |
+|---|---|---|---|
+| Como crece al hacer `push` (capacidad mínima 4) | 94,5 MiB | 109,1 MiB | No |
+| Con la capacidad justa (un `shrink_to_fit` al terminar de armarlo) | 29,9 MiB | 173,7 MiB | Sí |
+| Un Unigram compacto propio (la estimación de **Medición**) | — | 219,2 MiB | Sí |
+
+El 86 % de los nodos con hijos (512.986) tiene uno solo, y el `Vec` reserva lugar para 4. Por eso importa la capacidad justa. Esta tabla corrige la cifra de «unos 160 MiB» que se dio de palabra para la vía upstream.
+
+**Dónde está el código upstream.** Es `huggingface/tokenizers` en GitHub (Apache-2.0). En la línea 0.x, el trie está en `tokenizers/src/models/unigram/trie.rs`, y las versiones 0.22.2, 0.23.2 y 0.23.3 guardan una `AHashMap` por nodo. En `main`, la línea 1.0 (etiquetas `v1.0.0-rc.0` a `v1.0.0-rc.5`) lo movió a `tokenizers/tk-encode/src/models/unigram/trie.rs`, todavía con una `AHashMap` por nodo.
+
+**Lo que ya se propuso upstream:**
+
+- **PR #2039**, «perf(unigram): pre-size token map and replace per-node HashMap with Vec»: es este mismo arreglo, para la 0.22.2. Pasa los hijos a `Vec<(Label, Node)>` sin ajustar la capacidad, así que daría la primera fila de la tabla. Un mantenedor lo cerró sin mergear y sin comentario el 2026-09-18, cuando el código ya se había mudado a `tk-encode`.
+- **PR #2786**, «Optimize unigram performance with E-step and trie enhancements»: está abierto, como borrador, con `mergeable_state` en `blocked`. Reemplaza el trie del Unigram de `tk-encode` por un double-array de `yada`, que `tk-encode` ya usa para `wordpiece`. El 2026-11-27 un mantenedor escribió que queda para después de la v1 y que, para mergearlo, necesita una prueba de que la salida es la misma de antes. Si entra, llega sólo con `tokenizers` 1.x, y pasar de 0.22 a 1.x es una migración de API que no se midió.
+
+**Otras librerías mantenidas, descartadas:**
+
+- `rust-tokenizers` (`guillaume-be/rust-tokenizers`): su Unigram de SentencePiece guarda un `HashMap<char, TrieNode>` por nodo (`main/src/vocab/sentence_piece_unigram_model.rs:35-41`). Tiene el mismo problema.
+- `kitoken` (`Systemcluster/kitoken`): no tiene trie, pero su Unigram combina primero las piezas de mayor puntaje (`src/encoder/unigram.rs`, el comentario de `encode_unigram`), no busca la segmentación de Viterbi. Daría otros tokens que `tokenizers` y, con ellos, otros vectores.
+
+**Las opciones:**
+
+1. **Un fork de `tokenizers` 0.22.2 con los hijos en `Vec` y la capacidad justa**, enchufado con `[patch.crates-io]` a un commit fijo de un repositorio git. Es el parche del #2039 (+43/−6 líneas) más el ajuste de capacidad. Ahorra unos 174 MiB y no toca el Viterbi ni el orden de los resultados: `common_prefix_search` recorre los bytes del texto, no el orden de los hijos. Funciona porque clawg se publica como binarios de GitHub y no en crates.io (`docs/reference/release.md:6`), y CI construye con `--locked`. El costo es mantener el fork a la par de cada versión de `tokenizers` que se tome. Se prueba con `e5_golden` sin cambios y con este mismo test de medición.
+2. **Proponerlo upstream**, sin código propio. Lo más útil es apoyar el #2786 con la prueba que piden: la misma salida antes y después, sobre un corpus amplio. Después habría que pasar a `tokenizers` 1.x. No se controla cuándo, ni si entra.
+3. **Un Unigram compacto propio** (el enfoque B de la [exploración](exploration.md)). Es lo que más ahorra, unos 219 MiB, pero hay que copiar el Viterbi exacto y mantenerlo.
+
+**Recomendación para cuando se retome:** la opción 1, siguiendo el #2786. Reutiliza el trabajo de otros, es el cambio más chico que pasa la puerta, y el fork se abandona cuando una versión 1.x con el double-array traiga lo mismo. La idea queda en [ideas.md](../../../ideas.md) con estos datos.
 
 ### Lo que no se midió
 

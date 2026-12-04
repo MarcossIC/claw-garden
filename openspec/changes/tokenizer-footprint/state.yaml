@@ -1,8 +1,0 @@
-change: tokenizer-footprint
-objective: "transversal"
-depends_on: [ram-footprint-gates]
-phase: verify
-artifacts:
-  exploration: done
-  plan: done
-updated: 2026-12-04
