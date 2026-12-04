@@ -125,6 +125,136 @@ fn compact_estimate(pieces: usize, piece_bytes: usize, nodes: usize) -> usize {
     piece_bytes + 4 * (pieces + 1) + 8 * pieces + 12 * (nodes + 1)
 }
 
+const MODEL_DIR_VAR: &str = "CLAWG_E5_MODEL_DIR";
+const TOKENIZER_FILE: &str = "tokenizer.json";
+/// The saving a compact unigram has to reach to be worth keeping: 150 MiB.
+const GATE_BYTES: i64 = 150 * 1024 * 1024;
+/// The capacity `tokenizers` gives the empty cache of a unigram model.
+const CACHE_CAPACITY: usize = 10_000;
+
+/// What one structure held while it lived, and what was left after dropping it.
+#[derive(Debug, Clone, Copy)]
+struct Part {
+    held: Count,
+    left: Count,
+}
+
+fn measure<T>(build: impl FnOnce() -> T) -> Part {
+    start();
+    let value = black_box(build());
+    let held = read();
+    drop(value);
+    let left = stop();
+    Part { held, left }
+}
+
+/// The unigram model of the file, read with `serde_json` and not with
+/// `tokenizers`, so the measured parse is the only one of its kind.
+struct Unigram {
+    pieces: Vec<(String, f64)>,
+    unk_id: usize,
+    byte_fallback: bool,
+}
+
+fn unigram_of(json: &[u8]) -> Unigram {
+    let file: serde_json::Value = serde_json::from_slice(json).expect("tokenizer.json is JSON");
+    let model = &file["model"];
+    assert_eq!(model["type"], "Unigram", "the model of tokenizer.json is a unigram");
+    let pieces = model["vocab"]
+        .as_array()
+        .expect("the model has a vocabulary")
+        .iter()
+        .map(|entry| {
+            let piece = entry[0].as_str().expect("a piece is a string").to_owned();
+            let score = entry[1].as_f64().expect("a score is a number");
+            (piece, score)
+        })
+        .collect();
+    let unk_id = model["unk_id"].as_u64().expect("the model names its unknown piece");
+    Unigram {
+        pieces,
+        unk_id: usize::try_from(unk_id).expect("the unknown id fits in a usize"),
+        byte_fallback: model["byte_fallback"].as_bool().unwrap_or(false),
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn mib(bytes: i64) -> String {
+    #[expect(clippy::cast_precision_loss, reason = "a size printed with one decimal")]
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    format!("{mib:.1} MiB")
+}
+
+fn row(name: &str, bytes: i64, blocks: i64) {
+    println!("| {name} | {bytes} | {} | {blocks} |", mib(bytes));
+}
+
+#[test]
+#[ignore = "needs the model's tokenizer.json in CLAWG_E5_MODEL_DIR"]
+fn the_parsed_tokenizer_is_measured_by_part() {
+    let dir = std::env::var_os(MODEL_DIR_VAR)
+        .unwrap_or_else(|| panic!("{MODEL_DIR_VAR} must name the directory that holds {TOKENIZER_FILE}"));
+    let path = std::path::Path::new(&dir).join(TOKENIZER_FILE);
+    let json = std::fs::read(&path).unwrap_or_else(|e| panic!("{} does not read: {e}", path.display()));
+    let model = unigram_of(&json);
+    let shape = trie_shape(model.pieces.iter().map(|(piece, _)| piece.as_bytes()));
+    let piece_bytes: usize = model.pieces.iter().map(|(piece, _)| piece.len()).sum();
+
+    // What the process sets up once on the first parse is not the tokenizer's.
+    drop(tokenizers::Tokenizer::from_bytes(&json).expect("tokenizer.json parses"));
+
+    let whole = measure(|| tokenizers::Tokenizer::from_bytes(&json).expect("tokenizer.json parses"));
+    let unigram = measure(|| {
+        tokenizers::models::unigram::Unigram::from(model.pieces.clone(), Some(model.unk_id), model.byte_fallback)
+            .expect("the unigram model builds")
+    });
+    let vocab = measure(|| model.pieces.clone());
+    let map = measure(|| {
+        let mut ids = std::collections::HashMap::new();
+        for (id, (piece, _)) in model.pieces.iter().enumerate() {
+            ids.insert(piece.clone(), u32::try_from(id).expect("an id fits in a u32"));
+        }
+        ids
+    });
+    let cache = measure(|| std::collections::HashMap::<String, Vec<String>>::with_capacity(CACHE_CAPACITY));
+
+    for (name, part) in [("tokenizer", whole), ("unigram", unigram), ("vocab", vocab), ("map", map), ("cache", cache)] {
+        assert_eq!((part.left.bytes, part.left.blocks), (0, 0), "dropping the {name} gives back what it took");
+    }
+    let parts = vocab.held.bytes + map.held.bytes + cache.held.bytes;
+    assert!(parts <= unigram.held.bytes, "the vocabulary, the map and the cache fit in the unigram model");
+
+    let trie_bytes = unigram.held.bytes - parts;
+    let trie_blocks = unigram.held.blocks - vocab.held.blocks - map.held.blocks - cache.held.blocks;
+    let estimate = size(compact_estimate(model.pieces.len(), piece_bytes, shape.nodes));
+    let saving = unigram.held.bytes - estimate;
+
+    println!("tokenizer.json: {} bytes, sha256 {}", json.len(), sha256_hex(&json));
+    println!(
+        "pieces: {}, piece bytes: {piece_bytes}, trie nodes: {} without the root, {} with children",
+        model.pieces.len(),
+        shape.nodes,
+        shape.with_children
+    );
+    println!("| Part | Bytes | | Blocks |");
+    println!("|---|---|---|---|");
+    row("Tokenizer (M1)", whole.held.bytes, whole.held.blocks);
+    row("Unigram (M2)", unigram.held.bytes, unigram.held.blocks);
+    row("Vocabulary (M3)", vocab.held.bytes, vocab.held.blocks);
+    row("Map (M4)", map.held.bytes, map.held.blocks);
+    row("Cache (M5)", cache.held.bytes, cache.held.blocks);
+    row("Trie (M2 - M3 - M4 - M5)", trie_bytes, trie_blocks);
+    row("Rest (M1 - M2)", whole.held.bytes - unigram.held.bytes, whole.held.blocks - unigram.held.blocks);
+    println!("peak while parsing: {} bytes ({})", whole.held.peak, mib(whole.held.peak));
+    println!("compact estimate: {estimate} bytes ({})", mib(estimate));
+    println!("saving: {saving} bytes ({}), gate {GATE_BYTES} bytes ({})", mib(saving), mib(GATE_BYTES));
+    println!("gate: {}", if saving >= GATE_BYTES { "passes" } else { "does not pass" });
+}
+
 #[test]
 fn the_counter_sees_one_allocation_of_its_thread() {
     start();
