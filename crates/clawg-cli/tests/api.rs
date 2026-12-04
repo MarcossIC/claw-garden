@@ -7292,7 +7292,8 @@ async fn no_text_path_or_user_reaches_the_usage_record() {
 
     let bytes = std::fs::read(&path).expect("read usage.db");
     let kept = String::from_utf8_lossy(&bytes).to_lowercase();
-    let user = std::env::var("USER").unwrap_or_default().to_lowercase();
+    // `USER` on Unix, `USERNAME` on Windows.
+    let names = ["USER", "USERNAME"].map(|var| std::env::var(var).unwrap_or_default().to_lowercase());
     let forbidden = [
         "launch code".to_string(),
         "vault".to_string(),
@@ -7303,7 +7304,7 @@ async fn no_text_path_or_user_reaches_the_usage_record() {
         transcripts.to_string_lossy().to_lowercase(),
         home.path().to_string_lossy().to_lowercase(),
     ];
-    for word in forbidden.iter().chain((user.len() > 3).then_some(&user)) {
+    for word in forbidden.iter().chain(names.iter().filter(|name| name.len() > 3)) {
         assert!(!kept.contains(word.as_str()), "usage.db holds {word:?}");
     }
     let ids = kept.contains("msg_1") && kept.contains("search_memory");
