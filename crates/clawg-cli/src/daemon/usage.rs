@@ -153,11 +153,11 @@ fn read_files(
             continue;
         }
         let whole_budget = left == budget;
-        let Some((text, to)) = whole_lines(&found, from, left, whole_budget)
-        else {
+        let Some(lines) = whole_lines(&found, from, left, whole_budget) else {
             continue;
         };
-        left = left.saturating_sub(to - from);
+        left = left.saturating_sub(lines.read);
+        let Some((text, to)) = lines.whole else { continue };
         let source = Source {
             session_id: &found.key.session_id,
             subagent_id: found.key.subagent_id.as_deref(),
@@ -168,15 +168,22 @@ fn read_files(
     reads
 }
 
-/// The whole lines of `found` from `from`, at most `left` bytes of them,
-/// with where they end. A line longer than a whole budget is read to its
-/// end. `None` when not one line is whole yet.
+/// What reading a transcript gave: its whole lines with where they end,
+/// if one was whole, and how many bytes it took to find out.
+struct Lines {
+    whole: Option<(String, u64)>,
+    read: u64,
+}
+
+/// The whole lines of `found` from `from`, at most `left` bytes of them.
+/// A line longer than a whole budget is read to its end. `None` when the
+/// file could not be read.
 fn whole_lines(
     found: &Found,
     from: u64,
     left: u64,
     whole_budget: bool,
-) -> Option<(String, u64)> {
+) -> Option<Lines> {
     let mut file = std::fs::File::open(&found.path).ok()?;
     file.seek(SeekFrom::Start(from)).ok()?;
     let available = found.size - from;
@@ -192,10 +199,13 @@ fn whole_lines(
         end = bytes[start..].iter().position(|&b| b == b'\n');
         end = end.map(|at| start + at);
     }
-    let end = end? + 1;
-    bytes.truncate(end);
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    Some((text, from + end as u64))
+    let read = bytes.len() as u64;
+    let whole = end.map(|at| {
+        bytes.truncate(at + 1);
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        (text, from + bytes.len() as u64)
+    });
+    Some(Lines { whole, read })
 }
 
 /// The folders the responses and calls of `reads` ran in.
@@ -707,6 +717,20 @@ mod tests {
 
         f.pass(budget);
         assert_eq!(f.ids().len(), 4, "the rest in the next pass");
+    }
+
+    #[test]
+    fn a_line_that_does_not_fit_spends_what_was_read() {
+        let mut f = Fixture::new();
+        let short = response_line("msg_1", "/w");
+        let long_cwd = "/work".repeat(short.len());
+        f.append("s1", &short);
+        f.append("s2", &response_line("msg_2", &long_cwd));
+        f.append("s3", &response_line("msg_3", "/w"));
+
+        f.pass(short.len() as u64 * 2);
+
+        assert_eq!(f.ids(), ["msg_1"], "the cut line spent the rest");
     }
 
     #[test]
