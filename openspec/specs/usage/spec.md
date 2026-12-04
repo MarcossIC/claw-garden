@@ -7,7 +7,7 @@ informa `clawg review`, y cómo se lee, se copia y se lleva a otra máquina
 (`clawg usage`, `clawg backup`, `clawg doctor`). Las sesiones y sus
 contadores siguen en [`specs/metrics`](../metrics/spec.md).
 
-**Origen:** [usage-record](../../changes/usage-record/plan.md).
+**Origen:** [usage-record](../../changes/archive/2026-12-04-usage-record/plan.md).
 
 ## Definiciones
 
@@ -160,3 +160,8 @@ cliente que las escribió y cuántas son. Sin `usage.db` no da ningún hallazgo.
   si los dos existen a la vez, cada pasada relee uno de ellos. Claude Code
   guarda cada sesión en un archivo con su propio id, y en los transcripts
   medidos ningún id se repetía entre carpetas.
+- La pasada resuelve el proyecto de cada carpeta antes de escribir: una
+  unión o un borrado que llega entre los dos momentos deja las filas de esa
+  pasada con el id del proyecto anterior.
+- Deshacer el borrado o la unión de un proyecto no devuelve su uso: lo hará
+  [usage-undo](../../changes/usage-undo/exploration.md).

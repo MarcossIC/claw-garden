@@ -173,6 +173,14 @@ Cada paso es un commit con sus tests; al terminar cada uno, `Registro` dice dón
   pidió.
 - Una subcarpeta declarada no se distingue del repositorio (límite en
   `specs/usage`).
+- Verificación en Windows, 2026-12-04: cinco commits sobre `d8944c0f`, de
+  `6a03a0d9` a `e90f3b91`, con lo que mostró la suite en Windows y la
+  segunda revisión (abajo).
+- Una pasada que no leyó nada no reemplaza a la última: así el aviso de
+  `doctor` dura hasta lo próximo que se lea. U6 lo dice ahora.
+- La persona eligió dejar como límite la carrera entre la pasada y una unión
+  o un borrado, y que deshacer un borrado o una unión devuelva el uso en un
+  cambio aparte, [usage-undo](../../usage-undo/exploration.md) (154).
 
 ## Verificación
 
@@ -208,7 +216,68 @@ Sin el CLI de Cursor en la nube, revisó `change-reviewer` en lugar de
 | Unión y borrado sin test a través del daemon | 1 | sólo en el store; queda así |
 | Sugerencias S1 a S8 | 1 | sin cambios |
 
-### Pendiente en local
+### En Windows
 
-- Los cuatro umbrales de Medición, con los transcripts reales.
+- `cargo test --workspace` y
+  `cargo clippy --workspace --all-targets -- -D warnings` con
+  `--target-dir target-test`, sobre `d8944c0f` y otra vez sobre `e90f3b91`:
+  salida 0 los dos, las dos veces.
+- Sobre `d8944c0f`, la suite dejaba diez carpetas con un `usage.db` en el
+  temp del sistema. Eran los tests de `Fixture` en `daemon/usage.rs`, porque
+  la carpeta temporal se borraba antes de cerrar la base, y Windows no borra
+  un archivo abierto. Lo arregla `6a03a0d9`. Sobre `e90f3b91` no queda
+  ninguna.
+
+### Medición
+
+Con los transcripts de Claude Code de esta máquina: 781 archivos, 1,7 GB.
+
+| Qué | Umbral | Resultado |
+|---|---|---|
+| Pasada sin cambios, con al menos 440 archivos | menos de 500 ms | 65 a 72 ms en debug, con 781 archivos |
+| Memoria privada del daemon durante la primera lectura, sobre la de antes | menos de 64 MB | +24,9 MiB (62,2 a 87,1 MiB de pico) |
+| Búsquedas mientras lee, p95 | no más de 20 % peor | `search` +0,4 %, `search_during_save_100` +0,3 %, `search_during_backup` −10 %: `no change` en los tres |
+| Respuestas contra una cuenta independiente por `message.id` | iguales | 30.166 y 30.166: los mismos ids y el mismo `output_tokens` en cada una |
+
+- La cuenta y la pasada sin cambios salieron de un test temporal que corrió
+  `pass_with` sobre los transcripts reales, con un `usage.db` aparte, y que
+  se borró. La cuenta independiente es un script de Python que lee cada
+  línea `assistant` con `usage`.
+- La primera lectura tomó 51 pasadas de 32 MB, de 0,5 a 1,3 s cada una en
+  debug: con una pasada por minuto, el daemon se pone al día en unos 51
+  minutos.
+- La memoria y el p95 salen del banco del daemon (`perf_bench`), en release
+  y con el embedder falso. Corrió dos veces: sin transcripts (`usage-base`) y
+  con `CLAUDE_CONFIG_DIR` en los de esta máquina (`usage-real`), y las dos se
+  compararon con `perf-bench diff`. Los resultados quedan en
+  `docs/eval/results/2026-12-04-fake-perf-bench-10000-usage-{base,real}.json`,
+  fuera de git.
+- Durante el refresco de docs el p95 de `search` pasó de 214 a 305 ms, pero
+  con 14 y 24 muestras, y con menos de 40 `perf-bench diff` no decide. Una
+  primera base corrida con la máquina cargada falló en ese mismo escenario
+  (`the docs refresh did not end`, `perf_bench.rs:771`) y se descartó.
+
+### Segunda revisión
+
+Cursor estaba en su límite de uso hasta el 2026-12-23, con
+`gemini-4-carbon-high` y con `gpt-5.3-codex-high`, así que `change-reviewer`
+volvió a revisar en lugar de `clawg review`, sin ver el informe de la
+primera ronda. Veredicto: `WARNINGS`.
+
+| Hallazgo | Qué se hizo |
+|---|---|
+| W1: los tests de `Fixture` dejan carpetas en el temp de Windows | `6a03a0d9` cierra la base antes de borrar su carpeta |
+| W2: una línea más larga que el presupuesto se lee entera | ya era la excepción de U6; queda anotada acá para H19 |
+| W3: ningún test probaba que el día del tiempo activo fuera el local | `time_is_split_at_the_local_midnight` (`5f9f0619`), que falla si `active_by` usa offset 0 |
+| W4: una unión o un borrado entre resolver el proyecto y escribir deja el id anterior | límite en `specs/usage`, por elección de la persona |
+| W5: deshacer un borrado o una unión no devuelve el uso | cambio aparte, [usage-undo](../../usage-undo/exploration.md) (154), por elección de la persona |
+| W6: dos transcripts con la misma sesión se releen en cada pasada | límite en `specs/usage`; en los 781 transcripts medidos ningún id se repite entre carpetas |
+| W7: una pasada sin nada nuevo no queda como la última | se mantiene, porque así dura el aviso de `doctor`; U6 lo dice (`e90f3b91`) |
+| W8: `commands.md` y `data-profiles.md` contradecían el código | corregidos (`e90f3b91`) |
+| S1: la pasada copiaba su texto, hasta 32 MB más | `ff7f6775` lo toma sin copiarlo si es UTF-8 válido |
+| S7: el test de H15 no buscaba el usuario de Windows | busca `USER` y `USERNAME` (`4c9a6065`) |
+| S2 a S6, S8, S9 | sin cambios; el test temporal de S9 no se commiteó |
+
+### Pendiente después de publicar
+
 - Una semana de uso con el reporte comparado con los transcripts.
