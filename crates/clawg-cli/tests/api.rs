@@ -364,6 +364,7 @@ impl Harness {
             save_timeout,
             sessions: Default::default(),
             imports: Default::default(),
+            usage: Default::default(),
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -7218,4 +7219,93 @@ async fn a_session_end_keeps_a_verdict_of_its_set() {
         row.counts.keys().filter(|(kind, _)| *kind == CountKind::Verdict).map(|(_, n)| n.clone()).collect::<Vec<_>>()
     };
     assert_eq!((verdict("r-1"), verdict("r-2"), verdict("r-3")), (vec!["blocked".to_string()], vec!["none".to_string()], vec!["other".to_string()]));
+}
+
+// ── Usage record ────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn no_text_path_or_user_reaches_the_usage_record() {
+    use clawg_cli::daemon::usage::{UsageLink, UsageTask};
+    use clawg_core::usage::store::{UsageDb, USAGE_FILE};
+
+    let home = tempfile::tempdir().expect("tempdir");
+    let data = home.path().join("data");
+    std::fs::create_dir_all(&data).expect("data dir");
+    let cwd = home.path().join("jane-doe").join("secret-project");
+    let transcripts = home.path().join("projects");
+    let folder = transcripts.join("-home-jane-doe-secret-project");
+    std::fs::create_dir_all(&folder).expect("transcripts");
+    let line = |kind: &str, message: Value| {
+        json!({
+            "type": kind, "uuid": format!("u-{kind}"), "sessionId": "sess-1",
+            "version": "2.1.330", "cwd": cwd, "gitBranch": "jane-branch",
+            "userType": "external", "timestamp": "2026-12-03T10:00:00Z",
+            "message": message
+        })
+        .to_string()
+    };
+    let prompt =
+        json!({ "role": "user", "content": "the launch code is 0000" });
+    let asked = line("user", prompt);
+    let answered = line(
+        "assistant",
+        json!({
+            "id": "msg_1", "model": "claude-opus-4-5",
+            "content": [
+                { "type": "text", "text": "the launch code is 0000" },
+                { "type": "tool_use", "id": "toolu_1",
+                  "name": "mcp__clawg__search_memory",
+                  "input": { "query": "where is the vault" } }
+            ],
+            "usage": { "input_tokens": 1, "output_tokens": 2 }
+        }),
+    );
+    let result = line(
+        "user",
+        json!({ "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "toolu_1",
+              "content": "the vault is in the attic" }
+        ]}),
+    );
+    let text = format!("{asked}\n{answered}\n{result}\n");
+    std::fs::write(folder.join("sess-1.jsonl"), text).expect("transcript");
+
+    let (runtime, _rx) = MemoryRuntime::new_for_test(data.clone()).await;
+    let link = UsageLink::open(&data, true, 1_796_292_000_000);
+    let store = runtime.store.clone();
+    let task = UsageTask::spawn(&link, store, Some(transcripts.clone()))
+        .expect("a pass");
+    let path = data.join(USAGE_FILE);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let db = UsageDb::open_read_only(&path).expect("usage.db");
+        let calls = db.calls_since(0).expect("calls");
+        if calls.first().is_some_and(|c| c.response_chars.is_some()) {
+            assert_eq!(db.responses_since(0).expect("responses").len(), 1);
+            break;
+        }
+        assert!(Instant::now() < deadline, "the pass wrote nothing");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    task.close(Duration::from_secs(5)).await;
+    drop(link);
+
+    let bytes = std::fs::read(&path).expect("read usage.db");
+    let kept = String::from_utf8_lossy(&bytes).to_lowercase();
+    let user = std::env::var("USER").unwrap_or_default().to_lowercase();
+    let forbidden = [
+        "launch code".to_string(),
+        "vault".to_string(),
+        "attic".to_string(),
+        "jane".to_string(),
+        "secret-project".to_string(),
+        cwd.to_string_lossy().to_lowercase(),
+        transcripts.to_string_lossy().to_lowercase(),
+        home.path().to_string_lossy().to_lowercase(),
+    ];
+    for word in forbidden.iter().chain((user.len() > 3).then_some(&user)) {
+        assert!(!kept.contains(word.as_str()), "usage.db holds {word:?}");
+    }
+    let ids = kept.contains("msg_1") && kept.contains("search_memory");
+    assert!(ids, "the ids are kept");
 }

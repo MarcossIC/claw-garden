@@ -56,4 +56,5 @@ pub mod status;
 pub mod stop;
 pub mod undelete;
 pub mod update;
+pub mod usage;
 pub mod user_path;

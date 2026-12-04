@@ -146,6 +146,69 @@ Cada paso es un commit con sus tests; al terminar cada uno, `Registro` dice dón
 
 ## Registro
 
+- Plan aprobado por la persona el 2026-12-04.
+- Un commit por paso; los arreglos de la revisión van en commits aparte.
+- `is_unreadable`, `set_aside_path` y `create_private` de
+  `metrics/store.rs` pasan a `pub(crate)` para que `usage.db` aparte y cree
+  su archivo como `metrics.db`.
+- `SessionRegistry::who` dice el agente y el proyecto de una sesión antes de
+  olvidarla, para la fila de una corrida de `clawg review`.
+- El tiempo activo se calcula al leer, con las horas de las respuestas, en
+  lugar de guardar los minutos con actividad: el umbral de 5 minutos sigue
+  aplicándose al leer y no se pierde nada.
+- Hasta dónde se leyó cada archivo se guarda por agente, sesión y
+  subagente. Dos transcripts con la misma sesión en carpetas distintas
+  comparten ese punto (límite en `specs/usage`).
+- La fila de una corrida de `clawg review` tiene por id el de su sesión y la
+  hora en que terminó, para que cada ronda de una revisión reanudada quede.
+  Guarda los conteos tal como los informa la revisión, que da 0 por uno que
+  Cursor no dio.
+- El razonamiento de Claude Code queda siempre sin dato: sus transcripts no
+  lo escriben.
+- `clawg backup` sale con 1 si no pudo copiar `usage.db`, salvo cuando el
+  registro es de un esquema más nuevo: ahí lo dice en stderr y sale con 0.
+  La ruta de la copia va a stderr porque stdout sigue siendo sólo la del
+  store.
+- Con `CLAWG_METRICS=off`, `clawg usage import` escribe igual: la persona lo
+  pidió.
+- Una subcarpeta declarada no se distingue del repositorio (límite en
+  `specs/usage`).
+
 ## Verificación
 
-Pendiente en local: los cuatro umbrales de Medición, y una semana de uso con el reporte comparado con los transcripts.
+### Lo que se corrió
+
+- En Linux, `cargo test --workspace` y
+  `cargo clippy --workspace --all-targets -- -D warnings`, sobre `fb90fd7`:
+  salida 0 los dos. Sin acceso a `cdn.pyke.io`, `ort-sys` se enlazó contra
+  la `libonnxruntime` de la rueda de PyPI con `ORT_LIB_LOCATION` y
+  `ORT_PREFER_DYNAMIC_LINK`.
+- Los transcripts de prueba son JSONL escritos por los tests, con el
+  embedder falso; ninguno real.
+- Mutación: con el presupuesto cobrando sólo las líneas enteras falla
+  `a_line_that_does_not_fit_spends_what_was_read`.
+
+### Revisión
+
+Sin el CLI de Cursor en la nube, revisó `change-reviewer` en lugar de
+`clawg review`.
+
+| Hallazgo | Ronda | Qué se hizo |
+|---|---|---|
+| C1: cada ronda de una revisión reanudada después de la primera perdía sus tokens | 1 | id por sesión y hora; `every_round_of_a_review_is_in_the_usage_record` |
+| El presupuesto cobraba lo consumido, no lo leído | 1 | cobra lo leído; `a_line_that_does_not_fit_spends_what_was_read` |
+| El agente de una corrida no pasaba por `plain_id` | 1 | queda `other`; `an_agent_that_is_not_an_id_is_kept_as_other` |
+| El README prometía que ninguna carpeta llega al registro | 1 | dice que el id de un proyecto empieza por el nombre de su carpeta |
+| `usage import` escribe con `CLAWG_METRICS=off`, contra U7 | 1 | U7 dice que la regla es del daemon |
+| Ceros de la revisión contra U2 | 1 | U2 dice que una revisión guarda lo que informa |
+| H8 no guardaba un razonamiento | 1 | el test guarda `Some(7)` |
+| `--since` sin test | 1 | `the_usage_report_reads_the_file_without_a_daemon` lo usa |
+| `backup` salía con 1 ante un esquema más nuevo | 1 | sale con 0 y lo dice; `a_usage_record_of_a_newer_clawg_does_not_stop_a_backup` |
+| Subcarpetas declaradas ignoradas | 1 | límite en U5 |
+| Unión y borrado sin test a través del daemon | 1 | sólo en el store; queda así |
+| Sugerencias S1 a S8 | 1 | sin cambios |
+
+### Pendiente en local
+
+- Los cuatro umbrales de Medición, con los transcripts reales.
+- Una semana de uso con el reporte comparado con los transcripts.

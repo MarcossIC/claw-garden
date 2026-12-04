@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use clawg_cli::client::{Call, DaemonClient};
 use clawg_core::metrics::store::{MetricsDb, METRICS_FILE};
+use clawg_core::usage::store::{UsageDb, USAGE_FILE};
 use serde_json::{json, Value};
 
 const BIN: &str = env!("CARGO_BIN_EXE_clawg");
@@ -878,6 +879,352 @@ async fn metrics_off_leaves_no_metrics_file() {
     let out = sandbox.run(&["metrics", "report", "--profile", "dev", "--metric", "http.duration"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr_of(&out).contains("CLAWG_METRICS=off"), "{}", stderr_of(&out));
+}
+
+// ── Usage record ────────────────────────────────────────────────────────────
+
+/// A response line of a Claude Code transcript.
+fn transcript_line(id: &str, at: &str, output: u64) -> String {
+    let line = json!({
+        "type": "assistant", "uuid": format!("line-{id}"),
+        "sessionId": "sess-1", "version": "2.1.330", "cwd": "/work/app",
+        "timestamp": at,
+        "message": {
+            "id": id, "model": "claude-opus-4-5",
+            "content": [{ "type": "text", "text": "done" }],
+            "usage": { "input_tokens": 3, "output_tokens": output,
+                       "cache_read_input_tokens": 1000,
+                       "cache_creation_input_tokens": 50 }
+        }
+    });
+    format!("{line}\n")
+}
+
+/// Writes `lines` as the transcript of `session` in the sandbox's Claude
+/// Code configuration.
+fn write_transcript(sandbox: &Sandbox, session: &str, lines: &[String]) {
+    let projects = sandbox.home.join(".claude").join("projects");
+    let folder = projects.join("-work-app");
+    std::fs::create_dir_all(&folder).expect("transcripts folder");
+    let path = folder.join(format!("{session}.jsonl"));
+    std::fs::write(path, lines.concat()).expect("transcript");
+}
+
+fn usage_db(sandbox: &Sandbox) -> UsageDb {
+    UsageDb::open_read_only(&sandbox.data_dir().join(USAGE_FILE))
+        .expect("usage.db")
+}
+
+#[tokio::test]
+async fn usage_is_off_with_metrics() {
+    let sandbox = Sandbox::new();
+    let line = transcript_line("msg_1", "2026-12-03T10:00:00Z", 10);
+    write_transcript(&sandbox, "sess-1", &[line]);
+    let args = ["serve", "--profile", "dev", "--port", "0"];
+    let daemon = sandbox.serve_as(&args, &[("CLAWG_METRICS", "off")]).await;
+    daemon.wait_until_ready().await;
+    stop(&sandbox, &daemon).await;
+
+    assert!(!sandbox.data_dir().join(USAGE_FILE).exists());
+}
+
+#[tokio::test]
+async fn a_review_is_in_the_usage_record() {
+    let sandbox = Sandbox::new();
+    let (root, instructions) = review_repo(&sandbox);
+    let fake = sandbox.home.join("fake-cursor");
+    let stream = [
+        review_init("rev-u"),
+        review_result("rev-u", "Fine.\nCLEAN", false),
+    ];
+    let cursor = fake_cursor(&fake, &stream, "", 0);
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+
+    let args = [
+        "--instructions",
+        instructions.to_str().unwrap(),
+        "--cursor",
+        cursor.to_str().unwrap(),
+    ];
+    let out = review(&sandbox, &root, &args, "review it");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    stop(&sandbox, &daemon).await;
+
+    let db = usage_db(&sandbox);
+    let rows = db.responses_since(0).expect("responses");
+    let row = rows.iter().find(|r| r.session_id == "rev-u");
+    let row = row.unwrap_or_else(|| panic!("no row of the review: {rows:?}"));
+    assert_eq!(row.agent, "cursor-review");
+    assert_eq!(row.model, "gpt-5.3-codex-high");
+    let tokens = (row.tokens.input, row.tokens.output, row.tokens.cache_read);
+    assert_eq!(tokens, (Some(2100), Some(120), Some(900)));
+    assert_eq!(row.machine_id, db.machine_id());
+}
+
+#[tokio::test]
+async fn every_round_of_a_review_is_in_the_usage_record() {
+    let sandbox = Sandbox::new();
+    let (root, instructions) = review_repo(&sandbox);
+    let fake = sandbox.home.join("fake-cursor");
+    let stream = [
+        review_init("rev-r"),
+        review_result("rev-r", "Fine.\nCLEAN", false),
+    ];
+    let cursor = fake_cursor(&fake, &stream, "", 0);
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+
+    let first = [
+        "--instructions",
+        instructions.to_str().unwrap(),
+        "--cursor",
+        cursor.to_str().unwrap(),
+    ];
+    let resumed = [&first[..], &["--resume", "rev-r"]].concat();
+    for args in [&first[..], &resumed[..]] {
+        let out = review(&sandbox, &root, args, "review it");
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    }
+    stop(&sandbox, &daemon).await;
+
+    let rows = usage_db(&sandbox).responses_since(0).expect("responses");
+    let rounds = rows.iter().filter(|r| r.session_id == "rev-r").count();
+    assert_eq!(rounds, 2, "{rows:?}");
+}
+
+/// Runs a daemon over the sandbox's transcripts until its record holds
+/// `responses` responses, then stops it.
+async fn record_transcripts(sandbox: &Sandbox, responses: usize) {
+    let daemon = sandbox.serve().await;
+    let path = sandbox.data_dir().join(USAGE_FILE);
+    let deadline = Instant::now() + REPLY_BUDGET;
+    loop {
+        let db = UsageDb::open_read_only(&path).ok();
+        let kept = db.and_then(|db| db.responses_since(0).ok());
+        if kept.is_some_and(|rows| rows.len() >= responses) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the record did not fill");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop(sandbox, &daemon).await;
+}
+
+/// Two responses three minutes apart and a line no reader makes out.
+fn two_responses() -> Vec<String> {
+    let unread = json!({
+        "type": "assistant", "uuid": "odd", "version": "2.1.330",
+        "message": { "id": "msg_odd", "usage": "many" }
+    });
+    vec![
+        transcript_line("msg_1", "2026-12-03T10:00:00Z", 10),
+        transcript_line("msg_2", "2026-12-03T10:03:00Z", 20),
+        format!("{unread}\n"),
+    ]
+}
+
+fn usage_report(sandbox: &Sandbox, args: &[&str]) -> Value {
+    let all = [&["usage", "--profile", "dev"][..], args].concat();
+    let out = sandbox.run(&all);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    serde_json::from_slice(&out.stdout).expect("the usage report is JSON")
+}
+
+#[tokio::test]
+async fn the_usage_report_reads_the_file_without_a_daemon() {
+    let sandbox = Sandbox::new();
+    write_transcript(&sandbox, "sess-1", &two_responses());
+    record_transcripts(&sandbox, 2).await;
+
+    let report = usage_report(&sandbox, &["--by", "model"]);
+
+    let group = &report["groups"][0];
+    assert_eq!(group["key"], "claude-opus-4-5", "{report}");
+    assert_eq!(group["responses"], 2, "{report}");
+    let tokens = &group["tokens"];
+    assert_eq!(tokens["output"]["sum"], 30, "{report}");
+    assert_eq!(tokens["cache_read"]["sum"], 2000, "{report}");
+    assert_eq!(tokens["reasoning"]["sum"], Value::Null, "{report}");
+    assert_eq!(tokens["reasoning"]["unknown_responses"], 2, "{report}");
+    assert_eq!(group["active_ms"], 180_000, "{report}");
+    let unread = json!([
+        { "agent": "claude-code", "client_version": "2.1.330", "lines": 1 }
+    ]);
+    assert_eq!(report["unread"], unread, "{report}");
+    let by_day = usage_report(&sandbox, &[]);
+    assert_eq!(by_day["groups"][0]["responses"], 2, "{by_day}");
+    let last_hour = usage_report(&sandbox, &["--since", "1h"]);
+    assert_eq!(last_hour["total"]["responses"], 0, "{last_hour}");
+}
+
+#[tokio::test]
+async fn usage_travels_to_another_profile() {
+    let sandbox = Sandbox::new();
+    write_transcript(&sandbox, "sess-1", &two_responses());
+    record_transcripts(&sandbox, 2).await;
+    let file = sandbox.home.join("usage-export.db");
+    let file_arg = file.to_str().unwrap();
+    let out = sandbox.run(&["usage", "export", file_arg, "--profile", "dev"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    #[cfg(unix)]
+    assert_eq!(mode_of(&file), 0o600);
+
+    let other = Sandbox::new();
+    let out = other.run(&["usage", "import", file_arg, "--profile", "dev"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+
+    for by in ["model", "machine", "day"] {
+        let here = usage_report(&sandbox, &["--by", by]);
+        let there = usage_report(&other, &["--by", by]);
+        assert_eq!(here, there, "by {by}");
+    }
+}
+
+#[tokio::test]
+async fn importing_usage_twice_adds_nothing() {
+    let sandbox = Sandbox::new();
+    write_transcript(&sandbox, "sess-1", &two_responses());
+    record_transcripts(&sandbox, 2).await;
+    let file = sandbox.home.join("usage-export.db");
+    let file_arg = file.to_str().unwrap();
+    let out = sandbox.run(&["usage", "export", file_arg, "--profile", "dev"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let other = Sandbox::new();
+    let import = || {
+        let out =
+            other.run(&["usage", "import", file_arg, "--profile", "dev"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+        serde_json::from_slice::<Value>(&out.stdout).expect("JSON")
+    };
+
+    let first = import();
+    let before = usage_report(&other, &["--by", "session"]);
+    let second = import();
+
+    let added =
+        |said: &Value| (said["responses"].clone(), said["unread"].clone());
+    assert_eq!(added(&first), (json!(2), json!(1)));
+    assert_eq!(added(&second), (json!(0), json!(0)), "nothing is added again");
+    assert_eq!(usage_report(&other, &["--by", "session"]), before);
+}
+
+/// `clawg backup` of the sandbox: the snapshot it printed and the copy of
+/// the usage record it named on stderr.
+fn backup_with_usage(sandbox: &Sandbox) -> (PathBuf, PathBuf) {
+    let out = sandbox.run(&["backup", "--profile", "dev"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let snapshot = PathBuf::from(stdout_of(&out).trim());
+    let copy = stderr_of(&out)
+        .lines()
+        .map(PathBuf::from)
+        .find(|line| line.is_file())
+        .unwrap_or_else(|| panic!("no usage copy: {}", stderr_of(&out)));
+    (snapshot, copy)
+}
+
+#[tokio::test]
+async fn a_backup_holds_the_usage_record() {
+    let sandbox = Sandbox::new();
+    write_transcript(&sandbox, "sess-1", &two_responses());
+    record_transcripts(&sandbox, 2).await;
+
+    let (snapshot, copy) = backup_with_usage(&sandbox);
+
+    assert_eq!(copy.parent(), snapshot.parent(), "beside the snapshot");
+    let name = copy.file_name().unwrap().to_string_lossy().into_owned();
+    let stamp = snapshot.file_name().unwrap().to_string_lossy();
+    let named = stamp.strip_prefix("memory-").map(|r| format!("usage-{r}"));
+    assert_eq!(Some(name), named);
+    let held = UsageDb::open_read_only(&copy).expect("a usage copy");
+    assert_eq!(held.responses_since(0).expect("responses").len(), 2);
+}
+
+#[tokio::test]
+async fn a_usage_record_of_a_newer_clawg_does_not_stop_a_backup() {
+    let sandbox = Sandbox::new();
+    write_transcript(&sandbox, "sess-1", &two_responses());
+    record_transcripts(&sandbox, 2).await;
+    let record = sandbox.data_dir().join(USAGE_FILE);
+    let conn = rusqlite::Connection::open(&record).unwrap();
+    conn.pragma_update(None, "user_version", 99).unwrap();
+    drop(conn);
+
+    let out = sandbox.run(&["backup", "--profile", "dev"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert!(PathBuf::from(stdout_of(&out).trim()).is_file());
+    assert!(stderr_of(&out).contains("usage"), "{}", stderr_of(&out));
+}
+
+#[tokio::test]
+async fn a_restore_leaves_the_usage_record() {
+    let sandbox = Sandbox::new();
+    let mut lines = two_responses();
+    write_transcript(&sandbox, "sess-1", &lines);
+    record_transcripts(&sandbox, 2).await;
+    let (snapshot, _) = backup_with_usage(&sandbox);
+    lines.push(transcript_line("msg_3", "2026-12-03T10:04:00Z", 5));
+    write_transcript(&sandbox, "sess-1", &lines);
+    record_transcripts(&sandbox, 3).await;
+    let record = sandbox.data_dir().join(USAGE_FILE);
+    let before = std::fs::read(&record).expect("usage.db");
+
+    let snapshot = snapshot.to_str().unwrap();
+    let restore = sandbox.run(&["restore", snapshot, "--profile", "dev"]);
+
+    assert_eq!(restore.status.code(), Some(0), "{}", stderr_of(&restore));
+    assert_eq!(std::fs::read(&record).expect("usage.db"), before);
+    assert_eq!(usage_report(&sandbox, &[])["total"]["responses"], 3);
+}
+
+#[tokio::test]
+async fn a_usage_snapshot_is_imported() {
+    let sandbox = Sandbox::new();
+    write_transcript(&sandbox, "sess-1", &two_responses());
+    record_transcripts(&sandbox, 2).await;
+    let (_, copy) = backup_with_usage(&sandbox);
+    let other = Sandbox::new();
+    let line = transcript_line("msg_other", "2026-12-04T09:00:00Z", 7);
+    write_transcript(&other, "sess-9", &[line.replace("sess-1", "sess-9")]);
+    record_transcripts(&other, 1).await;
+
+    let copy = copy.to_str().unwrap();
+    let out = other.run(&["usage", "import", copy, "--profile", "dev"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let said: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    assert_eq!(said["responses"], 2, "{said}");
+    let report = usage_report(&other, &["--by", "machine"]);
+    assert_eq!(report["total"]["responses"], 3, "{report}");
+    let machines = report["groups"].as_array().map(Vec::len);
+    assert_eq!(machines, Some(2), "each machine keeps its id: {report}");
+}
+
+#[tokio::test]
+async fn doctor_warns_of_unread_responses() {
+    let sandbox = Sandbox::new();
+    let odd = json!({
+        "type": "assistant", "uuid": "odd", "version": "9.9.9",
+        "timestamp": "2026-12-03T10:00:00Z",
+        "message": { "id": "msg_odd", "model": "claude-opus-4-5", "usage": [] }
+    });
+    let lines = vec![
+        transcript_line("msg_1", "2026-12-03T10:00:00Z", 10),
+        format!("{odd}\n"),
+    ];
+    write_transcript(&sandbox, "sess-1", &lines);
+    record_transcripts(&sandbox, 1).await;
+
+    let (output, report) = doctor(&sandbox);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let found = findings(&report, "usage_record");
+    assert_eq!(found, [("warn", "unread_responses")], "{report}");
+    let checks = report["checks"].as_array().unwrap();
+    let check = checks.iter().find(|f| f["check_id"] == "usage_record");
+    let check = check.expect("the usage check");
+    assert!(check["message"].as_str().unwrap().contains("9.9.9"), "{check}");
 }
 
 // ── Sessions ────────────────────────────────────────────────────────────────
