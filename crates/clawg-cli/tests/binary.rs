@@ -1139,6 +1139,23 @@ async fn a_backup_holds_the_usage_record() {
 }
 
 #[tokio::test]
+async fn a_usage_record_of_a_newer_clawg_does_not_stop_a_backup() {
+    let sandbox = Sandbox::new();
+    write_transcript(&sandbox, "sess-1", &two_responses());
+    record_transcripts(&sandbox, 2).await;
+    let record = sandbox.data_dir().join(USAGE_FILE);
+    let conn = rusqlite::Connection::open(&record).unwrap();
+    conn.pragma_update(None, "user_version", 99).unwrap();
+    drop(conn);
+
+    let out = sandbox.run(&["backup", "--profile", "dev"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert!(PathBuf::from(stdout_of(&out).trim()).is_file());
+    assert!(stderr_of(&out).contains("usage"), "{}", stderr_of(&out));
+}
+
+#[tokio::test]
 async fn a_restore_leaves_the_usage_record() {
     let sandbox = Sandbox::new();
     let mut lines = two_responses();

@@ -45,6 +45,7 @@ use clawg_cli::usage;
 use clawg_cli::user_path;
 use clawg_core::memory::embedder::keep_one_malloc_arena;
 use clawg_core::paths::data_dir;
+use clawg_core::usage::store::UsageError;
 
 /// Exit code for "the command ran and failed", as opposed to clap's `2` for
 /// "the command was never valid".
@@ -168,6 +169,11 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
             match backup::copy_usage(&base_dir, &snapshot) {
                 Ok(Some(copy)) => eprintln!("{}", copy.display()),
                 Ok(None) => {}
+                // A record of a newer clawg is left as it is: going back
+                // to this version must not stop its backups.
+                Err(e @ UsageError::Newer(_)) => {
+                    eprintln!("{}", backup::not_copied(lang, &e));
+                }
                 Err(e) => {
                     let said = backup::not_copied(lang, &e);
                     return Err(CliError::Failed(said));
