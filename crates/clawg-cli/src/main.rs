@@ -161,7 +161,18 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
 
         Command::Backup { profile } => {
             let base_dir = data_dir(profile.resolve()?)?;
-            println!("{}", backup::command(&base_dir).await?.display());
+            let snapshot = backup::command(&base_dir).await?;
+            println!("{}", snapshot.display());
+            // Stdout stays the snapshot's path alone, as scripts read it.
+            let lang = language(&base_dir);
+            match backup::copy_usage(&base_dir, &snapshot) {
+                Ok(Some(copy)) => eprintln!("{}", copy.display()),
+                Ok(None) => {}
+                Err(e) => {
+                    let said = backup::not_copied(lang, &e);
+                    return Err(CliError::Failed(said));
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
 

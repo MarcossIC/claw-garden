@@ -373,6 +373,88 @@ pub fn spill(lang: Lang, pending: Option<&Path>, rejected: Option<(&Path, usize)
     found
 }
 
+/// What `doctor` found of the usage record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsageState {
+    /// No `usage.db`: the daemon never kept one, or `CLAWG_METRICS=off`.
+    Missing,
+    /// It could not be read, and why.
+    Unreadable(String),
+    /// The response lines the last pass could not read, by client version.
+    Read(Vec<UsageUnread>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageUnread {
+    pub agent: String,
+    pub client_version: String,
+    pub lines: u64,
+}
+
+/// Whether the last pass over the transcripts read every response: a line
+/// it could not make out means the client writes them in a way this clawg
+/// does not know, and its usage is missing from the record.
+pub fn usage_record(lang: Lang, state: &UsageState) -> Vec<Finding> {
+    match state {
+        UsageState::Missing => Vec::new(),
+        UsageState::Unreadable(error) => vec![usage_unreadable(lang, error)],
+        UsageState::Read(unread) if unread.is_empty() => {
+            let message = match lang {
+                Lang::En => "the last pass read every response line",
+                Lang::Es => {
+                    "la última pasada leyó todas las líneas de respuesta"
+                }
+            };
+            vec![Finding::ok(USAGE_CHECK, message)]
+        }
+        UsageState::Read(unread) => vec![usage_unread(lang, unread)],
+    }
+}
+
+const USAGE_CHECK: &str = "usage_record";
+
+fn usage_unreadable(lang: Lang, error: &str) -> Finding {
+    let message = match lang {
+        Lang::En => format!("usage.db could not be read: {error}"),
+        Lang::Es => format!("no se pudo leer usage.db: {error}"),
+    };
+    Finding::new(USAGE_CHECK, Severity::Warn, "unreadable", message)
+        .evidence(json!({ "error": error }))
+}
+
+fn usage_unread(lang: Lang, unread: &[UsageUnread]) -> Finding {
+    let versions: Vec<&str> =
+        unread.iter().map(|u| u.client_version.as_str()).collect();
+    let (lines, shown) =
+        (unread.iter().map(|u| u.lines).sum::<u64>(), versions.join(", "));
+    let message = match lang {
+        Lang::En => format!(
+            "the last pass could not read {lines} response lines, written \
+             by client version {shown}: their usage is missing from the \
+             record until a clawg that reads them"
+        ),
+        Lang::Es => format!(
+            "la última pasada no pudo leer {lines} líneas de respuesta, \
+             escritas por la versión {shown} del cliente: su uso falta en \
+             el registro hasta un clawg que las lea"
+        ),
+    };
+    let evidence: Vec<_> = unread
+        .iter()
+        .map(|u| {
+            json!({
+                "agent": u.agent,
+                "client_version": u.client_version,
+                "lines": u.lines,
+            })
+        })
+        .collect();
+    let reason = "unread_responses";
+    Finding::new(USAGE_CHECK, Severity::Warn, reason, message)
+        .evidence(json!({ "unread": evidence }))
+        .step("clawg update --check")
+}
+
 /// `error` is why `sharing.json` could not be used, as the user is shown it.
 pub fn sharing(lang: Lang, error: Option<&str>, profile: Profile) -> Vec<Finding> {
     match error {
@@ -2348,5 +2430,28 @@ mod tests {
         for quiet in [complete, other_profile, "not json".to_string(), "{}".to_string()] {
             assert_eq!(stop_hook(L, &[settings("s.json", false, quiet.clone())], P), [], "{quiet}");
         }
+    }
+
+    #[test]
+    fn usage_record_warns_of_unread_responses_with_their_version() {
+        let unread = vec![UsageUnread {
+            agent: "claude-code".into(),
+            client_version: "9.0.0".into(),
+            lines: 3,
+        }];
+
+        let found = usage_record(Lang::En, &UsageState::Read(unread));
+
+        assert_eq!(found.len(), 1);
+        let said = (found[0].severity, found[0].reason_code);
+        assert_eq!(said, (Severity::Warn, "unread_responses"));
+        assert!(found[0].message.contains("9.0.0"), "{}", found[0].message);
+        assert_eq!(found[0].evidence["unread"][0]["lines"], 3);
+        let none = usage_record(Lang::En, &UsageState::Read(Vec::new()));
+        assert_eq!(none[0].severity, Severity::Ok);
+        assert!(usage_record(Lang::En, &UsageState::Missing).is_empty());
+        let broken = UsageState::Unreadable("dañado".into());
+        let said = usage_record(Lang::Es, &broken);
+        assert_eq!(said[0].reason_code, "unreadable");
     }
 }

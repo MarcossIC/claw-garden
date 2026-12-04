@@ -182,6 +182,7 @@ pub fn run(profile: Profile) -> Result<Report, DoctorError> {
     let sharing_error = sharing::load(&data_dir).err().map(|e| e.to_string());
     found.extend(checks::sharing(lang, sharing_error.as_deref(), profile));
     found.extend(checks::preferences(lang, &state, &preferences_path));
+    found.extend(checks::usage_record(lang, &usage_state(&data_dir)));
     found.extend(protocol_block(language, profile));
     if let Some(facts) = &inspection.facts {
         let daemon_running = owner.as_ref().is_some_and(|o| o.holder == StoreHolder::Daemon);
@@ -234,6 +235,30 @@ pub fn run(profile: Profile) -> Result<Report, DoctorError> {
         checks: found,
         summary,
     })
+}
+
+/// The unread response lines of the last pass, read without changing
+/// `usage.db`.
+fn usage_state(data_dir: &Path) -> checks::UsageState {
+    use clawg_core::usage::store::{UsageDb, USAGE_FILE};
+    let path = data_dir.join(USAGE_FILE);
+    if !path.is_file() {
+        return checks::UsageState::Missing;
+    }
+    let unread = UsageDb::open_read_only(&path).and_then(|db| db.unread(true));
+    let counted = |u: clawg_core::usage::store::UnreadCount| {
+        checks::UsageUnread {
+            agent: u.agent,
+            client_version: u.client_version,
+            lines: u.lines,
+        }
+    };
+    match unread {
+        Ok(unread) => {
+            checks::UsageState::Read(unread.into_iter().map(counted).collect())
+        }
+        Err(e) => checks::UsageState::Unreadable(e.to_string()),
+    }
 }
 
 #[cfg(unix)]
