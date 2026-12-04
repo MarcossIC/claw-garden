@@ -962,6 +962,69 @@ async fn a_review_is_in_the_usage_record() {
     assert_eq!(row.machine_id, db.machine_id());
 }
 
+/// Runs a daemon over the sandbox's transcripts until its record holds
+/// `responses` responses, then stops it.
+async fn record_transcripts(sandbox: &Sandbox, responses: usize) {
+    let daemon = sandbox.serve().await;
+    let path = sandbox.data_dir().join(USAGE_FILE);
+    let deadline = Instant::now() + REPLY_BUDGET;
+    loop {
+        let db = UsageDb::open_read_only(&path).ok();
+        let kept = db.and_then(|db| db.responses_since(0).ok());
+        if kept.is_some_and(|rows| rows.len() >= responses) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the record did not fill");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop(sandbox, &daemon).await;
+}
+
+/// Two responses three minutes apart and a line no reader makes out.
+fn two_responses() -> Vec<String> {
+    let unread = json!({
+        "type": "assistant", "uuid": "odd", "version": "2.1.330",
+        "message": { "id": "msg_odd", "usage": "many" }
+    });
+    vec![
+        transcript_line("msg_1", "2026-12-03T10:00:00Z", 10),
+        transcript_line("msg_2", "2026-12-03T10:03:00Z", 20),
+        format!("{unread}\n"),
+    ]
+}
+
+fn usage_report(sandbox: &Sandbox, args: &[&str]) -> Value {
+    let all = [&["usage", "--profile", "dev"][..], args].concat();
+    let out = sandbox.run(&all);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    serde_json::from_slice(&out.stdout).expect("the usage report is JSON")
+}
+
+#[tokio::test]
+async fn the_usage_report_reads_the_file_without_a_daemon() {
+    let sandbox = Sandbox::new();
+    write_transcript(&sandbox, "sess-1", &two_responses());
+    record_transcripts(&sandbox, 2).await;
+
+    let report = usage_report(&sandbox, &["--by", "model"]);
+
+    let group = &report["groups"][0];
+    assert_eq!(group["key"], "claude-opus-4-5", "{report}");
+    assert_eq!(group["responses"], 2, "{report}");
+    let tokens = &group["tokens"];
+    assert_eq!(tokens["output"]["sum"], 30, "{report}");
+    assert_eq!(tokens["cache_read"]["sum"], 2000, "{report}");
+    assert_eq!(tokens["reasoning"]["sum"], Value::Null, "{report}");
+    assert_eq!(tokens["reasoning"]["unknown_responses"], 2, "{report}");
+    assert_eq!(group["active_ms"], 180_000, "{report}");
+    let unread = json!([
+        { "agent": "claude-code", "client_version": "2.1.330", "lines": 1 }
+    ]);
+    assert_eq!(report["unread"], unread, "{report}");
+    let by_day = usage_report(&sandbox, &[]);
+    assert_eq!(by_day["groups"][0]["responses"], 2, "{by_day}");
+}
+
 // ── Sessions ────────────────────────────────────────────────────────────────
 
 const SMOKE_HOOK: [&str; 4] = ["--agent", "smoke", "--profile", "dev"];

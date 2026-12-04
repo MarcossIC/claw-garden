@@ -6,6 +6,7 @@
 
 pub mod claude_code;
 pub mod projects;
+pub mod report;
 pub mod store;
 
 /// The agent the transcripts of Claude Code are recorded under.

@@ -40,6 +40,7 @@ use clawg_cli::status;
 use clawg_cli::stop;
 use clawg_cli::undelete;
 use clawg_cli::update;
+use clawg_cli::usage;
 use clawg_cli::user_path;
 use clawg_core::memory::embedder::keep_one_malloc_arena;
 use clawg_core::paths::data_dir;
@@ -270,6 +271,16 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
         Command::Metrics { action } => {
             let base_dir = data_dir(action.profile().resolve()?)?;
             println!("{}", metrics::command(language(&base_dir), &base_dir, &action, now_ms() as i64)?);
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Usage { by, since, profile } => {
+            let base_dir = data_dir(profile.resolve()?)?;
+            let lang = language(&base_dir);
+            let now = now_ms() as i64;
+            let printed =
+                usage::usage_report(lang, &base_dir, by, since, now);
+            println!("{}", printed.map_err(CliError::Failed)?);
             Ok(ExitCode::SUCCESS)
         }
 

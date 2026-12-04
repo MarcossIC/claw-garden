@@ -268,6 +268,20 @@ pub enum Command {
         #[command(subcommand)]
         action: MetricsAction,
     },
+    /// Read the usage record kept in `<data>/usage.db`: the responses of
+    /// each model, their tokens by kind, the active time and the calls of
+    /// clawg's tools, summed by `--by`, as JSON. Read-only; works with the
+    /// daemon running or stopped.
+    Usage {
+        #[arg(long, value_enum, default_value_t = UsageBy::Day)]
+        by: UsageBy,
+        /// Only what happened since then, in days (`30d`) or hours (`12h`);
+        /// everything when left out.
+        #[arg(long, value_name = "AGE", value_parser = parse_since)]
+        since: Option<std::time::Duration>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Browse what the daemon has stored. Read-only; needs a running daemon.
     Memories {
         #[command(subcommand)]
@@ -764,6 +778,24 @@ impl MetricsAction {
             MetricsAction::Report { profile, .. } | MetricsAction::Sessions { profile, .. } => profile,
         }
     }
+}
+
+/// What `clawg usage` groups by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum UsageBy {
+    /// The local date.
+    Day,
+    /// The hour of the local day, 00 to 23, across every day.
+    Hour,
+    /// The day of the week, across every week.
+    Weekday,
+    Model,
+    Agent,
+    /// The project's id; `clawg projects list` names each.
+    Project,
+    /// The random id each record gives the machine it was written on.
+    Machine,
+    Session,
 }
 
 /// What `clawg metrics sessions` groups by.
@@ -1935,6 +1967,24 @@ mod tests {
         assert_eq!(review_of(&["--instructions", "r.md"]).allow, ["git diff", "git log", "git show"]);
         let opts = review_of(&["--instructions", "r.md", "--allow", "git diff", "--allow", "cargo test -p clawg-core"]);
         assert_eq!(opts.allow, ["git diff", "cargo test -p clawg-core"], "given ones replace the default");
+    }
+
+    #[test]
+    fn usage_takes_a_grouping_and_an_age() {
+        let Command::Usage { by, since, .. } =
+            parse(&["clawg", "usage"]).command
+        else {
+            panic!("usage")
+        };
+        assert_eq!((by, since), (UsageBy::Day, None));
+        let args = ["clawg", "usage", "--by", "model", "--since", "7d"];
+        let Command::Usage { by, since, .. } = parse(&args).command else {
+            panic!("usage")
+        };
+        let week = std::time::Duration::from_secs(7 * 86_400);
+        assert_eq!((by, since), (UsageBy::Model, Some(week)));
+        let refused = ["clawg", "usage", "--by", "version"];
+        assert!(Cli::try_parse_from(refused).is_err());
     }
 
     #[test]
