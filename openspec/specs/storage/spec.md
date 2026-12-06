@@ -31,7 +31,7 @@ Fuente de verdad del comportamiento actual del almacenamiento: el outbox donde q
 - [store-boundary](../../changes/archive/2026-11-12-store-boundary/proposal.md), archivado el 2026-11-12, que sale en 0.84.0 (SB1, SB2, SB4, SB5, SB6, SB7 y SB9, en «El límite del almacenamiento»: la conexión de SQLite es del núcleo, los errores de almacenamiento son un `StorageError` opaco con una sola traducción, `MemoryRuntime::close` dice si cerró y la superficie pública de `memory` es la que usan los otros crates). Sus R1 a R10 son SB1 a SB10 acá y en las demás specs, para no chocar con los ids de cada una. SB3 (las carpetas de un proyecto) está en [`specs/project`](../project/spec.md); SB8 está en [`specs/portability`](../portability/spec.md) (los imports en curso) y en [`specs/sharing`](../sharing/spec.md) (`sharing.json`). SB10, que un cliente no ve ningún cambio, es de conservación y no se consolida.
 - [save-pairs](../../changes/archive/2026-11-17-save-pairs/proposal.md), archivado el 2026-11-17, que sale en 0.88.0 (sólo «Un replay retoma donde quedó»: las piezas anotadas siembran los saves con que ya se emparejaron). El resto está en [`specs/disputes`](../disputes/spec.md) y [`specs/pieces`](../pieces/spec.md).
 - [domain-types](../../changes/archive/2026-11-20-domain-types/proposal.md), archivado el 2026-11-20, que sale en 0.90.0: el tipo y el estado de una fila se leen como `Stored<T>`, con `Other(texto)` para un nombre que este código no conoce, y los literales que el SQL compara son nombres conocidos. Sus R1, R3, R4 y R6 se numeran DT1, DT3, DT4 y DT6 aquí, al final de este archivo, para no chocar con los ids de cada spec. Su R2 y su R5 (la búsqueda, el listado y los filtros de la API) se numeran DT2 y DT5 en [`specs/retrieval`](../retrieval/spec.md), y usan las definiciones de «Nombre conocido» y «Nombre desconocido» de este archivo. Qué decide cada tipo con un nombre desconocido está en [DT4](#dt4-las-decisiones-se-toman-sobre-el-enum).
-- [store-compaction](../../changes/archive/2026-12-06-store-compaction/plan.md), «Compactación» (SC1 a SC4).
+- [store-compaction](../../changes/archive/2026-12-06-store-compaction/plan.md), «Compactación» (SC1 a SC6).
 
 ## Definiciones
 
@@ -1025,15 +1025,43 @@ Las filas vivas de un bloque MUST moverse en una sola transacción (`move_chunk`
 
 ### SC3. El mantenimiento compacta todos los días
 
-La pasada de mantenimiento (`run_maintenance_once_at`, `crates/clawg-core/src/memory/upkeep/maintenance.rs`) MUST compactar las dos tablas, un bloque por llamada a la conexión, para que un save, una búsqueda o un hook esperen a lo sumo un bloque. Después MUST correr `optimize` sobre `project_doc_fts`, que lo deja en un solo segmento. Un error MUST registrarse y cortar sólo la tabla donde pasó; los bloques ya movidos quedan movidos. El evento `maintenance` lleva `moved_chunks` y `moved_rows` ([`specs/metrics`](../metrics/spec.md)). Las páginas que libera quedan en la lista libre de SQLite, que las escrituras siguientes reutilizan: el archivo deja de crecer por los huecos, pero no se achica.
+La pasada de mantenimiento (`run_maintenance_once_at`, `crates/clawg-core/src/memory/upkeep/maintenance.rs`) MUST compactar las dos tablas, un bloque por llamada a la conexión, para que un save, una búsqueda o un hook esperen a lo sumo un bloque. Después MUST correr `optimize` sobre `project_doc_fts`, que lo deja en un solo segmento. Un error MUST registrarse y cortar sólo la tabla donde pasó; los bloques ya movidos quedan movidos. El evento `maintenance` lleva `moved_chunks` y `moved_rows` ([`specs/metrics`](../metrics/spec.md)). Las páginas que libera vuelven al disco en la misma pasada (SC6).
 
 **Tests:** `a_pass_compacts_the_vector_tables`, `a_pass_merges_the_docs_text_index` y `a_maintenance_pass_is_an_event_with_what_it_did` (`maintenance.rs`).
 
 ### SC4. `clawg compact`
 
-`clawg compact [--profile P]` (`crates/clawg-cli/src/compact.rs`, `compact` en `compaction.rs`) MUST, con el daemon detenido y la base al día, igual que `clawg purge` (`open_to_rewrite`, `crates/clawg-core/src/memory/upkeep/secrets.rs`): compactar las dos tablas, correr `optimize` sobre `project_doc_fts` y `memory_fts`, y terminar con `VACUUM` y un checkpoint que vacía el WAL (`leave_no_old_copy`). Imprime cuántas filas movió de cuántos bloques, o que ninguno tenía huecos suficientes, y el tamaño de `memory.db` antes y después. Con el daemon corriendo MUST rechazarse sin escribir la base y decir que se lo pare con `clawg stop`. No escribe un snapshot antes: ningún contenido cambia, cada paso es atómico, y un snapshot sumaría una copia del tamaño de la base.
+No hace falta correrlo: SC5 y SC6 devuelven el espacio solos. Queda como herramienta para hacerlo todo de una vez con el daemon detenido. `clawg compact [--profile P]` (`crates/clawg-cli/src/compact.rs`, `compact` en `compaction.rs`) MUST, con el daemon detenido y la base al día, igual que `clawg purge` (`open_to_rewrite`, `crates/clawg-core/src/memory/upkeep/secrets.rs`): compactar las dos tablas, correr `optimize` sobre `project_doc_fts` y `memory_fts`, y terminar con `VACUUM` y un checkpoint que vacía el WAL (`leave_no_old_copy`). Imprime cuántas filas movió de cuántos bloques, o que ninguno tenía huecos suficientes, y el tamaño de `memory.db` antes y después. Con el daemon corriendo MUST rechazarse sin escribir la base y decir que se lo pare con `clawg stop`. No escribe un snapshot antes: ningún contenido cambia, cada paso es atómico, y un snapshot sumaría una copia del tamaño de la base.
 
 **Tests:** `compact_gives_the_holes_back_to_the_disk` (`compaction.rs`), `the_report_names_what_moved_and_both_sizes` y `the_report_says_when_nothing_moved` (`compact.rs`), `compact_refuses_while_the_daemon_runs` y `compact_on_a_compact_store_moves_nothing` (`crates/clawg-cli/tests/binary.rs`).
+
+### SC5. La base devuelve sus páginas libres sola
+
+`MemoryStore::open` (`crates/clawg-core/src/memory/store/db.rs`) MUST dejar `memory.db` en `auto_vacuum = INCREMENTAL`. Lo decide `vacuum_on_open` con el plan de esquema y el modo que lee:
+
+- Una base nueva (`SchemaPlan::Fresh`) MUST fijar el modo antes de `journal_mode = WAL`, porque después de WAL ya no toma efecto. No reescribe nada y no escribe ningún snapshot.
+- Una base existente en `NONE` MUST reescribirse una vez con `VACUUM`, después de sus migraciones y de su `pre-migration` si las había, y vaciar el WAL (`convert_to_incremental`). Una reescritura que falla MUST NOT impedir que la base abra: se registra, el modo queda como estaba y el próximo arranque lo intenta de nuevo.
+- Una base ya en `INCREMENTAL` o `FULL` MUST NOT reescribirse.
+
+Los snapshots (`VACUUM INTO`) conservan el modo, y cualquier SQLite lo lee, así que un clawg anterior abre la base como siempre.
+
+#### Escenario: alguien que empieza de cero
+- GIVEN una carpeta sin `memory.db`
+- WHEN se abre el store
+- THEN la base queda en `INCREMENTAL` y en WAL, y `backups/` no tiene ningún snapshot
+
+#### Escenario: una base de una versión anterior
+- GIVEN una base en V31 con memorias y vectores
+- WHEN se abre
+- THEN se migra con su `pre-migration`, queda en `INCREMENTAL` y conserva cada memoria y cada vector
+
+**Tests:** `what_an_open_does_with_the_vacuum_mode`, `a_new_store_is_born_returning_its_free_pages`, `an_older_store_migrates_and_then_converts`, `an_empty_store_converts_without_a_snapshot` y `a_conversion_that_fails_leaves_the_store_as_it_was` (`db.rs`).
+
+### SC6. El mantenimiento devuelve las páginas libres
+
+En una base `INCREMENTAL`, la pasada de mantenimiento MUST, después de compactar (SC3), correr `PRAGMA incremental_vacuum` de a 2048 páginas por llamada a la conexión, hasta que la lista libre quede vacía. El evento `maintenance` lleva `returned_pages`, lo que se achicó el archivo ([`specs/metrics`](../metrics/spec.md)). Una base en otro modo MUST quedar para su próxima apertura (SC5). Un error MUST registrarse y cortar sólo este paso: las páginas quedan libres adentro del archivo, donde las escrituras las reutilizan.
+
+**Tests:** `a_pass_gives_the_free_pages_back_to_the_disk` (`maintenance.rs`).
 
 ## Mensajes y actualización
 
