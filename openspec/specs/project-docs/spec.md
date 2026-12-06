@@ -16,6 +16,7 @@ Fuente de verdad del comportamiento actual del índice de la documentación y el
 - [bridge-project-identity](../../changes/archive/2026-11-07-bridge-project-identity/proposal.md), archivado el 2026-11-07, que salió en 0.78.0 (se acepta sola una carpeta que el cliente MCP tiene abierta, y no sólo la raíz del puente, en «Qué raíces se leen», «El puente acepta su raíz sola sólo si es un proyecto» y la herramienta `search_project`; la frase del 403). Las carpetas abiertas están en [`specs/mcp`](../mcp/spec.md), BI3 y BI9.
 - [retire-legacy-kinds](../../changes/archive/2026-11-07-retire-legacy-kinds/proposal.md), archivado el 2026-11-07, que sale en 0.79.0 (sólo lo que decía de las tablas que V32 retira; no hay requisito nuevo).
 - [docs-index-status](../../changes/archive/2026-11-12-docs-index-status/proposal.md), archivado el 2026-11-12, que sale en 0.83.0 (ST1, ST2, ST4 y ST6: el índice guarda en memoria el refresco que corre y el último que terminó, contados en archivos, y el daemon escribe una línea de log cuando el refresco conoce su plan, en «Refresco incremental», después de «IC2. La línea del daemon»). Lo que `/health` y `clawg status` muestran de ese estado está en [`specs/daemon-access`](../daemon-access/spec.md), ST3 y ST5. Son IS1 a IS6 en la spec de ese cambio y ST1 a ST6 acá, para no chocar con los ids de docs-index-speed, que ya usa IS en esta spec.
+- [docs-index-footprint](../../changes/docs-index-footprint/plan.md), en curso (el índice léxico sin copia del texto, V33, y los bloques de 128 vectores, V34, en la definición del índice y en «Datos de la versión anterior»). Cómo se compactan bloques de cualquier tamaño está en [`specs/storage`](../storage/spec.md), SC1 y SC2.
 
 ## Definiciones
 
@@ -33,7 +34,7 @@ Fuente de verdad del comportamiento actual del índice de la documentación y el
 - **Huella de un doc:** el sha256 de sus bytes en el disco y el id del modelo que embebió sus pasajes (`Fingerprint`, `crates/clawg-core/src/memory/project_docs/mod.rs:173`).
 - **Refresco:** la pasada que deja el índice de un proyecto igual a sus docs en el disco (`refresh`, `mod.rs:488`).
 
-El índice vive en cuatro tablas propias (`project_doc_file`, `project_doc_chunk`, `project_doc_vectors`, `project_doc_fts`; `crates/clawg-core/migrations/V12__project_docs.sql`). `project_doc_vectors` es un `vec0` de 384 dimensiones con `project_id` como partition key, así que el filtro por proyecto se aplica dentro del KNN; `project_doc_fts` guarda su propio texto. Ninguna sentencia del índice nombra una tabla de memorias, y no hay access tracker, tiers ni decaimiento: un doc no "se usa", está en el disco.
+El índice vive en cuatro tablas propias (`project_doc_file`, `project_doc_chunk`, `project_doc_vectors`, `project_doc_fts`; `crates/clawg-core/migrations/V12__project_docs.sql`). `project_doc_vectors` es un `vec0` de 384 dimensiones con `project_id` como partition key, así que el filtro por proyecto se aplica dentro del KNN, en bloques de 128 vectores (`chunk_size`, `crates/clawg-core/migrations/V34__docs_vector_chunk_size.sql`): sqlite-vec reserva cada bloque entero al crearlo, y con el tamaño por defecto de 1.024 una raíz de un solo archivo ocupaba 1,5 MB. `project_doc_fts` es un FTS5 sin contenido (`content=''`, `crates/clawg-core/migrations/V33__docs_text_index_without_content.sql`): guarda los tokens del texto indexado, los tamaños que lee BM25 y, con `contentless_unindexed`, el `project_id` que filtra la búsqueda, pero no el texto, que sale de `project_doc_chunk`. Con `contentless_delete` acepta el borrado por `rowid` que hacen un reindexado y la purga. Ninguna sentencia del índice nombra una tabla de memorias, y no hay access tracker, tiers ni decaimiento: un doc no "se usa", está en el disco.
 
 ## Qué raíces se leen
 
@@ -649,6 +650,15 @@ La apertura sigue la regla de [`specs/storage`](../storage/spec.md) (snapshot `p
 - THEN las filas son idénticas y las dos raíces están aceptadas
 
 **Tests:** `a_database_from_the_previous_version_opens_with_an_empty_doc_index` y `a_database_from_the_previous_version_keeps_its_projects_indexed` en `crates/clawg-core/src/memory/store/db.rs`, y las filas de V12 y V13 en `published_migration_checksums_are_pinned` (`crates/clawg-core/src/memory/store/migrations.rs`).
+
+Una base migrada hasta V32, con memorias y un índice de docs, MUST abrir con V33 y V34 sin cambiar ninguna fila de `memory`, `project_doc_chunk` ni `project_doc_file`, y sin volver a pasar el modelo ni leer el disco. V33 MUST rehacer `project_doc_fts` sin contenido desde `project_doc_chunk`, con el texto indexado de cada pasaje: ningún valor de `project_doc_fts_content` MUST contener el texto de un pasaje, y cada consulta léxica MUST devolver los mismos pasajes con el mismo `rank` que antes, con el filtro de `project_id`. V34 MUST rehacer `project_doc_vectors` con bloques de 128: cada `rowid` MUST conservar su vector byte a byte y su partición, cada partición MUST tener ⌈vivos / 128⌉ bloques, y cada búsqueda por vector MUST devolver los mismos pasajes a la misma distancia, salvo el orden entre vectores idénticos ([`specs/storage`](../storage/spec.md), SC2). Una base nueva MUST declarar las dos tablas igual que una migrada. Un pasaje reindexado o borrado después MUST dejar de encontrarse por una palabra que sólo él tenía.
+
+#### Escenario
+- GIVEN una base en V32 con una memoria, una raíz de 3 pasajes y otra de 1.100
+- WHEN se abre con la versión actual
+- THEN las filas son idénticas, el índice léxico no guarda el texto, la raíz chica tiene un bloque de 128 y la grande nueve, y cinco consultas léxicas y cinco por vector de cada raíz devuelven lo mismo que antes
+
+**Tests:** `the_docs_index_keeps_every_passage_when_its_text_index_drops_its_copy`, `the_docs_text_index_keeps_no_copy_of_the_text`, `the_docs_text_index_finds_the_same_after_dropping_its_copy`, `every_docs_vector_keeps_its_bytes_and_its_project_through_the_new_chunk_size`, `the_docs_vectors_take_chunks_of_the_new_size`, `the_docs_vectors_find_the_same_with_the_new_chunk_size` y `a_new_store_and_a_migrated_one_build_the_docs_index_alike` en `crates/clawg-core/src/memory/store/db.rs`; `a_reindexed_doc_leaves_no_old_word_in_the_text_index` y `a_secret_in_a_doc_never_reaches_the_index` en `project_docs/mod.rs`; las filas de V33 y V34 en `published_migration_checksums_are_pinned`.
 
 ## Invariantes
 
