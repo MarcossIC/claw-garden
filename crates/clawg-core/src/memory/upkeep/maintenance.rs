@@ -118,6 +118,10 @@ pub(crate) async fn run_maintenance_once_at(store: &MemoryStore, now_ms: Timesta
         );
     }
     merge_docs_text_index(store).await;
+    let returned = give_pages_back(store).await;
+    if returned > 0 {
+        log::info!("maintenance: gave {returned} free pages of memory.db back to the disk");
+    }
 
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     store.metrics().event(
@@ -131,6 +135,7 @@ pub(crate) async fn run_maintenance_once_at(store: &MemoryStore, now_ms: Timesta
             ("classified", classified.into()),
             ("moved_chunks", moved.chunks.into()),
             ("moved_rows", moved.rows.into()),
+            ("returned_pages", returned.into()),
         ],
     );
 
@@ -184,6 +189,44 @@ async fn merge_docs_text_index(store: &MemoryStore) {
     if let Err(e) = merged {
         log::warn!("maintenance: merging the docs text index failed: {e}");
     }
+}
+
+/// Pages [`give_pages_back`] returns to the disk per call, 8 MiB at 4 KiB a
+/// page, so a save or a search waits for one batch at most.
+const PAGES_PER_CALL: i64 = 2048;
+
+/// Gives the free pages of an `auto_vacuum = INCREMENTAL` store back to the
+/// disk, a batch per call, and returns by how many pages the file shrank
+/// (a page of SQLite's own pointer map can go with them). A store in another mode is
+/// left to its next open, which converts it. A failure is logged and ends
+/// the pass: the pages stay free inside the file, where writes reuse them.
+async fn give_pages_back(store: &MemoryStore) -> u64 {
+    let mut returned = 0u64;
+    loop {
+        let batch = store
+            .conn
+            .call(|c| -> rusqlite::Result<i64> {
+                let mode: i64 = c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+                let free: i64 = c.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+                if mode != 2 || free == 0 {
+                    return Ok(0);
+                }
+                let pages = |c: &rusqlite::Connection| c.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0));
+                let before = pages(c)?;
+                c.execute_batch(&format!("PRAGMA incremental_vacuum({PAGES_PER_CALL})"))?;
+                Ok(before - pages(c)?)
+            })
+            .await;
+        match batch {
+            Ok(n) if n > 0 => returned += u64::try_from(n).unwrap_or(0),
+            Ok(_) => break,
+            Err(e) => {
+                log::warn!("maintenance: giving the free pages back to the disk failed: {e}");
+                break;
+            }
+        }
+    }
+    returned
 }
 
 /// Rows [`classify_languages`] reads and writes per transaction, so a save
@@ -775,7 +818,7 @@ mod tests {
         let events = store.metrics().take_events();
         assert_eq!(events.iter().map(|e| e.kind).collect::<Vec<_>>(), [crate::metrics::EventKind::Maintenance]);
         let keys: Vec<&str> = events[0].detail.keys().copied().collect();
-        assert_eq!(keys, ["classified", "dropped_pairs", "moved_chunks", "moved_rows", "ms", "released", "revived", "swept"]);
+        assert_eq!(keys, ["classified", "dropped_pairs", "moved_chunks", "moved_rows", "ms", "released", "returned_pages", "revived", "swept"]);
     }
 
     async fn count(store: &MemoryStore, sql: &'static str) -> i64 {
@@ -813,6 +856,38 @@ mod tests {
         let detail = &events[0].detail;
         use crate::metrics::DetailValue::Number;
         assert_eq!((&detail["moved_chunks"], &detail["moved_rows"]), (&Number(4.0), &Number(2048.0)), "{detail:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pass_gives_the_free_pages_back_to_the_disk() {
+        let dir = crate::test_dir::test_dir();
+        let store = MemoryStore::open(dir.path(), crate::memory::store::store_lock::StoreHolder::Eval).await.unwrap();
+        store
+            .conn
+            .call(|c| -> rusqlite::Result<()> {
+                let tx = c.transaction()?;
+                for id in 1..=4096i64 {
+                    let v: Vec<u8> = (0..384i64).flat_map(|i| ((id * 384 + i) as f32).to_le_bytes()).collect();
+                    tx.execute("INSERT INTO memory_vectors (rowid, embedding) VALUES (?1, ?2)", rusqlite::params![id, v])?;
+                }
+                tx.execute("DELETE FROM memory_vectors WHERE rowid <= 3072 AND rowid % 4 <> 0", [])?;
+                tx.commit()
+            })
+            .await
+            .unwrap();
+        let pages = "SELECT page_count FROM pragma_page_count()";
+        let before = count(&store, pages).await;
+
+        super::run_maintenance_once(&store).await;
+
+        let after = count(&store, pages).await;
+        let free = count(&store, "SELECT freelist_count FROM pragma_freelist_count()").await;
+        let events = store.metrics().take_events();
+        store.conn.clone().close().await.unwrap();
+        assert_eq!(free, 0, "no free page left in the file");
+        assert!(after + 700 < before, "two chunks of 1,5 MiB (384 pages each) went back: {before} pages before, {after} after");
+        let crate::metrics::DetailValue::Number(returned) = events[0].detail["returned_pages"] else { panic!("{events:?}") };
+        assert_eq!(returned as i64, before - after);
     }
 
     #[tokio::test]
