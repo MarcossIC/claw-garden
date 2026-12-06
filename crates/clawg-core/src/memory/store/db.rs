@@ -250,7 +250,16 @@ impl MemoryStore {
         }
         run_migrations(&conn).await?;
         if vacuum == VacuumOnOpen::ConvertAfterMigrations {
-            convert_to_incremental(&conn).await;
+            let size = |name: &str| std::fs::metadata(base_dir.join(name)).map(|m| m.len()).unwrap_or(0);
+            let store = size("memory.db") + size("memory.db-wal");
+            match fs2::available_space(base_dir) {
+                Ok(available) if !room_to_convert(store, available) => log::warn!(
+                    "memory.db ({store} bytes) needs twice its size free on the disk to be rewritten so it gives its                      free pages back, and there are {available} bytes free; it works as before and the next start checks again"
+                ),
+                _ => {
+                    convert_to_incremental(&conn).await;
+                }
+            }
         }
         Ok(Self {
             conn,
@@ -449,8 +458,6 @@ fn configured_to(runner: refinery::Runner, up_to: Option<i32>) -> refinery::Runn
     }
 }
 
-/// Refuses a database this binary must not migrate, and says what opening it
-/// would do otherwise.
 /// What opening a store does with SQLite's `auto_vacuum`, so that the pages
 /// a delete or a compaction frees go back to the disk without a `VACUUM`
 /// anyone has to run.
@@ -476,6 +483,13 @@ pub(crate) fn vacuum_on_open(plan: &SchemaPlan, auto_vacuum: i64) -> VacuumOnOpe
     }
 }
 
+/// Whether a disk with `available` free bytes has room to rewrite a store of
+/// `store` bytes: in WAL the `VACUUM` writes a temporary copy of the whole
+/// database and then the whole database again through the WAL.
+pub(crate) fn room_to_convert(store: u64, available: u64) -> bool {
+    available >= store.saturating_mul(2)
+}
+
 /// Rewrites the database once with `auto_vacuum = INCREMENTAL`, so that the
 /// maintenance pass can give its free pages back to the disk from then on,
 /// and says whether it did. Never fatal: a rewrite that fails (no room on
@@ -487,7 +501,10 @@ async fn convert_to_incremental(conn: &Connection) -> bool {
         .call(|c| -> rusqlite::Result<i64> {
             c.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
             // The rewrite went through the WAL whole.
-            c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            if busy != 0 {
+                log::warn!("memory.db was rewritten, but a reader kept its WAL from being emptied; a later checkpoint empties it");
+            }
             c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
         })
         .await;
@@ -507,6 +524,8 @@ async fn convert_to_incremental(conn: &Connection) -> bool {
     }
 }
 
+/// Refuses a database this binary must not migrate, and says what opening it
+/// would do otherwise.
 async fn check_schema(conn: &Connection) -> Result<SchemaPlan, MemoryError> {
     let applied = conn
         .call(|c| backup::read_history(c))
@@ -2804,6 +2823,14 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn a_conversion_waits_for_twice_the_store_free_on_disk() {
+        assert!(room_to_convert(1_000, 2_000));
+        assert!(!room_to_convert(1_000, 1_999));
+        assert!(room_to_convert(0, 0), "a new file needs nothing");
+        assert!(!room_to_convert(u64::MAX, u64::MAX - 1), "no overflow");
+    }
+
+    #[test]
     fn what_an_open_does_with_the_vacuum_mode() {
         let pending = SchemaPlan::Pending { from: 31, to: 32 };
         assert_eq!(vacuum_on_open(&SchemaPlan::Fresh, 0), VacuumOnOpen::SetBeforeWal);
@@ -2890,7 +2917,8 @@ mod tests {
         store.conn.clone().close().await.unwrap();
 
         assert_eq!(vacuum, 2, "INCREMENTAL");
-        assert_eq!(version, 32, "migrated");
+        let latest = backup::known_migrations().iter().map(|m| i64::from(m.version)).max().unwrap();
+        assert_eq!(version, latest, "migrated");
         let snapshots = snapshots_in(dir.path());
         assert!(snapshots.len() == 1 && snapshots[0].ends_with("-pre-migration.db"), "{snapshots:?}");
         assert_eq!(rows_in(dir.path()), before);
@@ -2904,10 +2932,12 @@ mod tests {
 
         let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
         let (vacuum, journal) = vacuum_and_journal(&store).await;
+        let wal = std::fs::metadata(dir.path().join("memory.db-wal")).map(|m| m.len()).unwrap_or(0);
         store.conn.clone().close().await.unwrap();
 
         assert_eq!(vacuum, 2, "INCREMENTAL");
         assert!(journal.eq_ignore_ascii_case("wal"), "{journal}");
+        assert_eq!(wal, 0, "the rewrite left nothing in the WAL");
         assert_eq!(snapshots_in(dir.path()), Vec::<String>::new());
     }
 
@@ -2924,6 +2954,7 @@ mod tests {
         let failed = convert_to_incremental(&conn).await;
         conn.call(|c| c.execute_batch("ROLLBACK")).await.unwrap();
         let after_failure: i64 = conn.call(|c| c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))).await.unwrap();
+        assert_eq!(rows_in(dir.path()), before, "the failed rewrite changed nothing");
         let converted = convert_to_incremental(&conn).await;
         conn.close().await.unwrap();
 
