@@ -180,7 +180,7 @@ Cada paso es un commit con sus tests; al terminar cada uno, `Registro` dice dón
   `doctor` dura hasta lo próximo que se lea. U6 lo dice ahora.
 - La persona eligió dejar como límite la carrera entre la pasada y una unión
   o un borrado, y que deshacer un borrado o una unión devuelva el uso en un
-  cambio aparte, [usage-undo](../../usage-undo/exploration.md) (154).
+  cambio aparte, [usage-undo](../2026-12-06-usage-undo/plan.md) (154).
 
 ## Verificación
 
@@ -270,7 +270,7 @@ primera ronda. Veredicto: `WARNINGS`.
 | W2: una línea más larga que el presupuesto se lee entera | ya era la excepción de U6; queda anotada acá para H19 |
 | W3: ningún test probaba que el día del tiempo activo fuera el local | `time_is_split_at_the_local_midnight` (`5f9f0619`), que falla si `active_by` usa offset 0 |
 | W4: una unión o un borrado entre resolver el proyecto y escribir deja el id anterior | límite en `specs/usage`, por elección de la persona |
-| W5: deshacer un borrado o una unión no devuelve el uso | cambio aparte, [usage-undo](../../usage-undo/exploration.md) (154), por elección de la persona |
+| W5: deshacer un borrado o una unión no devuelve el uso | cambio aparte, [usage-undo](../2026-12-06-usage-undo/plan.md) (154), por elección de la persona |
 | W6: dos transcripts con la misma sesión se releen en cada pasada | límite en `specs/usage`; en los 781 transcripts medidos ningún id se repite entre carpetas |
 | W7: una pasada sin nada nuevo no queda como la última | se mantiene, porque así dura el aviso de `doctor`; U6 lo dice (`e90f3b91`) |
 | W8: `commands.md` y `data-profiles.md` contradecían el código | corregidos (`e90f3b91`) |

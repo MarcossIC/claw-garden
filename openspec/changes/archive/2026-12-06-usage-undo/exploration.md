@@ -13,7 +13,7 @@ Después de un `UPDATE ... SET project_id = NULL` no se sabe qué filas eran del
 
 ## Origen
 
-La revisión de [usage-record](../archive/2026-12-04-usage-record/plan.md#verificación) (W5). La persona eligió el 2026-12-04 que deshacer devuelva el uso, y no dejarlo como límite.
+La revisión de [usage-record](../2026-12-04-usage-record/plan.md#verificación) (W5). La persona eligió el 2026-12-04 que deshacer devuelva el uso, y no dejarlo como límite.
 
 ## Enfoques para el plan
 

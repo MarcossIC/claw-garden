@@ -60,7 +60,7 @@ Fuera de alcance:
 ## Datos y vuelta atrás
 
 - **La migración:** ninguna sobre las tablas existentes. Abrir un archivo crea `project_change` si falta. Lo prueba H7, sembrando un archivo con el esquema 1 de hoy, sin la tabla, con filas.
-- **El peso:** una fila de unos 100 bytes por cada fila de uso de un proyecto que se borra o se une. Queda mientras el cambio se pueda deshacer, y el deshacer la borra.
+- **El peso:** una fila de unos 100 bytes por cada fila de uso de un proyecto que se borra o se une. El deshacer la borra. Lo de un borrado que se purga queda, aunque ya no se puede deshacer: es sólo espacio.
 - **La vuelta atrás:** un clawg anterior abre el archivo, ignora la tabla y sigue registrando. Si después se vuelve a esta versión, las uniones y los borrados que hizo el clawg anterior no tienen anotación, así que deshacerlos devuelve las memorias y no el uso, como hoy. Para sacar la tabla a mano: `sqlite3 <data>/usage.db "DROP TABLE project_change;"`.
 - **`clawg backup`** copia el archivo entero (`copy_to`, `VACUUM INTO`, `store.rs:409-423`), con la tabla. **`clawg usage` hacia otro perfil** importa sólo `response`, `clawg_call` y `unread_line` (`import_attached`, `store.rs:459-473`): los números de cambio son de la base de memorias de este perfil y no significan nada en otra (H8).
 
@@ -76,5 +76,43 @@ Fuera de alcance:
 - Plan aprobado por la persona el 2026-12-04.
 - Paso 1: el daemon pasa ya los números de cambio a `UsageLink`. Al cambiar la firma de `merge_project` y `delete_project`, sin eso no compila. El paso 3 queda con lo que falta: llamar al registro al deshacer.
 - Paso 1: H6 y H7 se prueban acá contra lo anotado (`project_change`). El paso 2 les suma el deshacer.
+- Paso 1: se sumaron `a_merge_notes_the_rows_it_moves` y `a_delete_notes_the_rows_it_leaves_without_a_project`, que fijan qué se anota antes de que exista el deshacer.
+- Paso 3: el test de H11 pasaba antes del cambio, porque hoy deshacer no toca `usage.db`, así que queda como guardia. Para comprobar que la guardia sirve, se hizo que el deshacer de prueba (`dry_run`) de un borrado escribiera: el test falló.
+- Paso 3: el daemon de prueba de `tests/api.rs` abre el registro de uso sólo con `Harness::start_with_usage`. Los demás tests siguen sin él.
+- Paso 4: `specs/metrics` no se tocó. Su SU7 ya dice que deshacer una unión o un borrado no devuelve las sesiones.
+- Revisión: el daemon responde una unión, un borrado o un deshacer cuando terminó su escritura en `usage.db`. El plan no lo pedía, pero sin eso un deshacer pedido justo después de la unión podía no encontrar lo anotado (W2, abajo).
 
 ## Verificación
+
+### Lo que se corrió
+
+- En Windows, con `--target-dir target-test`, sobre `81e62d7b`: `cargo test --workspace --no-fail-fast`, `cargo clippy --workspace --all-targets -- -D warnings` y `cargo clippy -p clawg-cli -- -D warnings`, salida 0 los tres.
+- Antes, sobre `bd9dee70`, una corrida de la suite falló en `daemon::api::portability::tests::shutdown_stops_a_job_in_writing_between_whole_notes` ("the job ends within the grace: Elapsed"), un archivo que este cambio no toca: corrido solo pasó 5 de 5, y la corrida completa siguiente salió con 0.
+- Después de la ronda 2 cambiaron sólo `tests/api.rs` y `data-profiles.md`. Sobre `7a8c4aa9`, `cargo test --workspace --no-fail-fast` y `cargo clippy --workspace --all-targets -- -D warnings` salieron con 0.
+- Mutaciones:
+  - Con el deshacer de prueba (`dry_run`) de un borrado escribiendo, falla el test de H11 (paso 3).
+  - Con el deshacer rechazado (`deleted_later`) de un borrado llamando al registro, falla H11: `msg_1` vuelve al proyecto.
+  - Con el deshacer rechazado (`merged_later`) de una unión borrando lo anotado, falla H11: al deshacer después las dos uniones, `msg_app` queda en `web`.
+
+### Revisión
+
+Dos revisores en paralelo: `clawg review` con `grok-4.7-high` (Cursor estaba en su límite con el modelo de siempre) y `change-reviewer`. El informe de la ronda 1 de `change-reviewer` no se guardó: la tabla la reconstruye a partir de los commits que siguieron.
+
+| Hallazgo | Ronda | Qué se hizo |
+|---|---|---|
+| `clawg review`: sin hallazgos | 1 | CLEAN |
+| W2: `UsageLink` escribía en segundo plano y el daemon respondía antes, así que un deshacer pedido justo después de la unión, con la pasada reteniendo el registro, no encontraba lo anotado | 1 | `902ffdf7`: los cuatro métodos esperan su escritura, igual que `sessions_follow` y todas las rutas que la llaman. Lo prueba `a_project_merge_answers_once_its_rows_moved` |
+| El test de H7 sembraba el archivo con el código de hoy y borraba la tabla | 1 | `fb9f6f6f`: escribe el esquema 1 de antes del registro (`SCHEMA_BEFORE_JOURNAL`), que la ronda 2 comparó con `c8a4b824^` |
+| La referencia no decía cuándo responde el daemon ni cómo se vuelve atrás | 1 | `81e62d7b` |
+| `clawg review`: sin hallazgos | 2 | CLEAN |
+| W1: en H11, el deshacer rechazado de la unión no podía fallar (la fila ya no estaba en el destino) y no había un deshacer rechazado de un borrado con filas anotadas | 2 | `6bddadec`: un deshacer rechazado con `deleted_later` sobre una fila anotada, y al final se deshacen de verdad las dos uniones para comprobar que el rechazo no borró lo anotado. Las dos mutaciones de arriba lo hacen fallar |
+| S1: H9 y H10 esperaban con `usage_becomes` | 2 | leen con `usage_is` justo después de cada respuesta (`6bddadec`) |
+| S2: «once its write is in» exageraba el caso de una escritura que falla | 2 | dice que se registra y que la respuesta llega igual (`7a8c4aa9`) |
+| S3: «a clawg from before it» nombraba dos cosas en el mismo párrafo | 2 | «before the table» y «before `usage.db`» (`7a8c4aa9`) |
+| A la vista, de antes de este cambio: `record()` sigue escribiendo en segundo plano, y una corrida registrada justo antes de una unión puede escribirse después y quedar en el origen | 2 | no se toca: es la misma clase de carrera que `specs/usage` ya lista como límite para la pasada |
+
+La ronda 2 terminó en CLEAN (`clawg review`) y WARNINGS (`change-reviewer`, por W1, arreglado después).
+
+### Pendiente después de publicar
+
+Nada que sólo una corrida local pueda comprobar: todo corre con el embedder falso. En uso real se puede deshacer una unión o un borrado de proyecto y mirar con `clawg usage` que su uso vuelve.
