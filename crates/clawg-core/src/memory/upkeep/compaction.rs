@@ -410,8 +410,19 @@ mod tests {
         let read = |db: &std::path::Path| {
             let c = Connection::open(db).unwrap();
             let rows = (vectors(&c, VectorTable::Docs), vectors(&c, VectorTable::Memories));
-            let memories: i64 = c.query_row("SELECT count(*) FROM memory", [], |r| r.get(0)).unwrap();
-            (rows, memories)
+            let text = |sql: &str| -> Vec<(i64, String)> {
+                c.prepare(sql).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+            };
+            let memories = text("SELECT id, content FROM memory ORDER BY id");
+            let passages = text("SELECT id, body FROM project_doc_chunk ORDER BY id");
+            let found = |sql: &str| -> Vec<i64> {
+                c.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+            };
+            let searches = (
+                found("SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'quokka' ORDER BY rank, rowid"),
+                found("SELECT rowid FROM project_doc_fts WHERE project_doc_fts MATCH 'compaction' ORDER BY rank, rowid"),
+            );
+            (rows, memories, passages, searches)
         };
         {
             let mut c = Connection::open(&db).unwrap();
@@ -419,9 +430,44 @@ mod tests {
             docs_with_holes(&tx);
             insert(&tx, VectorTable::Memories, "", 1..=3000);
             delete(&tx, VectorTable::Memories, (1..=3000).filter(|id| id % 2 == 0));
+            for n in 0..200i64 {
+                tx.execute(
+                    "INSERT INTO memory (scope, agent_id, content, memory_type, tier, importance, created_at, \
+                     last_modified_at, last_accessed_at, created_by_type, created_by_ref) \
+                     VALUES ('agent', 'seed', ?1, 'semantic_fact', 1, 5.0, 0, 0, 0, 'agent', '')",
+                    [format!("memory {n} about a quokka and chunk {}", n % 7)],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO project_doc_chunk (project_id, path, ordinal, breadcrumb, body) VALUES ('a', ?1, 0, '', ?2)",
+                    rusqlite::params![format!("docs/{n}.md"), format!("passage {n} on compaction, part {}", n % 5)],
+                )
+                .unwrap();
+                let id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO project_doc_fts (rowid, text, project_id) VALUES (?1, ?2, 'a')",
+                    rusqlite::params![id, format!("passage {n} on compaction, part {}", n % 5)],
+                )
+                .unwrap();
+            }
             tx.commit().unwrap();
+            // A reindex of every other passage, in transactions of its own,
+            // as the docs index leaves its text index.
+            for n in (0..200i64).step_by(2) {
+                let id: i64 = c
+                    .query_row("SELECT id FROM project_doc_chunk WHERE path = ?1", [format!("docs/{n}.md")], |r| r.get(0))
+                    .unwrap();
+                c.execute("DELETE FROM project_doc_fts WHERE rowid = ?1", [id]).unwrap();
+                c.execute(
+                    "INSERT INTO project_doc_fts (rowid, text, project_id) VALUES (?1, ?2, 'a')",
+                    rusqlite::params![id, format!("passage {n} on compaction, part {}", n % 5)],
+                )
+                .unwrap();
+            }
         }
         let before = read(&db);
+        assert_eq!((before.1.len(), before.2.len()), (201, 200), "the seeded memory, and the memories and passages above");
+        assert!(!before.3 .0.is_empty() && !before.3 .1.is_empty());
         let size_before = std::fs::metadata(&db).unwrap().len();
 
         let moved = compact(dir.path()).unwrap();
@@ -432,6 +478,34 @@ mod tests {
         let wal = std::fs::metadata(dir.path().join("memory.db-wal")).map(|m| m.len()).unwrap_or(0);
         assert_eq!(wal, 0, "nothing left in the WAL");
         assert_eq!(read(&db), before);
+    }
+
+    #[tokio::test]
+    async fn a_failed_move_leaves_the_chunk_as_it_was() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let (failed, before, after) = on(&store, |c| {
+            insert(c, VectorTable::Memories, "", 1..=3000);
+            delete(c, VectorTable::Memories, (1..=3000).filter(|id| id % 2 == 0));
+            let chunk = plan(c, VectorTable::Memories).unwrap()[0];
+            let last: i64 = c
+                .query_row("SELECT max(rowid) FROM memory_vectors_rowids WHERE chunk_id = ?1", [chunk], |r| r.get(0))
+                .unwrap();
+            // The insert of the chunk's last row fails, after every row of it
+            // was deleted and the chunk freed.
+            c.execute_batch(&format!(
+                "CREATE TEMP TRIGGER cut BEFORE INSERT ON memory_vectors_rowids WHEN NEW.rowid = {last} \
+                 BEGIN SELECT RAISE(ABORT, 'cut'); END"
+            ))
+            .unwrap();
+            let state = |c: &Connection| (chunk_ids(c, VectorTable::Memories, None), vectors(c, VectorTable::Memories));
+            let before = state(c);
+            let failed = move_chunk(c, VectorTable::Memories, chunk).is_err();
+            c.execute_batch("DROP TRIGGER cut").unwrap();
+            (failed, before, state(c))
+        })
+        .await;
+        assert!(failed, "the move was cut");
+        assert_eq!(after, before);
     }
 
     #[tokio::test]

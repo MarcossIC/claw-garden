@@ -841,10 +841,13 @@ mod tests {
                 .await
                 .unwrap()
         }
-        let before = (count(&store, "SELECT count(*) FROM project_doc_fts_data").await, hits(&store).await);
+        // Every segment with a leaf has a row in `%_idx`.
+        let segments = "SELECT count(DISTINCT segid) FROM project_doc_fts_idx";
+        let before = (count(&store, segments).await, hits(&store).await);
         super::run_maintenance_once(&store).await;
-        let after = (count(&store, "SELECT count(*) FROM project_doc_fts_data").await, hits(&store).await);
-        assert!(after.0 < before.0, "merged into fewer rows: {} before, {} after", before.0, after.0);
+        let after = (count(&store, segments).await, hits(&store).await);
+        assert!(before.0 > 1, "{} segments before", before.0);
+        assert_eq!(after.0, 1);
         assert_eq!(after.1, before.1);
     }
 
