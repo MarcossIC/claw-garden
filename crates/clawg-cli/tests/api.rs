@@ -7374,7 +7374,7 @@ async fn delete_with_usage(h: &Harness, project: &str) -> i64 {
     usage_becomes(h, &[("msg_1", Some(project))]).await;
     let (status, deleted) = h.post_json("/v1/projects/delete", json!({ "project_id": project })).await;
     assert_eq!(status, 200, "{deleted}");
-    usage_becomes(h, &[("msg_1", None)]).await;
+    usage_is(h, &[("msg_1", None)]);
     deleted["delete_id"].as_i64().expect("a delete")
 }
 
@@ -7387,7 +7387,7 @@ async fn undoing_a_project_delete_gives_its_usage_back() {
     let (status, undone) = h.post_json("/v1/projects/delete", json!({ "undo": delete_id })).await;
 
     assert_eq!(status, 200, "{undone}");
-    usage_becomes(&h, &[("msg_1", Some(&app))]).await;
+    usage_is(&h, &[("msg_1", Some(&app))]);
 }
 
 #[tokio::test]
@@ -7400,12 +7400,12 @@ async fn undoing_a_project_merge_gives_its_usage_back() {
     usage_becomes(&h, &[("msg_app", Some(&app)), ("msg_web", Some(&web))]).await;
     let (status, merged) = h.post_json("/v1/projects/merge", json!({ "source": app, "target": web })).await;
     assert_eq!(status, 200, "{merged}");
-    usage_becomes(&h, &[("msg_app", Some(&web)), ("msg_web", Some(&web))]).await;
+    usage_is(&h, &[("msg_app", Some(&web)), ("msg_web", Some(&web))]);
 
     let (status, undone) = h.post_json("/v1/projects/merge", json!({ "undo": merged["merge_id"] })).await;
 
     assert_eq!(status, 200, "{undone}");
-    usage_becomes(&h, &[("msg_app", Some(&app)), ("msg_web", Some(&web))]).await;
+    usage_is(&h, &[("msg_app", Some(&app)), ("msg_web", Some(&web))]);
 }
 
 #[tokio::test]
@@ -7435,4 +7435,22 @@ async fn an_undo_that_writes_nothing_leaves_the_usage_as_it_was() {
     let (status, refused) = h.post_json("/v1/projects/merge", json!({ "undo": first["merge_id"] })).await;
     assert_eq!((status, refused["error"].as_str()), (409, Some("merged_later")), "{refused}");
     usage_is(&h, &as_it_was);
+
+    // Back by a save and deleted again, the project refuses the undo of its
+    // first delete, whose noted row is still without it.
+    save_in(&h, &deleted, "the notes of gone are back").await;
+    let (_, report) = h.post_json("/v1/projects/delete", json!({ "project_id": deleted, "with_memories": true })).await;
+    let (status, again) =
+        h.post_json("/v1/projects/delete", json!({ "project_id": deleted, "with_memories": true, "confirm": report["code"] })).await;
+    assert_eq!(status, 200, "{again}");
+    let (status, refused) = h.post_json("/v1/projects/delete", json!({ "undo": delete_id })).await;
+    assert_eq!((status, refused["error"].as_str()), (409, Some("deleted_later")), "{refused}");
+    usage_is(&h, &as_it_was);
+
+    // What the refused merge undo would have dropped is still noted.
+    let (status, undone) = h.post_json("/v1/projects/merge", json!({ "undo": second["merge_id"] })).await;
+    assert_eq!(status, 200, "{undone}");
+    let (status, undone) = h.post_json("/v1/projects/merge", json!({ "undo": first["merge_id"] })).await;
+    assert_eq!(status, 200, "{undone}");
+    usage_is(&h, &[("msg_1", None), ("msg_app", Some(app.as_str()))]);
 }
