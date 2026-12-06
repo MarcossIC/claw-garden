@@ -1973,7 +1973,6 @@ a
     async fn a_reindexed_doc_leaves_no_old_word_in_the_text_index() {
         let dir = crate::test_dir::test_dir();
         write(dir.path(), "a.md", "# A\nzebrafish swim here\n");
-        write(dir.path(), "b.md", "# B\nwombats dig here\n");
         let store = store_with_project("p", dir.path()).await;
         let index = Arc::new(DocIndex::default());
         let embedder = Counting::new("m1");
@@ -1982,7 +1981,20 @@ a
 
         write(dir.path(), "a.md", "# A\nplatypus swim here\n");
         refreshed(&index, &store, &embedder, "p").await;
+
         assert_eq!(lexical_hits(&store, "zebrafish").await, Vec::<i64>::new());
+        assert_eq!(lexical_hits(&store, "platypus").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_doc_leaves_no_word_in_the_text_index() {
+        let dir = crate::test_dir::test_dir();
+        write(dir.path(), "a.md", "# A\nplatypus swim here\n");
+        write(dir.path(), "b.md", "# B\nwombats dig here\n");
+        let store = store_with_project("p", dir.path()).await;
+        let index = Arc::new(DocIndex::default());
+        let embedder = Counting::new("m1");
+        refreshed(&index, &store, &embedder, "p").await;
         assert_eq!(lexical_hits(&store, "platypus").await.len(), 1);
 
         std::fs::remove_file(dir.path().join("a.md")).unwrap();
