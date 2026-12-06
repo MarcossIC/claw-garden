@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::memory::store::error::{ClosedAs, failed_call};
+use crate::memory::upkeep::compaction::{move_chunk, plan, Compacted, VectorTable};
 use crate::memory::embedding::chunker::embedding_text;
 use crate::memory::domain::clock::TimestampMs;
 use crate::memory::store::db::{EmbeddingIdentity, MemoryStore};
@@ -107,6 +108,17 @@ pub(crate) async fn run_maintenance_once_at(store: &MemoryStore, now_ms: Timesta
     if classified > 0 {
         log::info!("maintenance: recorded the language of {classified} rows saved before it was recorded");
     }
+
+    let (moved, longest_ms) = compact_vectors(store).await;
+    if moved.rows > 0 {
+        log::info!(
+            "maintenance: moved {} vector rows out of {} chunks with empty slots, the longest chunk in {longest_ms} ms",
+            moved.rows,
+            moved.chunks
+        );
+    }
+    merge_docs_text_index(store).await;
+
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     store.metrics().event(
         EventKind::Maintenance,
@@ -117,6 +129,8 @@ pub(crate) async fn run_maintenance_once_at(store: &MemoryStore, now_ms: Timesta
             ("revived", revived.into()),
             ("dropped_pairs", dropped.into()),
             ("classified", classified.into()),
+            ("moved_chunks", moved.chunks.into()),
+            ("moved_rows", moved.rows.into()),
         ],
     );
 
@@ -128,6 +142,47 @@ pub(crate) async fn run_maintenance_once_at(store: &MemoryStore, now_ms: Timesta
             log::info!("corpus live/total memory={}/{}", counts.live, counts.total);
         }
         Err(e) => log::warn!("maintenance: row count query failed: {e}"),
+    }
+}
+
+/// Compacts the `vec0` tables one chunk per call, so a save or a search
+/// waiting for the single connection waits for one chunk at most, and
+/// returns what moved and how long the longest chunk took, in milliseconds.
+/// A failure is logged and ends the table it happened in: the chunks already
+/// moved stay moved, and the next pass plans again.
+async fn compact_vectors(store: &MemoryStore) -> (Compacted, u64) {
+    let mut done = Compacted::default();
+    let mut longest_ms = 0u64;
+    for table in VectorTable::ALL {
+        let chunks = match store.conn.call(move |c| plan(c, table)).await {
+            Ok(chunks) => chunks,
+            Err(e) => {
+                log::warn!("maintenance: reading the chunks of {table:?} failed: {e}");
+                continue;
+            }
+        };
+        for chunk in chunks {
+            let started = std::time::Instant::now();
+            match store.conn.call(move |c| move_chunk(c, table, chunk)).await {
+                Ok(rows) => done.add(rows),
+                Err(e) => {
+                    log::warn!("maintenance: moving chunk {chunk} of {table:?} failed: {e}");
+                    break;
+                }
+            }
+            longest_ms = longest_ms.max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        }
+    }
+    (done, longest_ms)
+}
+
+/// Merges the segments of the docs text index into one. Every reindex of a
+/// file deletes and inserts its passages, and the index keeps what they
+/// replaced until a merge.
+async fn merge_docs_text_index(store: &MemoryStore) {
+    let merged = store.conn.call(|c| c.execute("INSERT INTO project_doc_fts(project_doc_fts) VALUES ('optimize')", [])).await;
+    if let Err(e) = merged {
+        log::warn!("maintenance: merging the docs text index failed: {e}");
     }
 }
 
@@ -720,7 +775,77 @@ mod tests {
         let events = store.metrics().take_events();
         assert_eq!(events.iter().map(|e| e.kind).collect::<Vec<_>>(), [crate::metrics::EventKind::Maintenance]);
         let keys: Vec<&str> = events[0].detail.keys().copied().collect();
-        assert_eq!(keys, ["classified", "dropped_pairs", "ms", "released", "revived", "swept"]);
+        assert_eq!(keys, ["classified", "dropped_pairs", "moved_chunks", "moved_rows", "ms", "released", "revived", "swept"]);
+    }
+
+    async fn count(store: &MemoryStore, sql: &'static str) -> i64 {
+        store.conn.call(move |c| c.query_row(sql, [], |r| r.get(0))).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_pass_compacts_the_vector_tables() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        store
+            .conn
+            .call(|c| -> rusqlite::Result<()> {
+                for id in 1..=3000i64 {
+                    let v: Vec<u8> = (0..384i64).flat_map(|i| ((id * 384 + i) as f32).to_le_bytes()).collect();
+                    c.execute("INSERT INTO memory_vectors (rowid, embedding) VALUES (?1, ?2)", rusqlite::params![id, v])?;
+                    c.execute(
+                        "INSERT INTO project_doc_vectors (rowid, project_id, embedding) VALUES (?1, 'p', ?2)",
+                        rusqlite::params![id, v],
+                    )?;
+                }
+                for id in (2..=3000i64).step_by(2) {
+                    c.execute("DELETE FROM memory_vectors WHERE rowid = ?1", [id])?;
+                    c.execute("DELETE FROM project_doc_vectors WHERE rowid = ?1", [id])?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(count(&store, "SELECT count(*) FROM memory_vectors_chunks").await, 3);
+        super::run_maintenance_once(&store).await;
+        assert_eq!(count(&store, "SELECT count(*) FROM memory_vectors_chunks").await, 2, "1.500 live rows need two chunks");
+        assert_eq!(count(&store, "SELECT count(*) FROM project_doc_vectors_chunks").await, 2);
+        assert_eq!(count(&store, "SELECT count(*) FROM memory_vectors").await, 1500);
+        let events = store.metrics().take_events();
+        let detail = &events[0].detail;
+        use crate::metrics::DetailValue::Number;
+        assert_eq!((&detail["moved_chunks"], &detail["moved_rows"]), (&Number(4.0), &Number(2048.0)), "{detail:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pass_merges_the_docs_text_index() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        for n in 0..24i64 {
+            store
+                .conn
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO project_doc_fts (rowid, text, project_id) VALUES (?1, ?2, 'p')",
+                        rusqlite::params![n + 1, format!("passage {n} about compaction and chunk {}", n % 5)],
+                    )
+                })
+                .await
+                .unwrap();
+        }
+        async fn hits(store: &MemoryStore) -> Vec<i64> {
+            store
+                .conn
+                .call(|c| {
+                    c.prepare("SELECT rowid FROM project_doc_fts WHERE project_doc_fts MATCH 'chunk' ORDER BY rowid")?
+                        .query_map([], |r| r.get::<_, i64>(0))?
+                        .collect::<rusqlite::Result<Vec<i64>>>()
+                })
+                .await
+                .unwrap()
+        }
+        let before = (count(&store, "SELECT count(*) FROM project_doc_fts_data").await, hits(&store).await);
+        super::run_maintenance_once(&store).await;
+        let after = (count(&store, "SELECT count(*) FROM project_doc_fts_data").await, hits(&store).await);
+        assert!(after.0 < before.0, "merged into fewer rows: {} before, {} after", before.0, after.0);
+        assert_eq!(after.1, before.1);
     }
 
     /// Current wall-clock time in milliseconds since UNIX epoch — same
