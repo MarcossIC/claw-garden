@@ -125,7 +125,7 @@ Leer `<t>_chunks` y `<t>_rowids` ata el código al formato de sqlite-vec 0.1.9. 
 - Paso 1: se sumó `a_partition_of_one_chunk_moves_nothing`, que fija el caso de una partición con un solo bloque y el de ninguno.
 - Paso 3: H12 comprobaba sólo que `project_doc_fts_data` quedara con menos filas. La revisión mostró que los segmentos se cuentan en `%_idx`, y H12 se completó después (abajo).
 - Paso 3: `a_maintenance_pass_is_an_event_with_what_it_did` suma `moved_chunks` y `moved_rows` a las claves que espera.
-- Paso 4: H14 se prueba en `clawg-core` (`compaction::tests::compact_gives_the_holes_back_to_the_disk`, sobre una base en disco) y no en `binary.rs`. Los tests del binario abren `memory.db` sin sqlite-vec, así que no pueden sembrar vectores con huecos; el binario prueba H13 y H15, que no los necesitan.
+- Paso 4: H14 se prueba en `clawg-core` (`compaction::tests::compact_gives_the_holes_back_to_the_disk`, sobre una base en disco) y no en `binary.rs`. Los tests del binario abren `memory.db` sin sqlite-vec, así que sembrar vectores con huecos les pediría guardar y borrar miles de memorias por la API del daemon con el embedder falso, lo que es posible pero lento. El binario prueba H13 y H15, que no los necesitan.
 - Paso 4: los tests del binario se escribieron junto con el comando. Sin el comando fallan porque `clap` rechaza `compact` (sale con 2, no con 0 ni con 1). El test de `compact` en `clawg-core` sí se vio fallar antes, contra una función vacía.
 - Paso 4: `clawg compact` sobre una base que nunca se migró no hace nada y termina en 0 (`open_to_rewrite` devuelve `None`).
 
@@ -170,6 +170,15 @@ Además, una huella de cada `(rowid, vector)` de las dos tablas, leída de las t
 | Un bloque con el bitmap en 0 que dejó otra versión nunca se libera (SUGGESTION, anterior) | `revisor-de-cambios` | no se hizo: sqlite-vec 0.1.9 libera un bloque al vaciarlo y `prod` no tiene ninguno así |
 | El test de H13 compara la mtime, que un checkpoint del daemon podría mover (SUGGESTION) | los dos | no se cambió: el daemon recién arrancado no escribe `memory.db` en ese lapso |
 | Con huecos repartidos, una pasada reescribe casi toda la tabla para liberar pocos bloques (SUGGESTION) | `change-reviewer` | es la decisión 2. En `prod`, la primera pasada tardó unos 16 s en tandas de menos de 0,5 s |
+
+**Ronda 2,** con los mismos dos revisores, sobre `d662ba21`, `12ce8e52` y `7bb3f711`: los dos dieron WARNINGS y lo mergearían como está. Los tres CRITICAL quedaron resueltos, y ninguno encontró un camino que pierda o cambie un vector.
+
+| Hallazgo | Quién | Qué se hizo |
+|---|---|---|
+| La guarda de `plan` no estaba en el plan aprobado (WARNING) | los dos | se le presenta a la persona para que la acepte |
+| Con vectores idénticos, en el corte de `k` puede entrar la gemela en lugar de la fila movida, y eso es una excepción a H6 (WARNING) | `change-reviewer` | SC2 lo dice; se le presenta a la persona |
+| El Registro exageraba por qué H14 no está en el binario (WARNING) | `change-reviewer` | dice ahora que es posible pero lento |
+| `clawg compact` no dice en su salida cuando la guarda saltea una tabla (SUGGESTION) | `revisor-de-cambios` | no se hizo: sólo pasa en una base que 0.1.9 no escribe, y el daemon y el log lo avisan con `warn` |
 
 **Pendiente en local, después de publicar:** con el daemon detenido (`clawg stop`), correr `clawg compact --profile prod` y mirar el tamaño de `memory.db`. Después, en una semana de uso, ver en `clawg metrics report --metric db.file_bytes --label file=db --by day` que la base deja de crecer por los huecos, y en el evento `maintenance` (`moved_chunks`, `moved_rows`) cuánto mueve cada pasada.
 
