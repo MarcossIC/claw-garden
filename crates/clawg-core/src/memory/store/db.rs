@@ -814,7 +814,7 @@ mod tests {
 
         let after = conn.call(snapshot).await.unwrap();
         assert_eq!(before, after);
-        assert_eq!(after.0, 33);
+        assert_eq!(after.0, 34);
     }
 
     /// Rows written before `project` existed keep their project ids when the
@@ -3035,7 +3035,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(count, 33, "Expected exactly 33 applied migrations, got {}", count);
+        assert_eq!(count, 34, "Expected exactly 34 applied migrations, got {}", count);
     }
 
     /// V8 — a fresh store records V8 as applied and carries the FTS5 lexical
@@ -3494,7 +3494,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(migration_count, 33);
+        assert_eq!(migration_count, 34);
     }
 
     // -----------------------------------------------------------------------
@@ -3784,6 +3784,10 @@ mod tests {
     /// More than one chunk of the 1.024 vectors the index used to reserve.
     const LARGE_ROOT_PASSAGES: i64 = 1_100;
     const DOC_VECTOR_DIMENSIONS: i64 = 384;
+    const DOC_NEIGHBOURS: i64 = 50;
+    const DOC_VECTOR_QUERIES: i64 = 5;
+    /// The slots of a chunk of `project_doc_vectors`.
+    const DOCS_CHUNK_SIZE: i64 = 128;
     const WORDS: [&str; 12] = [
         "daemon", "socket", "index", "vector", "chunk", "token", "snapshot",
         "project", "search", "memory", "quokka", "user_id",
@@ -3806,12 +3810,19 @@ mod tests {
         (format!("{path} > Section {n}"), words.join(" "))
     }
 
-    /// A vector of its own for each `n`, so no two passages tie in a search.
+    /// A vector of its own for each `n`, its components spread as a real
+    /// model's are, so no two passages tie in a search.
     fn doc_vector(n: i64) -> Vec<u8> {
+        let mut state = n as u64;
         (0..DOC_VECTOR_DIMENSIONS)
-            .flat_map(|i| {
-                let value = (n * 2_654_435_761 + i * 40_503) % 1_000_003;
-                (value as f32).to_le_bytes()
+            .flat_map(|_| {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let unit = (z >> 40) as f32 / (1u64 << 24) as f32;
+                (unit * 2.0 - 1.0).to_le_bytes()
             })
             .collect()
     }
@@ -3907,6 +3918,40 @@ mod tests {
         Ok(found)
     }
 
+    /// Every docs vector with its rowid and its partition.
+    fn docs_vectors(c: &rusqlite::Connection) -> rusqlite::Result<Table> {
+        whole_table(c, "SELECT rowid, project_id, embedding FROM project_doc_vectors ORDER BY rowid")
+    }
+
+    /// The [`DOC_NEIGHBOURS`] nearest passages of each root to a few
+    /// vectors, with their distance.
+    fn vector_ranking(c: &rusqlite::Connection) -> rusqlite::Result<Vec<Vec<(i64, f64)>>> {
+        let mut stmt = c.prepare(
+            "SELECT rowid, distance FROM project_doc_vectors \
+             WHERE embedding MATCH ?1 AND k = ?2 AND project_id = ?3 \
+             ORDER BY distance",
+        )?;
+        let mut found = Vec::new();
+        for root in [SMALL_ROOT, LARGE_ROOT] {
+            for query in 0..DOC_VECTOR_QUERIES {
+                let vector = doc_vector(1_000_000 + query);
+                let params = rusqlite::params![vector, DOC_NEIGHBOURS, root];
+                let hits = stmt.query_map(params, |r| Ok((r.get(0)?, r.get(1)?)))?;
+                found.push(hits.collect::<rusqlite::Result<_>>()?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// How `sqlite_master` declares the two docs indexes.
+    fn docs_index_schema(c: &rusqlite::Connection) -> rusqlite::Result<Table> {
+        whole_table(
+            c,
+            "SELECT name, sql FROM sqlite_master \
+             WHERE name IN ('project_doc_fts', 'project_doc_vectors') ORDER BY name",
+        )
+    }
+
     async fn read<T: Send + 'static>(
         store: &MemoryStore,
         f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
@@ -3983,5 +4028,83 @@ mod tests {
         let large = &before[LEXICAL_QUERIES.len()..];
         assert!(large.iter().all(|hits| !hits.is_empty()), "every query finds");
         assert!(after == before, "the same passages with the same rank");
+    }
+
+    #[tokio::test]
+    async fn every_docs_vector_keeps_its_bytes_and_its_project_through_the_new_chunk_size() {
+        let dir = crate::test_dir::test_dir();
+        seed_docs_index(dir.path()).await;
+        let before = read_seed(dir.path(), docs_vectors).await;
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+
+        let after = read(&store, docs_vectors).await;
+        store.conn.clone().close().await.unwrap();
+        assert_eq!(before.len() as i64, SMALL_ROOT_PASSAGES + LARGE_ROOT_PASSAGES);
+        assert!(after == before, "every vector, with its rowid and its project");
+    }
+
+    #[tokio::test]
+    async fn the_docs_vectors_take_chunks_of_the_new_size() {
+        let dir = crate::test_dir::test_dir();
+        seed_docs_index(dir.path()).await;
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+
+        let (sizes, chunks) = read(&store, |c| {
+            let sizes: Vec<i64> = c
+                .prepare("SELECT DISTINCT size FROM project_doc_vectors_chunks")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let chunks: Vec<(String, i64)> = c
+                .prepare(
+                    "SELECT partition00, count(*) FROM project_doc_vectors_chunks \
+                     GROUP BY partition00 ORDER BY partition00",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((sizes, chunks))
+        })
+        .await;
+        store.conn.clone().close().await.unwrap();
+        let needed = |rows: i64| (rows as u64).div_ceil(DOCS_CHUNK_SIZE as u64) as i64;
+        assert_eq!(sizes, [DOCS_CHUNK_SIZE]);
+        let expected = [
+            (LARGE_ROOT.to_string(), needed(LARGE_ROOT_PASSAGES)),
+            (SMALL_ROOT.to_string(), needed(SMALL_ROOT_PASSAGES)),
+        ];
+        assert_eq!(chunks, expected);
+    }
+
+    #[tokio::test]
+    async fn the_docs_vectors_find_the_same_with_the_new_chunk_size() {
+        let dir = crate::test_dir::test_dir();
+        seed_docs_index(dir.path()).await;
+        let before = read_seed(dir.path(), vector_ranking).await;
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+
+        let after = read(&store, vector_ranking).await;
+        store.conn.clone().close().await.unwrap();
+        let full = |hits: &Vec<(i64, f64)>| hits.len() as i64 == DOC_NEIGHBOURS;
+        let large = &before[DOC_VECTOR_QUERIES as usize..];
+        assert!(large.iter().all(full), "each search of the large root fills k");
+        assert!(after == before, "the same passages at the same distance");
+    }
+
+    #[tokio::test]
+    async fn a_new_store_and_a_migrated_one_build_the_docs_index_alike() {
+        let dir = crate::test_dir::test_dir();
+        seed_docs_index(dir.path()).await;
+        let migrated = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+        let fresh = MemoryStore::new_for_test().await.unwrap();
+
+        let (declared, born) = (
+            read(&migrated, docs_index_schema).await,
+            read(&fresh, docs_index_schema).await,
+        );
+        migrated.conn.clone().close().await.unwrap();
+        assert_eq!(declared.len(), 2);
+        assert_eq!(declared, born);
     }
 }

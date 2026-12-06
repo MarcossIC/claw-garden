@@ -129,6 +129,7 @@ mod tests {
             (31, "import_registry", 7644682682507967915),
             (32, "retire_legacy_kinds", 10641941920249750761),
             (33, "docs_text_index_without_content", 16293497824054811265),
+            (34, "docs_vector_chunk_size", 15303400709659908944),
         ];
         let mut actual: Vec<(i32, String, u64)> = runner()
             .get_migrations()
