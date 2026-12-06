@@ -52,7 +52,9 @@ ninguna ruta, ningún `cwd` y ningún nombre de usuario o de máquina MUST
 llegar a `usage.db`. Un id que no es de 1 a 128 caracteres ASCII visibles
 sin separador de ruta no se guarda (`plain_id`); el agente de una corrida
 que informa su uso queda como `other`. El id de un proyecto es el que clawg
-ya le dio, que empieza por el nombre de su carpeta. La máquina se nombra por un
+ya le dio, que empieza por el nombre de su carpeta: es la excepción a lo de
+arriba, porque ese nombre puede llevar el de una persona (una carpeta
+`notas-de-ana`) y llega a `usage.db` como está. La máquina se nombra por un
 id al azar de 32 caracteres hexadecimales, sacado al crear el archivo. De una
 llamada de clawg se guardan su herramienta y los caracteres de su pedido y de
 su respuesta, nunca su texto. Los archivos de origen se recuerdan por su
@@ -74,7 +76,8 @@ registró esa carpeta o si está borrado; leer el uso MUST NOT registrar un
 proyecto (`usage::projects::project_of_folder`). Al unir un proyecto con
 otro, sus filas MUST pasar al que queda; al borrarlo, sus filas MUST quedar
 sin proyecto. Una subcarpeta declarada de un repositorio no se distingue:
-sus sesiones van al proyecto del repositorio.
+sus sesiones van al proyecto del repositorio. Una corrida cuya sesión se
+registró para un proyecto que después se borró MUST guardarse sin proyecto.
 
 Unir y borrar MUST anotar, en la misma transacción, cada fila que cambian,
 con el proyecto que tenía y el número de la unión o del borrado en
@@ -150,7 +153,9 @@ nada.
   borrados MUST NOT importarse: sus números son los de la base de memorias
   del perfil de origen. Un archivo que no es una copia del
   registro, o de un esquema más nuevo, MUST rechazarse.
-- Una exportación importada en otro perfil MUST dar el mismo reporte.
+- Una exportación importada en otro perfil sin respuestas registradas MUST
+  dar el mismo reporte. En un perfil que ya tiene las suyas, el reporte
+  suma las dos, como dice el punto anterior.
 - `clawg backup` MUST escribir, junto a la copia de `memory.db`, la de
   `usage.db` con el mismo nombre cambiando `memory-` por `usage-`, y nombrarla
   en stderr; stdout sigue siendo la ruta de la copia del store. Esa copia
@@ -183,6 +188,11 @@ cliente que las escribió y cuántas son. Sin `usage.db` no da ningún hallazgo.
 - Un clawg anterior a la anotación abre el archivo y la ignora: lo que ese
   clawg una o borre queda sin anotar, y deshacerlo después devuelve las
   memorias pero no el uso.
+- Una escritura en `usage.db` que falla al unir, borrar o deshacer queda en
+  el log como `warn` y no cambia la respuesta: la operación ya está en
+  `memory.db`, y responderla como fallida invitaría a repetirla. La
+  transacción de esa escritura no deja nada, así que esas filas quedan como
+  con un clawg anterior a la anotación.
 - Un proyecto borrado que vuelve por un save, sin deshacer el borrado, no
   recupera su uso.
 - Lo anotado de un borrado que se purgó queda en `project_change`, aunque ese
