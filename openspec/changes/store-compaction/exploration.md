@@ -19,6 +19,60 @@ La investigación no vio el directorio real, y una cifra suya no cierra: 1 GB en
 
 Qué decide cada número: la ocupación de `project_doc_vectors` y `memory_vectors` abre este cambio (umbral: alguna por debajo del 50 %); la cantidad de raíces y el peso de `project_doc_fts` abren [docs-index-footprint](../docs-index-footprint/exploration.md); la proyección a fines de 2029 (cómo se calcula está en el [ROADMAP](../../ROADMAP.md#almacenamiento-2-gb-a-fines-de-2029)) decide, después de cada etapa, si abren [snapshot-footprint](../snapshot-footprint/exploration.md) y [vector-int8](../vector-int8/exploration.md); el número de filas `superseded`, el peso de `memory` con sus índices y el de `logs/` deciden cada parte de [storage-extras](../storage-extras/exploration.md).
 
+### Resultado (2026-12-06, `prod` con clawg 0.98.1)
+
+Leído sin escribir `prod`: la copia se hizo con `sqlite3` en modo de sólo lectura (`.backup` sobre `file:...memory.db?mode=ro`) fuera del directorio, en lugar de `clawg backup`, que deja un snapshot más en `backups/`. Los snapshots viejos se abrieron con `immutable=1`.
+
+**El directorio pesa 6,13 GiB, no 1 GB.** La cifra de la investigación era la de `memory.db` sola.
+
+| Parte | Tamaño | Nota |
+|---|---|---|
+| `backups/` | 4,62 GiB | 5 `manual` (1,10 GiB, nunca se podan) y 9 automáticos (3,52 GiB): un `pre-migration`, un `pre-undo`, un `pre-import`, un `pre-reembed` y cinco `pre-move` escritos en 8 segundos el 2026-11-08 |
+| `memory.db` | 973 MiB | 27 MiB en la lista libre |
+| `models/` | 465 MiB | no crece |
+| `metrics.db` | 53 MiB | |
+| `review/` | 35 MiB | |
+| `memory.db-wal` | 18 MiB | |
+| `logs/` | 0,6 MiB | |
+
+**La curva** (`db.file_bytes`, máximo por día). `memory.db` pasó de 432 MiB el 2026-11-06 a 973 MiB el 2026-12-06: 18 MiB por día en 30 días. En ese tiempo se indexó por primera vez la documentación de 15 de los 19 proyectos, así que una parte es de una sola vez. En los últimos 7 días, con dos raíces chicas nuevas, el ritmo fue 7 MiB por día. `backups/` saltó de 1,0 a 4,6 GiB entre el 2026-11-03 y el 2026-11-08 y no cambió después.
+
+**El peso de cada tabla.** El índice de docs es el 75 % de la base:
+
+| Tabla | MiB |
+|---|---|
+| `project_doc_vectors_vector_chunks00` | 407 |
+| `project_doc_chunk` | 135 |
+| `memory_vectors_vector_chunks00` | 129 |
+| `project_doc_fts_content` | 126 |
+| `project_doc_fts_data` | 45 |
+| `memory` | 39 |
+| el resto (índices, `memory_fts`, piezas) | 92 |
+
+**La ocupación de cada `vec0`:**
+
+| Tabla | Vivos | Capacidad | Ocupación | Huecos fuera del último bloque de cada partición | Recuperable |
+|---|---|---|---|---|---|
+| `project_doc_vectors` (19 particiones) | 107.528 | 277.504 | 39 % | 156.462 como mínimo | unos 229 MiB |
+| `memory_vectors` | 61.936 | 88.064 | 70 % | unos 25.100 | unos 37 MiB |
+
+Los huecos de `project_doc_vectors` siguen creciendo: el snapshot del 2026-11-08 tenía 32.317 vivos en 128.000 lugares, y en 28 días los lugares crecieron 149.500 para 75.200 vivos nuevos. Los de `memory_vectors` aparecieron de golpe el 2026-11-08 (56.285 vivos en 56.320 lugares el 2026-11-04; 57.520 en 83.968 el 2026-11-08), con la importación, su deshacer y los movimientos de ese día, y desde entonces casi no crecen.
+
+**Docs:** 19 raíces indexadas, 107.528 pasajes con 88 MiB de texto, y el texto otra vez en `project_doc_fts_content`. Dos de las 19 carpetas ya no existen, con el 9 % de los pasajes.
+
+**`storage-extras`:** 1.262 filas `superseded` de 61.973 (2 %), `memory` con sus índices es menos de 100 MiB, y `logs/` pesa 0,6 MiB.
+
+**Compresión de snapshots,** de muestra: uno `manual` de 55 MiB quedó en el 30 % y uno `pre-move` de 478 MiB en el 34 %.
+
+**La proyección a fines de 2029** (1.121 días, con la fórmula del ROADMAP): 6,1 GiB + 18 MiB × 1.121 = unos 25,8 GiB con el ritmo de 30 días, y unos 13,9 GiB con el de 7 días. La fórmula no cuenta que cada snapshot automático nuevo copia la base del tamaño que tenga en ese momento, y se conservan hasta 5 más el último de cada motivo.
+
+**Qué decide:**
+
+- **Este cambio abre:** `project_doc_vectors` está debajo del 50 %, y sus huecos son lo que crece todos los días.
+- **[docs-index-footprint](../docs-index-footprint/exploration.md) abre, parte A:** 19 raíces y 126 MiB de texto copiado en el FTS. La parte B pesa el 9 % de los pasajes y se decide después de A.
+- **[storage-extras](../storage-extras/exploration.md) no abre ninguna parte:** las tres quedan lejos de sus puertas.
+- **La meta de 2 GB no se alcanza con estas etapas mientras se conserven los snapshots de hoy.** Sólo los `manual` (1,10 GiB) y el modelo (0,45 GiB) ya suman 1,55 GiB. [snapshot-footprint](../snapshot-footprint/exploration.md) deja de ser condicional: los snapshots son tres cuartos del directorio. Si la meta se mantiene, se cambia o se deja que algunos snapshots salgan, lo decide la persona antes de que abra la etapa 3.
+
 ## Premisas de la investigación, verificadas contra `develop`
 
 | Premisa | Resultado |

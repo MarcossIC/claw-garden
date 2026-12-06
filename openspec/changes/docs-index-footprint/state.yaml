@@ -9,6 +9,6 @@ artifacts:
   verify: pending
   archive: pending
 gates:
-  "0": pending  # cantidad de raíces indexadas y peso de project_doc_fts, del paso 0 de store-compaction
-  B: pending  # con A aplicada, el peso de las raíces cuya carpeta falta
-updated: 2026-12-03
+  "0": passed  # 2026-12-06: 19 raíces y 126 MiB de texto copiado en project_doc_fts_content
+  B: pending  # con A aplicada; el 2026-12-06 faltaban 2 carpetas con el 9 % de los pasajes
+updated: 2026-12-06

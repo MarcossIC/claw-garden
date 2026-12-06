@@ -9,5 +9,5 @@ artifacts:
   verify: pending
   archive: pending
 gates:
-  "0": pending  # la ocupación real de memory_vectors y project_doc_vectors, sobre una copia de prod
-updated: 2026-12-03
+  "0": passed  # 2026-12-06: project_doc_vectors al 39 %, memory_vectors al 70 % (exploration.md, Resultado)
+updated: 2026-12-06

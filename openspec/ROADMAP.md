@@ -92,6 +92,8 @@ El directorio de `prod` pasó 1 GB. **La meta:** que a fines de 2029 el director
 
 **Cómo se proyecta.** Proyección = tamaño del directorio hoy + ritmo de los últimos 30 días de `db.file_bytes` (`db`, `wal` y `backups`) × los días hasta el 2029-12-31, más `models/`, `metrics.db` y `logs/`. Se calcula en el paso 0 y otra vez después de cada etapa, y decide si la siguiente abre. Las estimaciones de la tabla son de la investigación, no medidas: el paso 0 las reemplaza.
 
+**El paso 0 se hizo el 2026-12-06** ([resultado](changes/store-compaction/exploration.md#resultado-2026-12-06-prod-con-clawg-0981)). El directorio pesa 6,13 GiB, no 1 GB: 4,62 GiB son snapshots, y `memory.db` (973 MiB) es en un 75 % el índice de docs. La proyección da de 14 a 26 GiB a fines de 2029. Abren las etapas 1 y 2; ninguna parte de la 5 abre. Con los snapshots de hoy conservados, la meta de 2 GB no se alcanza: hay que decidir la meta antes de que abra la etapa 3.
+
 | Etapa | Cambio | Abre si | Dónde | Proyección estimada a fines de 2029 después de la etapa |
 |---|---|---|---|---|
 | 0 | **Paso 0**: el peso de cada parte del directorio, la curva de `db.file_bytes`, el peso de cada tabla y la ocupación de cada `vec0` ([store-compaction](changes/store-compaction/exploration.md#paso-0-local-común-a-los-cambios-de-almacenamiento)) | siempre, primero | local: lee `prod` sin escribirlo y una copia de su base | la línea base real |
