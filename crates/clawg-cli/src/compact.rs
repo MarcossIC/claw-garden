@@ -31,20 +31,18 @@ fn mib(lang: Lang, bytes: u64) -> String {
 }
 
 /// One line: the vector rows moved and the chunks they emptied, or that none
-/// had enough empty slots, then the size of `memory.db` before and after.
+/// moved, then the size of `memory.db` before and after. None moving says
+/// nothing of why: no chunk had enough empty slots, or a table was left as it
+/// is because its chunks are not stored under their ids.
 pub fn report(lang: Lang, moved: Compacted, before: u64, after: u64) -> String {
     let (before, after) = (mib(lang, before), mib(lang, after));
     match (lang, moved.rows) {
-        (Lang::En, 0) => {
-            format!("no vector chunk had enough empty slots to move; memory.db went from {before} MiB to {after} MiB")
-        }
+        (Lang::En, 0) => format!("no vector rows were moved; memory.db went from {before} MiB to {after} MiB"),
         (Lang::En, rows) => format!(
             "moved {rows} vector rows out of {} chunks with empty slots; memory.db went from {before} MiB to {after} MiB",
             moved.chunks
         ),
-        (Lang::Es, 0) => format!(
-            "ningún bloque de vectores tenía huecos suficientes para moverlo; memory.db pasó de {before} MiB a {after} MiB"
-        ),
+        (Lang::Es, 0) => format!("no se movió ninguna fila de vectores; memory.db pasó de {before} MiB a {after} MiB"),
         (Lang::Es, rows) => format!(
             "se movieron {rows} filas de vectores de {} bloques con huecos; memory.db pasó de {before} MiB a {after} MiB",
             moved.chunks
@@ -72,6 +70,8 @@ mod tests {
     #[test]
     fn the_report_says_when_nothing_moved() {
         let said = report(Lang::En, Compacted::default(), 2_097_152, 1_048_576);
-        assert_eq!(said, "no vector chunk had enough empty slots to move; memory.db went from 2.0 MiB to 1.0 MiB");
+        assert_eq!(said, "no vector rows were moved; memory.db went from 2.0 MiB to 1.0 MiB");
+        let said = report(Lang::Es, Compacted::default(), 2_097_152, 1_048_576);
+        assert_eq!(said, "no se movió ninguna fila de vectores; memory.db pasó de 2,0 MiB a 1,0 MiB");
     }
 }

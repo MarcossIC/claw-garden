@@ -5074,7 +5074,7 @@ async fn compact_on_a_compact_store_moves_nothing() {
 
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
     let said = stdout_of(&out);
-    assert!(said.starts_with("no vector chunk had enough empty slots to move; memory.db went from "), "{said}");
+    assert!(said.starts_with("no vector rows were moved; memory.db went from "), "{said}");
     let wal = std::fs::metadata(sandbox.data_dir().join("memory.db-wal")).map(|m| m.len()).unwrap_or(0);
     assert_eq!(wal, 0, "nothing left in the WAL");
 }
