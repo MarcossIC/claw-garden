@@ -854,14 +854,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count(&store, "SELECT count(*) FROM memory_vectors_chunks").await, 3);
+        let size = count(&store, "SELECT size FROM project_doc_vectors_chunks ORDER BY chunk_id LIMIT 1").await;
+        let chunks_for = |rows: u64| rows.div_ceil(size as u64) as i64;
+        let docs_chunks = chunks_for(3000);
+        assert_eq!(count(&store, "SELECT count(*) FROM project_doc_vectors_chunks").await, docs_chunks);
         super::run_maintenance_once(&store).await;
         assert_eq!(count(&store, "SELECT count(*) FROM memory_vectors_chunks").await, 2, "1.500 live rows need two chunks");
-        assert_eq!(count(&store, "SELECT count(*) FROM project_doc_vectors_chunks").await, 2);
+        let needed = chunks_for(1500);
+        assert_eq!(count(&store, "SELECT count(*) FROM project_doc_vectors_chunks").await, needed);
         assert_eq!(count(&store, "SELECT count(*) FROM memory_vectors").await, 1500);
         let events = store.metrics().take_events();
         let detail = &events[0].detail;
         use crate::metrics::DetailValue::Number;
-        assert_eq!((&detail["moved_chunks"], &detail["moved_rows"]), (&Number(4.0), &Number(2048.0)), "{detail:?}");
+        // Every chunk but the newest keeps half its rows, and moves them.
+        let (chunks, rows) = (2 + docs_chunks - 1, 1024 + (docs_chunks - 1) * size / 2);
+        let moved = (&Number(chunks as f64), &Number(rows as f64));
+        assert_eq!((&detail["moved_chunks"], &detail["moved_rows"]), moved, "{detail:?}");
     }
 
     #[tokio::test]
