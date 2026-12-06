@@ -1,6 +1,6 @@
 # storage — Especificación
 
-Fuente de verdad del comportamiento actual del almacenamiento: el outbox donde queda un save aceptado hasta que termina de guardarse, el apagado del daemon, la reinyección de lo pendiente al arrancar y la importación del volcado de versiones anteriores, la resolución del directorio de datos, el runner de migraciones y la verificación del esquema, el pooling del modelo y el re-embebido de un store CLS al arrancar, la descarga del modelo (la caché, los plazos de red, un hash por archivo fuera de los hilos del runtime y el origen `CLAWG_HF_BASE_URL`), el ciclo de vida del embedder (soltar el modelo ocioso, recargarlo desde la caché y repararla, recuperar un hilo de inferencia muerto, un solo tokenizer por proceso y la memoria que vuelve al sistema), los snapshots, `clawg backup` y `clawg restore`, la escritura de `workspace.md`, el log del daemon (su rotación y la versión en su primera línea), y lo que `clawg status`, MCP y el instalador dicen cuando la base no se puede abrir.
+Fuente de verdad del comportamiento actual del almacenamiento: el outbox donde queda un save aceptado hasta que termina de guardarse, el apagado del daemon, la reinyección de lo pendiente al arrancar y la importación del volcado de versiones anteriores, la resolución del directorio de datos, el runner de migraciones y la verificación del esquema, el pooling del modelo y el re-embebido de un store CLS al arrancar, la descarga del modelo (la caché, los plazos de red, un hash por archivo fuera de los hilos del runtime y el origen `CLAWG_HF_BASE_URL`), el ciclo de vida del embedder (soltar el modelo ocioso, recargarlo desde la caché y repararla, recuperar un hilo de inferencia muerto, un solo tokenizer por proceso y la memoria que vuelve al sistema), los snapshots, `clawg backup` y `clawg restore`, la compactación de las tablas de vectores y `clawg compact`, la escritura de `workspace.md`, el log del daemon (su rotación y la versión en su primera línea), y lo que `clawg status`, MCP y el instalador dicen cuando la base no se puede abrir.
 
 **Origen:**
 - [data-preservation](../../changes/archive/2026-10-12-data-preservation/proposal.md) (partes A + F), archivado el 2026-10-12.
@@ -31,6 +31,7 @@ Fuente de verdad del comportamiento actual del almacenamiento: el outbox donde q
 - [store-boundary](../../changes/archive/2026-11-12-store-boundary/proposal.md), archivado el 2026-11-12, que sale en 0.84.0 (SB1, SB2, SB4, SB5, SB6, SB7 y SB9, en «El límite del almacenamiento»: la conexión de SQLite es del núcleo, los errores de almacenamiento son un `StorageError` opaco con una sola traducción, `MemoryRuntime::close` dice si cerró y la superficie pública de `memory` es la que usan los otros crates). Sus R1 a R10 son SB1 a SB10 acá y en las demás specs, para no chocar con los ids de cada una. SB3 (las carpetas de un proyecto) está en [`specs/project`](../project/spec.md); SB8 está en [`specs/portability`](../portability/spec.md) (los imports en curso) y en [`specs/sharing`](../sharing/spec.md) (`sharing.json`). SB10, que un cliente no ve ningún cambio, es de conservación y no se consolida.
 - [save-pairs](../../changes/archive/2026-11-17-save-pairs/proposal.md), archivado el 2026-11-17, que sale en 0.88.0 (sólo «Un replay retoma donde quedó»: las piezas anotadas siembran los saves con que ya se emparejaron). El resto está en [`specs/disputes`](../disputes/spec.md) y [`specs/pieces`](../pieces/spec.md).
 - [domain-types](../../changes/archive/2026-11-20-domain-types/proposal.md), archivado el 2026-11-20, que sale en 0.90.0: el tipo y el estado de una fila se leen como `Stored<T>`, con `Other(texto)` para un nombre que este código no conoce, y los literales que el SQL compara son nombres conocidos. Sus R1, R3, R4 y R6 se numeran DT1, DT3, DT4 y DT6 aquí, al final de este archivo, para no chocar con los ids de cada spec. Su R2 y su R5 (la búsqueda, el listado y los filtros de la API) se numeran DT2 y DT5 en [`specs/retrieval`](../retrieval/spec.md), y usan las definiciones de «Nombre conocido» y «Nombre desconocido» de este archivo. Qué decide cada tipo con un nombre desconocido está en [DT4](#dt4-las-decisiones-se-toman-sobre-el-enum).
+- [store-compaction](../../changes/archive/2026-12-06-store-compaction/plan.md), «Compactación» (SC1 a SC4).
 
 ## Definiciones
 
@@ -1000,6 +1001,39 @@ Una base restaurada con plan `Pending` MUST abrir en el próximo arranque, que l
 - THEN falla nombrando el `-wal`, y `memory.db` y `backups/` quedan como estaban
 
 **Tests:** `restore_replaces_the_store_and_keeps_the_previous_one`, `restore_refuses_files_it_cannot_open_safely`, `restore_refuses_a_copy_with_commits_in_its_wal`, `restore_refuses_while_the_daemon_holds_the_store`, `a_restored_older_snapshot_migrates_on_the_next_open`, `restoring_the_oldest_kept_automatic_snapshot_survives_the_pruning` y `restore_onto_a_machine_without_a_data_directory` (`backup.rs`); `a_store_held_by_the_daemon_says_to_stop_it` y `restore_takes_a_file_and_a_profile` (`clawg-cli`).
+
+## Compactación
+
+sqlite-vec 0.1.9 inserta sólo en el bloque más nuevo de una partición (`vec0Update_InsertNextAvailableStep`) y libera un bloque sólo cuando queda vacío (`vec0Update_Delete_DeleteChunkIfEmpty`). El lugar que un borrado deja en un bloque anterior no se vuelve a usar, y el índice de docs borra y reinserta los pasajes de cada archivo que cambia (`replace_doc`, `crates/clawg-core/src/memory/project_docs/mod.rs`). La compactación (`crates/clawg-core/src/memory/upkeep/compaction.rs`) lee los bloques de `<tabla>_chunks` y los vivos de `<tabla>_rowids` en `memory_vectors` y `project_doc_vectors`.
+
+### SC1. Qué bloques se mueven
+
+En cada partición, los bloques con lugares vacíos MUST moverse, salvo el más nuevo, del más viejo al más nuevo, sólo cuando los lugares vacíos fuera del más nuevo suman un bloque o más (`chunks_to_move`). Un bloque lleno MUST NOT moverse.
+
+**Tests:** `fewer_holes_than_a_chunk_move_nothing`, `a_chunk_of_holes_moves_every_chunk_with_holes_but_the_newest`, `a_full_chunk_stays` y `a_partition_of_one_chunk_moves_nothing` (`compaction.rs`).
+
+### SC2. Mover un bloque no cambia ningún vector
+
+Las filas vivas de un bloque MUST moverse en una sola transacción (`move_chunk`): se leen, se borran, y el bloque queda vacío y se libera; se reinsertan con el mismo `rowid`, el mismo vector y la misma partición, y caen en el bloque más nuevo. Un bloque liberado desde que se planeó, o que ahora es el más nuevo de su partición, MUST quedar como está. Después de compactar, una partición MUST tener ⌈vivos / tamaño del bloque⌉ bloques, y una búsqueda MUST devolver los mismos ids en el mismo orden.
+
+#### Escenario
+- GIVEN una partición de docs con 3.000 pasajes, 2.000 de ellos reescritos por un reindexado
+- WHEN se compacta
+- THEN quedan 3 bloques, cada `rowid` vivo con su vector byte a byte, y las búsquedas de docs y de memorias devuelven lo mismo que antes
+
+**Tests:** `a_compacted_partition_holds_no_more_chunks_than_it_needs`, `every_live_row_keeps_its_vector`, `a_search_answers_the_same_after_a_compaction`, `a_partition_without_holes_is_left_as_it_is`, `the_memory_vectors_compact_too` y `a_second_compaction_moves_nothing` (`compaction.rs`).
+
+### SC3. El mantenimiento compacta todos los días
+
+La pasada de mantenimiento (`run_maintenance_once_at`, `crates/clawg-core/src/memory/upkeep/maintenance.rs`) MUST compactar las dos tablas, un bloque por llamada a la conexión, para que un save, una búsqueda o un hook esperen a lo sumo un bloque. Después MUST correr `optimize` sobre `project_doc_fts`. Un error MUST registrarse y cortar sólo la tabla donde pasó; los bloques ya movidos quedan movidos. El evento `maintenance` lleva `moved_chunks` y `moved_rows` ([`specs/metrics`](../metrics/spec.md)). Las páginas que libera quedan en la lista libre de SQLite, que las escrituras siguientes reutilizan: el archivo deja de crecer por los huecos, pero no se achica.
+
+**Tests:** `a_pass_compacts_the_vector_tables`, `a_pass_merges_the_docs_text_index` y `a_maintenance_pass_is_an_event_with_what_it_did` (`maintenance.rs`).
+
+### SC4. `clawg compact`
+
+`clawg compact [--profile P]` (`crates/clawg-cli/src/compact.rs`, `compact` en `compaction.rs`) MUST, con el daemon detenido y la base al día, igual que `clawg purge` (`open_to_rewrite`, `crates/clawg-core/src/memory/upkeep/secrets.rs`): compactar las dos tablas, correr `optimize` sobre `project_doc_fts` y `memory_fts`, y terminar con `VACUUM` y un checkpoint que vacía el WAL (`leave_no_old_copy`). Imprime cuántas filas movió de cuántos bloques, o que ninguno tenía huecos suficientes, y el tamaño de `memory.db` antes y después. Con el daemon corriendo MUST rechazarse sin escribir la base y decir que se lo pare con `clawg stop`. No escribe un snapshot antes: ningún contenido cambia, cada paso es atómico, y un snapshot sumaría una copia del tamaño de la base.
+
+**Tests:** `compact_gives_the_holes_back_to_the_disk` (`compaction.rs`), `the_report_names_what_moved_and_both_sizes` y `the_report_says_when_nothing_moved` (`compact.rs`), `compact_refuses_while_the_daemon_runs` y `compact_on_a_compact_store_moves_nothing` (`crates/clawg-cli/tests/binary.rs`).
 
 ## Mensajes y actualización
 
