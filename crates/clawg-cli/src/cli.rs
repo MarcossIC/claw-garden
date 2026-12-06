@@ -869,13 +869,13 @@ fn parse_label(raw: &str) -> Result<(String, String), String> {
 fn parse_since(raw: &str) -> Result<std::time::Duration, String> {
     let raw = raw.trim();
     let invalid = || format!("{raw:?} is not an age such as 30d or 12h");
-    let (number, unit) = raw.split_at(raw.len().saturating_sub(1));
-    let n: u64 = number.parse().map_err(|_| invalid())?;
-    let hours = match unit {
-        "d" => n.checked_mul(24).ok_or_else(invalid)?,
-        "h" => n,
+    let (number, hours_per_unit) = match (raw.strip_suffix('d'), raw.strip_suffix('h')) {
+        (Some(number), _) => (number, 24),
+        (_, Some(number)) => (number, 1),
         _ => return Err(invalid()),
     };
+    let n: u64 = number.parse().map_err(|_| invalid())?;
+    let hours = n.checked_mul(hours_per_unit).ok_or_else(invalid)?;
     Ok(std::time::Duration::from_secs(hours.checked_mul(3600).ok_or_else(invalid)?))
 }
 
@@ -2173,10 +2173,11 @@ mod tests {
         for bad in ["route", "=x", "route=", "a"] {
             assert!(parse_label(bad).is_err(), "{bad}");
         }
-        for bad in ["30", "d", "3w", "-1d", "99999999999999999d"] {
+        for bad in ["30", "d", "3w", "-1d", "99999999999999999d", "7日"] {
             assert!(parse_since(bad).is_err(), "{bad}");
         }
         assert_eq!(parse_since("1d"), Ok(std::time::Duration::from_secs(86_400)));
+        assert_eq!(parse_since("7d"), Ok(std::time::Duration::from_secs(7 * 86_400)));
     }
 
     #[test]
