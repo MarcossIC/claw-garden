@@ -252,12 +252,21 @@ impl MemoryStore {
         if vacuum == VacuumOnOpen::ConvertAfterMigrations {
             let size = |name: &str| std::fs::metadata(base_dir.join(name)).map(|m| m.len()).unwrap_or(0);
             let store = size("memory.db") + size("memory.db-wal");
-            match fs2::available_space(base_dir) {
-                Ok(available) if !room_to_convert(store, available) => log::warn!(
-                    "memory.db ({store} bytes) needs twice its size free on the disk to be rewritten so it gives its                      free pages back, and there are {available} bytes free; it works as before and the next start checks again"
-                ),
-                _ => {
-                    convert_to_incremental(&conn).await;
+            let available = fs2::available_space(base_dir);
+            if room_to_convert(store, available.as_ref().ok().copied()) {
+                convert_to_incremental(&conn).await;
+            } else {
+                match available {
+                    Ok(available) => log::warn!(
+                        "memory.db ({store} bytes) needs twice its size free on the disk to be rewritten so it gives \
+                         its free pages back, and there are {available} bytes free; it works as before and the next \
+                         start checks again"
+                    ),
+                    Err(e) => log::warn!(
+                        "could not read the free space on the disk of memory.db ({e}), which needs twice its size \
+                         free to be rewritten so it gives its free pages back; it works as before and the next start \
+                         checks again"
+                    ),
                 }
             }
         }
@@ -485,9 +494,10 @@ pub(crate) fn vacuum_on_open(plan: &SchemaPlan, auto_vacuum: i64) -> VacuumOnOpe
 
 /// Whether a disk with `available` free bytes has room to rewrite a store of
 /// `store` bytes: in WAL the `VACUUM` writes a temporary copy of the whole
-/// database and then the whole database again through the WAL.
-pub(crate) fn room_to_convert(store: u64, available: u64) -> bool {
-    available >= store.saturating_mul(2)
+/// database and then the whole database again through the WAL. A free space
+/// that could not be read (`None`) is no room: the next start reads it again.
+pub(crate) fn room_to_convert(store: u64, available: Option<u64>) -> bool {
+    available.is_some_and(|available| available >= store.saturating_mul(2))
 }
 
 /// Rewrites the database once with `auto_vacuum = INCREMENTAL`, so that the
@@ -2824,10 +2834,11 @@ mod tests {
 
     #[test]
     fn a_conversion_waits_for_twice_the_store_free_on_disk() {
-        assert!(room_to_convert(1_000, 2_000));
-        assert!(!room_to_convert(1_000, 1_999));
-        assert!(room_to_convert(0, 0), "a new file needs nothing");
-        assert!(!room_to_convert(u64::MAX, u64::MAX - 1), "no overflow");
+        assert!(room_to_convert(1_000, Some(2_000)));
+        assert!(!room_to_convert(1_000, Some(1_999)));
+        assert!(room_to_convert(0, Some(0)), "a new file needs nothing");
+        assert!(!room_to_convert(u64::MAX, Some(u64::MAX - 1)), "no overflow");
+        assert!(!room_to_convert(0, None), "a free space that cannot be read defers it");
     }
 
     #[test]
