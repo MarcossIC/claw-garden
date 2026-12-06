@@ -355,7 +355,7 @@ Las migraciones pendientes de un arranque MUST aplicarse en una sola transacció
 
 ### Checksums fijados
 
-Los checksums de las migraciones publicadas (hoy V1–V32) MUST coincidir con una lista fija en el código (`PINNED`, `crates/clawg-core/src/memory/store/migrations.rs:44`). Cambiar una migración publicada MUST romper un test. Una migración nueva agrega su fila a la lista en el mismo commit.
+Los checksums de las migraciones publicadas (hoy V1–V34) MUST coincidir con una lista fija en el código (`PINNED`, `crates/clawg-core/src/memory/store/migrations.rs:44`). Cambiar una migración publicada MUST romper un test. Una migración nueva agrega su fila a la lista en el mismo commit.
 
 **Test:** `published_migration_checksums_are_pinned` (`migrations.rs`).
 
@@ -490,7 +490,7 @@ Un binario anterior a V25 MUST NOT abrir una base en V25: la rechaza sin tocarla
 La decisión es pura (`schema_plan`, `backup.rs:93`). `MemoryStore::open` MUST calcularla antes de cualquier pragma y antes del runner (`check_schema`, `crates/clawg-core/src/memory/store/db.rs:418`, llamada en `db.rs:186`). Con `Newer` o `Diverged`, `open` MUST devolver `MemoryError::SchemaNewer` o `MemoryError::SchemaDiverged` (`crates/clawg-core/src/memory/store/error.rs:58` y `:64`) y MUST NOT escribir nada en `memory.db`. Los mensajes MUST decir las versiones, que nada cambió, y qué hacer: instalar la versión que la escribió o `clawg restore` de un backup anterior.
 
 #### Escenario: base más nueva
-- GIVEN una base en la última versión del binario, N (hoy V32), con una fila N + 1 agregada en `refinery_schema_history`
+- GIVEN una base en la última versión del binario, N (hoy V34), con una fila N + 1 agregada en `refinery_schema_history`
 - WHEN se abre
 - THEN el error es `SchemaNewer { db: N + 1, binary: N }`, nombra `clawg restore`, y `memory.db` es byte a byte igual
 
@@ -1019,7 +1019,7 @@ Las filas vivas de un bloque MUST moverse en una sola transacción (`move_chunk`
 #### Escenario
 - GIVEN una partición de docs con 3.000 pasajes, 2.000 de ellos reescritos por un reindexado
 - WHEN se compacta
-- THEN quedan 3 bloques, cada `rowid` vivo con su vector byte a byte, y las búsquedas de docs y de memorias devuelven lo mismo que antes
+- THEN quedan ⌈3.000 / 128⌉ = 24 bloques, cada `rowid` vivo con su vector byte a byte, y las búsquedas de docs y de memorias devuelven lo mismo que antes
 
 **Tests:** `a_compacted_partition_holds_no_more_chunks_than_it_needs`, `every_live_row_keeps_its_vector`, `a_search_answers_the_same_after_a_compaction`, `a_failed_move_leaves_the_chunk_as_it_was`, `a_partition_without_holes_is_left_as_it_is`, `the_memory_vectors_compact_too` y `a_second_compaction_moves_nothing` (`compaction.rs`).
 
