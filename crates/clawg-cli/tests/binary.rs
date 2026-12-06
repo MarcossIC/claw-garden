@@ -5045,6 +5045,40 @@ async fn the_installed_cursor_hook_runs_through_a_shell() {
     assert!(context.starts_with("clawg: el idioma de la persona es el español."), "{reply}");
 }
 
+// ── compacting the store ───────────────────────────────────────────────────
+
+#[tokio::test]
+async fn compact_refuses_while_the_daemon_runs() {
+    let sandbox = Sandbox::new();
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+    let db = sandbox.data_dir().join("memory.db");
+    let before = std::fs::metadata(&db).expect("the store").modified().expect("a time");
+
+    let out = sandbox.run(&["compact", "--profile", "dev"]);
+
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_of(&out));
+    assert!(stderr_of(&out).contains("clawg stop"), "{}", stderr_of(&out));
+    assert_eq!(std::fs::metadata(&db).expect("the store").modified().expect("a time"), before, "memory.db was not written");
+}
+
+#[tokio::test]
+async fn compact_on_a_compact_store_moves_nothing() {
+    let sandbox = Sandbox::new();
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+    assert_eq!(sandbox.run(&["stop", "--profile", "dev"]).status.code(), Some(0));
+    daemon.wait_for_exit(Duration::from_secs(5)).await;
+
+    let out = sandbox.run(&["compact", "--profile", "dev"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let said = stdout_of(&out);
+    assert!(said.starts_with("no vector chunk had enough empty slots to move; memory.db went from "), "{said}");
+    let wal = std::fs::metadata(sandbox.data_dir().join("memory.db-wal")).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(wal, 0, "nothing left in the WAL");
+}
+
 // ── purging a project delete ───────────────────────────────────────────────
 
 #[tokio::test]

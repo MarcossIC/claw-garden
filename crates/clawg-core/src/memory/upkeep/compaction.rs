@@ -11,8 +11,12 @@
 //! lays them out otherwise fails the tests below before it reaches a store.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension};
+
+use crate::memory::store::error::MemoryError;
+use crate::memory::upkeep::secrets::{leave_no_old_copy, open_to_rewrite};
 
 /// A `vec0` table a compaction works on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +138,26 @@ pub(crate) fn compact_tables(c: &mut Connection) -> rusqlite::Result<Compacted> 
             done.add(move_chunk(c, table, chunk)?);
         }
     }
+    Ok(done)
+}
+
+/// Compacts the store in `base_dir` and gives the pages that frees back to
+/// the disk: every `vec0` table, a merge of both text indexes, then a
+/// `VACUUM` and a checkpoint that empties the WAL.
+///
+/// Only on a stopped store that is up to date, as `clawg purge`: the lock is
+/// taken first, and nothing is written before every check passes. No snapshot
+/// is taken first: no memory, vector or passage changes, each chunk moves in
+/// its own transaction and the `VACUUM` is atomic, while a snapshot would add
+/// a copy the size of the store when the point is to make it smaller.
+pub fn compact(base_dir: &Path) -> Result<Compacted, MemoryError> {
+    let Some((_lock, mut c)) = open_to_rewrite(base_dir)? else {
+        return Ok(Compacted::default());
+    };
+    let done = compact_tables(&mut c)?;
+    c.execute("INSERT INTO project_doc_fts(project_doc_fts) VALUES ('optimize')", [])?;
+    c.execute("INSERT INTO memory_fts(memory_fts) VALUES ('optimize')", [])?;
+    leave_no_old_copy(c)?;
     Ok(done)
 }
 
@@ -376,6 +400,38 @@ mod tests {
         assert_eq!(before, 4);
         assert_eq!(after, 2, "1.792 live memories need two chunks");
         assert!(kept);
+    }
+
+    #[tokio::test]
+    async fn compact_gives_the_holes_back_to_the_disk() {
+        let dir = crate::test_dir::test_dir();
+        crate::memory::store::db::seed_on_disk(dir.path(), None).await;
+        let db = dir.path().join("memory.db");
+        let read = |db: &std::path::Path| {
+            let c = Connection::open(db).unwrap();
+            let rows = (vectors(&c, VectorTable::Docs), vectors(&c, VectorTable::Memories));
+            let memories: i64 = c.query_row("SELECT count(*) FROM memory", [], |r| r.get(0)).unwrap();
+            (rows, memories)
+        };
+        {
+            let mut c = Connection::open(&db).unwrap();
+            let tx = c.transaction().unwrap();
+            docs_with_holes(&tx);
+            insert(&tx, VectorTable::Memories, "", 1..=3000);
+            delete(&tx, VectorTable::Memories, (1..=3000).filter(|id| id % 2 == 0));
+            tx.commit().unwrap();
+        }
+        let before = read(&db);
+        let size_before = std::fs::metadata(&db).unwrap().len();
+
+        let moved = compact(dir.path()).unwrap();
+
+        assert_eq!(moved, Compacted { chunks: 4, rows: 682 + 1024 });
+        let size_after = std::fs::metadata(&db).unwrap().len();
+        assert!(size_after + 2 * 1024 * 1536 < size_before, "{size_before} bytes before, {size_after} after");
+        let wal = std::fs::metadata(dir.path().join("memory.db-wal")).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(wal, 0, "nothing left in the WAL");
+        assert_eq!(read(&db), before);
     }
 
     #[tokio::test]

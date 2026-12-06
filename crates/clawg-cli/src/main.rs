@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clawg_cli::backup;
+use clawg_cli::compact;
 use clawg_cli::cli::{
     is_bare_invocation, is_hook_invocation, preferences_profile, sharing_profile, Cli, Command,
     PreferencesAction, ProfileArg, SetPreference, SetupClient, UnsetPreference,
@@ -213,6 +214,12 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
         Command::Secrets { mask_reasons, yes, profile } => {
             let base_dir = data_dir(profile.resolve()?)?;
             println!("{}", secrets::command(&base_dir, mask_reasons, yes)?);
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Compact { profile } => {
+            let base_dir = data_dir(profile.resolve()?)?;
+            println!("{}", compact::command(&base_dir)?);
             Ok(ExitCode::SUCCESS)
         }
 

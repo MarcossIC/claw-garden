@@ -429,7 +429,7 @@ pub fn mask_reasons(base_dir: &Path) -> Result<MaskedReasons, MemoryError> {
 /// The store, locked against every other clawg and at a schema this binary
 /// writes, or `None` when it has never been migrated and so holds nothing.
 /// Nothing is written before every check passes.
-fn open_to_rewrite(base_dir: &Path) -> Result<Option<(StoreLock, rusqlite::Connection)>, MemoryError> {
+pub(crate) fn open_to_rewrite(base_dir: &Path) -> Result<Option<(StoreLock, rusqlite::Connection)>, MemoryError> {
     let path = base_dir.join("memory.db");
     if !path.exists() {
         return Err(BackupError::NoStore { path }.into());
@@ -446,7 +446,7 @@ fn open_to_rewrite(base_dir: &Path) -> Result<Option<(StoreLock, rusqlite::Conne
 }
 
 /// Rebuilds the file and empties the WAL after a rewrite, then closes it.
-fn leave_no_old_copy(c: rusqlite::Connection) -> Result<(), MemoryError> {
+pub(crate) fn leave_no_old_copy(c: rusqlite::Connection) -> Result<(), MemoryError> {
     // Pages freed long before this rewrite (every merge of the text index
     // frees some) still hold whatever they held, and `secure_delete` only
     // zeroes pages freed from now on. Rebuilding the file leaves no free

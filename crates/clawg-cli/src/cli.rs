@@ -79,6 +79,15 @@ pub enum Command {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Compact the memory store and give the space its empty vector slots hold
+    /// back to the disk: moves the vectors out of chunks with empty slots,
+    /// merges the text indexes and rebuilds the file. Memories, vectors and
+    /// passages stay as they are, and no snapshot is taken first: run
+    /// `clawg backup` before it to keep one. The daemon must be stopped.
+    Compact {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Replace the memory store with a snapshot. The daemon must be stopped;
     /// the store being replaced is snapshotted first.
     Restore {

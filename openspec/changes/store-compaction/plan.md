@@ -125,5 +125,8 @@ Leer `<t>_chunks` y `<t>_rowids` ata el código al formato de sqlite-vec 0.1.9. 
 - Paso 1: se sumó `a_partition_of_one_chunk_moves_nothing`, que fija el caso de una partición con un solo bloque y el de ninguno.
 - Paso 3: H12 comprueba que `project_doc_fts_data` queda con menos filas y que una búsqueda devuelve lo mismo, no que quede un solo segmento: FTS5 no expone la cantidad de segmentos en SQL, y leerla obligaría a decodificar su registro de estructura.
 - Paso 3: `a_maintenance_pass_is_an_event_with_what_it_did` suma `moved_chunks` y `moved_rows` a las claves que espera.
+- Paso 4: H14 se prueba en `clawg-core` (`compaction::tests::compact_gives_the_holes_back_to_the_disk`, sobre una base en disco) y no en `binary.rs`. Los tests del binario abren `memory.db` sin sqlite-vec, así que no pueden sembrar vectores con huecos; el binario prueba H13 y H15, que no los necesitan.
+- Paso 4: los tests del binario se escribieron junto con el comando. Sin el comando fallan porque `clap` rechaza `compact` (sale con 2, no con 0 ni con 1). El test de `compact` en `clawg-core` sí se vio fallar antes, contra una función vacía.
+- Paso 4: `clawg compact` sobre una base que nunca se migró no hace nada y termina en 0 (`open_to_rewrite` devuelve `None`).
 
 ## Verificación

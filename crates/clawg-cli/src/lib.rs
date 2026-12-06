@@ -27,6 +27,7 @@
 pub mod backup;
 pub mod cli;
 pub mod client;
+pub mod compact;
 pub mod daemon;
 #[cfg(windows)]
 pub mod detach;
