@@ -115,4 +115,21 @@ Lo que se pierde: no se puede leer el texto desde el FTS ni reconstruirlo con `'
 
 ## Registro
 
+- El plan se aprobó al pedir su implementación, el 2026-12-06. Se implementa en la nube, sin acceso a `cdn.pyke.io`, de donde `ort-sys` baja ONNX Runtime al compilar: se compiló contra la 1.24.2 de la rueda de PyPI con `ORT_LIB_LOCATION` y `ORT_PREFER_DYNAMIC_LINK=1`. No cambia nada del repositorio.
+- Paso 1: `dump` arma el texto indexado de la fila de `project_doc_chunk` sólo cuando el FTS tiene una fila con ese `rowid`, así que sigue comprobando que cada pasaje tiene su entrada léxica.
+- Paso 2: H4 pasa también antes de V33: con contenido propio, el `DELETE` por `rowid` funciona. Protege `contentless_delete=1` (sin esa opción, el `DELETE` falla) y se vio fallar H2 sin la migración. Los tres tests que cuentan las migraciones aplicadas (`a_v8_database_opens_unchanged_under_grouped_migrations`, `idempotent_migrations_second_open` y `e2e_store_smoke`, en `db.rs`) pasan a 33 en ese commit y a 34 en el de V34; no estaban en la lista del plan.
+- Paso 3, la medición del tamaño de bloque. Una base con 19 particiones que suman 108.028 vectores, la más grande de 24.831, con el binario de test de debug, en Linux con 4 núcleos; 10 búsquedas de calentamiento y 200 medidas con `k = 50` sobre la partición más grande. El ruido entre corridas es grande, así que se corrió cinco veces. Cociente del p95 contra el de 1.024, umbral 1,25:
+
+  | N | corrida 1 | 2 | 3 | 4 | 5 |
+  |---|---|---|---|---|---|
+  | 256 | 1,06 | 1,16 | 1,08 | 0,90 | 0,85 |
+  | 128 | 1,09 | 0,98 | 1,10 | 0,86 | 0,89 |
+  | 64 | 1,03 | **1,26** | 1,18 | 1,03 | 1,02 |
+
+  64 pasó el umbral en una corrida de cinco, así que se eligió **128**, el más chico que lo cumple en todas. En esa base el archivo pasó de 170,6 MiB con 1.024 a 162,9 MiB con 128.
+- Paso 3, el tiempo de la migración. Una base en V32 con esos 108.028 pasajes y 87,9 MiB de texto: V33 y V34 juntas tardaron 17,3 s con el binario de debug (umbral 20 s). Después de la conversión a `INCREMENTAL` y un `incremental_vacuum`, el archivo bajó de 404,6 a 291,9 MiB.
+- Paso 4: `a_partition_without_holes_is_left_as_it_is` borra un lugar menos que un bloque (`size - 1`) en vez de 300, que con bloques de 128 ya son más de uno. Con 1.024 borra 1.023: el caso borde, más fuerte que antes. `a_compacted_partition_holds_no_more_chunks_than_it_needs` deja de fijar los 5 bloques de antes, que dependen de cómo sqlite-vec reusa los lugares del bloque más nuevo, y pide al menos dos bloques de más; lo que fija igual que antes es el después, ⌈3.000 / tamaño⌉. `compact_gives_the_holes_back_to_the_disk` y `a_table_whose_chunks_lost_their_rowids_is_left_alone` calculan los bloques y las filas que se mueven con el tamaño leído.
+- Paso 5: los vectores del test se arman con splitmix64 en [−1, 1]. Con los de `compaction.rs`, que repiten un patrón lineal, muchas distancias empatan y el orden entre empates cambió con la nueva disposición de bloques, como ya dice SC2 de [`specs/storage`](../../specs/storage/spec.md). Con vectores sin empates, H7 compara las listas enteras con su distancia. En `prod`, dos pasajes con el mismo texto indexado tienen el mismo vector, y entre ellos el orden puede cambiar: la medición del paso 8 lo dirá si alguna de sus búsquedas lo toca.
+- Pasos 1 a 6 hechos. Queda la revisión (paso 7), sin el CLI de Cursor en la nube, y la medición sobre la copia de `prod` (paso 8), que es local.
+
 ## Verificación
