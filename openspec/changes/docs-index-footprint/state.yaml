@@ -1,10 +1,10 @@
 change: docs-index-footprint
 objective: "3"
 depends_on: []
-phase: explore
+phase: plan
 artifacts:
   exploration: draft  # H2, H3 y H5 verificados contra develop (664ee1e); A recomendada, B con puerta
-  plan: pending
+  plan: draft  # parte A: V33 (FTS sin contenido) y V34 (bloques de vectores más chicos); espera la aprobación de la persona
   apply: pending
   verify: pending
   archive: pending
