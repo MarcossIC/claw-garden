@@ -1008,24 +1008,24 @@ sqlite-vec 0.1.9 inserta sólo en el bloque más nuevo de una partición (`vec0U
 
 ### SC1. Qué bloques se mueven
 
-En cada partición, los bloques con lugares vacíos MUST moverse, salvo el más nuevo, del más viejo al más nuevo, sólo cuando los lugares vacíos fuera del más nuevo suman un bloque o más (`chunks_to_move`). Un bloque lleno MUST NOT moverse.
+En cada partición, los bloques con lugares vacíos MUST moverse, salvo el más nuevo, del más viejo al más nuevo, sólo cuando los lugares vacíos fuera del más nuevo suman un bloque o más (`chunks_to_move`). Un bloque lleno MUST NOT moverse. Una tabla en la que algún bloque de `<tabla>_vector_chunks00` no está guardado bajo su id (el rowid oculto distinto de su columna `rowid`) MUST quedar como está: sqlite-vec lee los vectores de un bloque por el primero y lo libera por la segunda, y una base escrita sólo por 0.1.9 los tiene iguales.
 
-**Tests:** `fewer_holes_than_a_chunk_move_nothing`, `a_chunk_of_holes_moves_every_chunk_with_holes_but_the_newest`, `a_full_chunk_stays` y `a_partition_of_one_chunk_moves_nothing` (`compaction.rs`).
+**Tests:** `fewer_holes_than_a_chunk_move_nothing`, `a_chunk_of_holes_moves_every_chunk_with_holes_but_the_newest`, `a_full_chunk_stays`, `a_partition_of_one_chunk_moves_nothing` y `a_table_whose_chunks_lost_their_rowids_is_left_alone` (`compaction.rs`).
 
 ### SC2. Mover un bloque no cambia ningún vector
 
-Las filas vivas de un bloque MUST moverse en una sola transacción (`move_chunk`): se leen, se borran, y el bloque queda vacío y se libera; se reinsertan con el mismo `rowid`, el mismo vector y la misma partición, y caen en el bloque más nuevo. Un bloque liberado desde que se planeó, o que ahora es el más nuevo de su partición, MUST quedar como está. Después de compactar, una partición MUST tener ⌈vivos / tamaño del bloque⌉ bloques, y una búsqueda MUST devolver los mismos ids en el mismo orden.
+Las filas vivas de un bloque MUST moverse en una sola transacción (`move_chunk`): se leen, se borran, y el bloque queda vacío y se libera; se reinsertan con el mismo `rowid`, el mismo vector y la misma partición, y caen en el bloque más nuevo. Un error a mitad MUST dejar el bloque, sus filas y sus vectores como estaban. Un bloque liberado desde que se planeó, o que ahora es el más nuevo de su partición, MUST quedar como está. Después de compactar, una partición que SC1 manda mover MUST tener ⌈vivos / tamaño del bloque⌉ bloques, y una búsqueda MUST devolver los mismos ids en el mismo orden, salvo entre vectores idénticos: sqlite-vec recorre los bloques en orden y, en un empate exacto de distancia, gana la fila del bloque anterior, así que una fila movida puede quedar detrás de su gemela.
 
 #### Escenario
 - GIVEN una partición de docs con 3.000 pasajes, 2.000 de ellos reescritos por un reindexado
 - WHEN se compacta
 - THEN quedan 3 bloques, cada `rowid` vivo con su vector byte a byte, y las búsquedas de docs y de memorias devuelven lo mismo que antes
 
-**Tests:** `a_compacted_partition_holds_no_more_chunks_than_it_needs`, `every_live_row_keeps_its_vector`, `a_search_answers_the_same_after_a_compaction`, `a_partition_without_holes_is_left_as_it_is`, `the_memory_vectors_compact_too` y `a_second_compaction_moves_nothing` (`compaction.rs`).
+**Tests:** `a_compacted_partition_holds_no_more_chunks_than_it_needs`, `every_live_row_keeps_its_vector`, `a_search_answers_the_same_after_a_compaction`, `a_failed_move_leaves_the_chunk_as_it_was`, `a_partition_without_holes_is_left_as_it_is`, `the_memory_vectors_compact_too` y `a_second_compaction_moves_nothing` (`compaction.rs`).
 
 ### SC3. El mantenimiento compacta todos los días
 
-La pasada de mantenimiento (`run_maintenance_once_at`, `crates/clawg-core/src/memory/upkeep/maintenance.rs`) MUST compactar las dos tablas, un bloque por llamada a la conexión, para que un save, una búsqueda o un hook esperen a lo sumo un bloque. Después MUST correr `optimize` sobre `project_doc_fts`. Un error MUST registrarse y cortar sólo la tabla donde pasó; los bloques ya movidos quedan movidos. El evento `maintenance` lleva `moved_chunks` y `moved_rows` ([`specs/metrics`](../metrics/spec.md)). Las páginas que libera quedan en la lista libre de SQLite, que las escrituras siguientes reutilizan: el archivo deja de crecer por los huecos, pero no se achica.
+La pasada de mantenimiento (`run_maintenance_once_at`, `crates/clawg-core/src/memory/upkeep/maintenance.rs`) MUST compactar las dos tablas, un bloque por llamada a la conexión, para que un save, una búsqueda o un hook esperen a lo sumo un bloque. Después MUST correr `optimize` sobre `project_doc_fts`, que lo deja en un solo segmento. Un error MUST registrarse y cortar sólo la tabla donde pasó; los bloques ya movidos quedan movidos. El evento `maintenance` lleva `moved_chunks` y `moved_rows` ([`specs/metrics`](../metrics/spec.md)). Las páginas que libera quedan en la lista libre de SQLite, que las escrituras siguientes reutilizan: el archivo deja de crecer por los huecos, pero no se achica.
 
 **Tests:** `a_pass_compacts_the_vector_tables`, `a_pass_merges_the_docs_text_index` y `a_maintenance_pass_is_an_event_with_what_it_did` (`maintenance.rs`).
 

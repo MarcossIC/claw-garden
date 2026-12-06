@@ -62,9 +62,19 @@ impl Compacted {
     }
 }
 
-/// The chunks of `table` a compaction moves, partition by partition.
+/// The chunks of `table` a compaction moves, partition by partition, or none
+/// when a chunk's vectors are not stored under its id. sqlite-vec reads a
+/// chunk's vectors by the hidden rowid of `<table>_vector_chunks00` and frees
+/// them by its `rowid` column; a store written only by 0.1.9 keeps the two
+/// equal, and where they differ a move would free a blob it never read.
 pub(crate) fn plan(c: &Connection, table: VectorTable) -> rusqlite::Result<Vec<i64>> {
     let name = table.name();
+    let misplaced: i64 =
+        c.query_row(&format!("SELECT count(*) FROM {name}_vector_chunks00 WHERE _rowid_ <> rowid"), [], |r| r.get(0))?;
+    if misplaced > 0 {
+        log::warn!("compaction: {misplaced} chunks of {name} are not stored under their id; {name} is left as it is");
+        return Ok(Vec::new());
+    }
     let live: HashMap<i64, i64> = c
         .prepare(&format!("SELECT chunk_id, count(*) FROM {name}_rowids GROUP BY chunk_id"))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -506,6 +516,24 @@ mod tests {
         .await;
         assert!(failed, "the move was cut");
         assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn a_table_whose_chunks_lost_their_rowids_is_left_alone() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let (planned, docs) = on(&store, |c| {
+            insert(c, VectorTable::Memories, "", 1..=3000);
+            delete(c, VectorTable::Memories, (1..=3000).filter(|id| id % 2 == 0));
+            docs_with_holes(c);
+            // sqlite-vec reads a chunk's vectors by the table's hidden rowid
+            // and frees it by the `rowid` column; once they differ, a move
+            // would free a blob it did not read.
+            c.execute("UPDATE memory_vectors_vector_chunks00 SET rowid = rowid + 1000", []).unwrap();
+            (plan(c, VectorTable::Memories).unwrap(), plan(c, VectorTable::Docs).unwrap())
+        })
+        .await;
+        assert_eq!(planned, Vec::<i64>::new());
+        assert_eq!(docs.len(), 2, "the other table is compacted as before");
     }
 
     #[tokio::test]
