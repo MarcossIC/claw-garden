@@ -140,7 +140,7 @@ Aprobada por la persona el 2026-12-06, después de la ronda 2: todo tiene que se
 - H17. Dada una base de una versión anterior, con migraciones pendientes, memorias y vectores, cuando se abre, entonces MUST migrarse con su `pre-migration`, quedar en `INCREMENTAL` y conservar cada memoria y cada vector → `db::tests::an_older_store_migrates_and_then_converts`
 - H18. Dada una base al día con `auto_vacuum = NONE` y sin memorias, cuando se abre, entonces MUST quedar en `INCREMENTAL` sin escribir ningún snapshot → `db::tests::an_empty_store_converts_without_a_snapshot`
 - H19. Dada la decisión al abrir, entonces una base nueva MUST fijar el modo antes de WAL, una existente en `NONE` MUST convertirse después de migrar, y una ya incremental MUST NOT reescribirse → `db::tests::what_an_open_does_with_the_vacuum_mode` (pura)
-- H20. Dada una base en `NONE` que no se puede reescribir al abrir, cuando se abre, entonces MUST abrir igual, con sus datos, y quedar en `NONE` para el próximo intento → `db::tests::a_conversion_that_fails_leaves_the_store_open_as_it_was`
+- H20. Dada una base en `NONE` cuya reescritura falla, entonces la conversión MUST NOT cambiar sus datos ni su modo, y el intento siguiente MUST convertirla → `db::tests::a_conversion_that_fails_leaves_the_store_as_it_was`
 - H21. Dada una base incremental con páginas libres, cuando corre una pasada de mantenimiento, entonces la lista libre MUST quedar vacía y el evento MUST llevar `returned_pages` → `maintenance::tests::a_pass_gives_the_free_pages_back_to_the_disk`
 - No cambia nada fuera de `crates/clawg-core/src/memory/store/db.rs`, `crates/clawg-core/src/memory/upkeep/maintenance.rs`, sus tests, `openspec/specs/storage/spec.md`, `openspec/specs/metrics/spec.md`, `docs/reference/commands.md` y `docs/reference/data-profiles.md`.
 
@@ -174,6 +174,7 @@ Aprobada por la persona el 2026-12-06, después de la ronda 2: todo tiene que se
 - Paso 4: los tests del binario se escribieron junto con el comando. Sin el comando fallan porque `clap` rechaza `compact` (sale con 2, no con 0 ni con 1). El test de `compact` en `clawg-core` sí se vio fallar antes, contra una función vacía.
 - Paso 4: `clawg compact` sobre una base que nunca se migró no hace nada y termina en 0 (`open_to_rewrite` devuelve `None`).
 
+- Paso 8: H20 prueba `convert_to_incremental` y no `open`. Para que la base abra pero el `VACUUM` falle hace falta algo que no frene a las migraciones. Otra conexión escribiendo frena las dos, y un lector en WAL no frena el `VACUUM` (comprobado con Python). La conversión se corre dentro de una transacción abierta, que SQLite rechaza igual que una reescritura sin lugar en el disco. Que `open` no falle por ella lo da su firma: devuelve `bool` y `open` no la propaga.
 - Después de la revisión de la ronda 1:
   - H10: `a_failed_move_leaves_the_chunk_as_it_was` corta `move_chunk` con un `TEMP TRIGGER` sobre `memory_vectors_rowids` que aborta el insert de la última fila del bloque, después de borrar todas las filas y liberar el bloque. Con `move_chunk` sin transacción, el test falla (se probó cambiando la transacción por la conexión y quitando el `commit`).
   - H12: `a_pass_merges_the_docs_text_index` cuenta los segmentos con `count(DISTINCT segid)` de `project_doc_fts_idx`: más de uno antes, uno después.

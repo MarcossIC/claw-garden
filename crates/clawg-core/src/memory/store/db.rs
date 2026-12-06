@@ -204,6 +204,12 @@ impl MemoryStore {
         // First, before any pragma: switching the journal mode rewrites the
         // file header, and a database this binary refuses must stay untouched.
         let plan = check_schema(&conn).await?;
+        let auto_vacuum: i64 =
+            conn.call(|c| c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))).await.map_err(MemoryError::from)?;
+        let vacuum = vacuum_on_open(&plan, auto_vacuum);
+        if vacuum == VacuumOnOpen::SetBeforeWal {
+            conn.call(|c| c.execute_batch("PRAGMA auto_vacuum = INCREMENTAL")).await.map_err(MemoryError::from)?;
+        }
         // WAL plus synchronous=NORMAL: a commit appends without an fsync,
         // which the checkpoint pays instead, and a snapshot reading on its
         // own connection does not stop this one from writing. Set before the
@@ -243,6 +249,9 @@ impl MemoryStore {
             .map_err(MemoryError::from)??;
         }
         run_migrations(&conn).await?;
+        if vacuum == VacuumOnOpen::ConvertAfterMigrations {
+            convert_to_incremental(&conn).await;
+        }
         Ok(Self {
             conn,
             knn_latency: Arc::new(KnnLatency::new()),
@@ -464,6 +473,37 @@ pub(crate) fn vacuum_on_open(plan: &SchemaPlan, auto_vacuum: i64) -> VacuumOnOpe
         (_, 1 | 2) => VacuumOnOpen::Nothing,
         (SchemaPlan::Fresh, _) => VacuumOnOpen::SetBeforeWal,
         _ => VacuumOnOpen::ConvertAfterMigrations,
+    }
+}
+
+/// Rewrites the database once with `auto_vacuum = INCREMENTAL`, so that the
+/// maintenance pass can give its free pages back to the disk from then on,
+/// and says whether it did. Never fatal: a rewrite that fails (no room on
+/// the disk for the copy, a transaction in the way) leaves the mode as it
+/// was, the store opens as before, and the next open tries again.
+async fn convert_to_incremental(conn: &Connection) -> bool {
+    let started = std::time::Instant::now();
+    let converted = conn
+        .call(|c| -> rusqlite::Result<i64> {
+            c.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+            // The rewrite went through the WAL whole.
+            c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+        })
+        .await;
+    match converted {
+        Ok(2) => {
+            log::info!("memory.db now gives its free pages back to the disk; rewriting it took {} ms", started.elapsed().as_millis());
+            true
+        }
+        Ok(mode) => {
+            log::warn!("memory.db kept auto_vacuum {mode} after its rewrite; the next start tries again");
+            false
+        }
+        Err(e) => {
+            log::warn!("could not rewrite memory.db to give its free pages back ({e}); it opens as it was and the next start tries again");
+            false
+        }
     }
 }
 
@@ -2773,6 +2813,121 @@ mod tests {
             assert_eq!(vacuum_on_open(&plan, 2), VacuumOnOpen::Nothing, "{plan:?} incremental");
             assert_eq!(vacuum_on_open(&plan, 1), VacuumOnOpen::Nothing, "{plan:?} full");
         }
+    }
+
+    /// `PRAGMA auto_vacuum` and `PRAGMA journal_mode` of an open store.
+    async fn vacuum_and_journal(store: &MemoryStore) -> (i64, String) {
+        store
+            .conn
+            .call(|c| -> rusqlite::Result<(i64, String)> {
+                Ok((c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?, c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?))
+            })
+            .await
+            .unwrap()
+    }
+
+    fn snapshots_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(crate::paths::backups_dir(dir))
+            .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Every memory and every memory vector of the file in `dir`, read on a
+    /// connection of its own.
+    fn rows_in(dir: &Path) -> (Vec<(i64, String)>, Vec<(i64, Vec<u8>)>) {
+        ensure_vec0_registered();
+        let c = rusqlite::Connection::open(dir.join("memory.db")).unwrap();
+        let memories = c
+            .prepare("SELECT id, content FROM memory ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let vectors = c
+            .prepare("SELECT rowid, embedding FROM memory_vectors ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        (memories, vectors)
+    }
+
+    #[tokio::test]
+    async fn a_new_store_is_born_returning_its_free_pages() {
+        let dir = crate::test_dir::test_dir();
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+        let (vacuum, journal) = vacuum_and_journal(&store).await;
+        store.conn.clone().close().await.unwrap();
+        assert_eq!(vacuum, 2, "INCREMENTAL");
+        assert!(journal.eq_ignore_ascii_case("wal"), "{journal}");
+        assert_eq!(snapshots_in(dir.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn an_older_store_migrates_and_then_converts() {
+        let dir = crate::test_dir::test_dir();
+        seed_on_disk(dir.path(), Some(31)).await;
+        {
+            let c = rusqlite::Connection::open(dir.path().join("memory.db")).unwrap();
+            for id in 1..=1500i64 {
+                let v: Vec<u8> = (0..384i64).flat_map(|i| ((id * 384 + i) as f32).to_le_bytes()).collect();
+                c.execute("INSERT INTO memory_vectors (rowid, embedding) VALUES (?1, ?2)", rusqlite::params![id, v]).unwrap();
+            }
+            c.execute("DELETE FROM memory_vectors WHERE rowid > 1000", []).unwrap();
+        }
+        let before = rows_in(dir.path());
+        assert_eq!((before.0.len(), before.1.len()), (1, 1000));
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+        let (vacuum, _) = vacuum_and_journal(&store).await;
+        let version: i64 =
+            store.conn.call(|c| c.query_row("SELECT max(version) FROM refinery_schema_history", [], |r| r.get(0))).await.unwrap();
+        store.conn.clone().close().await.unwrap();
+
+        assert_eq!(vacuum, 2, "INCREMENTAL");
+        assert_eq!(version, 32, "migrated");
+        let snapshots = snapshots_in(dir.path());
+        assert!(snapshots.len() == 1 && snapshots[0].ends_with("-pre-migration.db"), "{snapshots:?}");
+        assert_eq!(rows_in(dir.path()), before);
+    }
+
+    #[tokio::test]
+    async fn an_empty_store_converts_without_a_snapshot() {
+        let dir = crate::test_dir::test_dir();
+        seed_on_disk(dir.path(), None).await;
+        rusqlite::Connection::open(dir.path().join("memory.db")).unwrap().execute("DELETE FROM memory", []).unwrap();
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+        let (vacuum, journal) = vacuum_and_journal(&store).await;
+        store.conn.clone().close().await.unwrap();
+
+        assert_eq!(vacuum, 2, "INCREMENTAL");
+        assert!(journal.eq_ignore_ascii_case("wal"), "{journal}");
+        assert_eq!(snapshots_in(dir.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_conversion_that_fails_leaves_the_store_as_it_was() {
+        let dir = crate::test_dir::test_dir();
+        seed_on_disk(dir.path(), None).await;
+        let before = rows_in(dir.path());
+        let conn = Connection::open(dir.path().join("memory.db")).await.unwrap();
+        // SQLite refuses a VACUUM inside a transaction, as it refuses one
+        // with no room on the disk for the copy: the rewrite fails whole.
+        conn.call(|c| c.execute_batch("BEGIN; SELECT count(*) FROM memory;")).await.unwrap();
+
+        let failed = convert_to_incremental(&conn).await;
+        conn.call(|c| c.execute_batch("ROLLBACK")).await.unwrap();
+        let after_failure: i64 = conn.call(|c| c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))).await.unwrap();
+        let converted = convert_to_incremental(&conn).await;
+        conn.close().await.unwrap();
+
+        assert!(!failed);
+        assert_eq!(after_failure, 0, "the mode stays as it was");
+        assert!(converted, "the next try converts it");
+        assert_eq!(rows_in(dir.path()), before);
     }
 
     /// WAL-1 — production open() path reports journal_mode "wal" on read-back.
