@@ -7379,6 +7379,34 @@ async fn delete_with_usage(h: &Harness, project: &str) -> i64 {
 }
 
 #[tokio::test]
+async fn a_run_that_ends_after_its_project_is_deleted_is_recorded_without_it() {
+    use clawg_core::usage::store::{UsageDb, USAGE_FILE};
+    let h = Harness::start_with_usage().await;
+    let gone = registered(&h, "/work/gone").await;
+    hook_event(&h, json!({ "agent_id": "cursor-review", "project_id": gone, "session_id": "r-gone", "event": "start" })).await;
+    let (status, deleted) = h.post_json("/v1/projects/delete", json!({ "project_id": gone })).await;
+    assert_eq!(status, 200, "{deleted}");
+
+    let usage = json!({ "input": 1, "output": 2, "cache_read": 0, "cache_write": 0, "reasoning": 0 });
+    let end = json!({ "session_id": "r-gone", "reason": "completed", "usage": usage, "model": "auto", "verdict": "clean" });
+    assert_eq!(h.post_json("/v1/sessions/end", end).await.0, 204);
+
+    let path = h.ctx.runtime.base_dir.join(USAGE_FILE);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let db = UsageDb::open_read_only(&path).expect("usage.db");
+        let rows = db.responses_since(0).expect("responses");
+        drop(db);
+        if let [row] = rows.as_slice() {
+            assert_eq!((row.agent.as_str(), row.project_id.as_deref()), ("cursor-review", None));
+            return;
+        }
+        assert!(Instant::now() < deadline, "the usage record has {} responses", rows.len());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
 async fn undoing_a_project_delete_gives_its_usage_back() {
     let h = Harness::start_with_usage().await;
     let app = registered(&h, "/work/app").await;
