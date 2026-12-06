@@ -121,12 +121,55 @@ Leer `<t>_chunks` y `<t>_rowids` ata el código al formato de sqlite-vec 0.1.9. 
 ## Registro
 
 - Plan aprobado por la persona el 2026-12-06.
-- Paso 2: H10 no tiene test propio. Para cortar `move_chunk` a mitad de su transacción haría falta el `progress_handler` de rusqlite, que viene con la feature `hooks` (el workspace no la compila: `Cargo.toml:35`), o un parámetro sólo para el test. Las dos cosas agregan algo sin un uso real. La atomicidad sale de que `move_chunk` lee, borra e inserta dentro de un solo `c.transaction()` … `commit()`, y un error devuelto antes del `commit` descarta la transacción.
+- Paso 2: H10 quedó sin test propio, con el motivo de que cortar `move_chunk` a mitad pedía la feature `hooks` de rusqlite o un parámetro sólo para el test. La revisión mostró una tercera forma que no agrega nada, y H10 se cubrió después (abajo).
 - Paso 1: se sumó `a_partition_of_one_chunk_moves_nothing`, que fija el caso de una partición con un solo bloque y el de ninguno.
-- Paso 3: H12 comprueba que `project_doc_fts_data` queda con menos filas y que una búsqueda devuelve lo mismo, no que quede un solo segmento: FTS5 no expone la cantidad de segmentos en SQL, y leerla obligaría a decodificar su registro de estructura.
+- Paso 3: H12 comprobaba sólo que `project_doc_fts_data` quedara con menos filas. La revisión mostró que los segmentos se cuentan en `%_idx`, y H12 se completó después (abajo).
 - Paso 3: `a_maintenance_pass_is_an_event_with_what_it_did` suma `moved_chunks` y `moved_rows` a las claves que espera.
 - Paso 4: H14 se prueba en `clawg-core` (`compaction::tests::compact_gives_the_holes_back_to_the_disk`, sobre una base en disco) y no en `binary.rs`. Los tests del binario abren `memory.db` sin sqlite-vec, así que no pueden sembrar vectores con huecos; el binario prueba H13 y H15, que no los necesitan.
 - Paso 4: los tests del binario se escribieron junto con el comando. Sin el comando fallan porque `clap` rechaza `compact` (sale con 2, no con 0 ni con 1). El test de `compact` en `clawg-core` sí se vio fallar antes, contra una función vacía.
 - Paso 4: `clawg compact` sobre una base que nunca se migró no hace nada y termina en 0 (`open_to_rewrite` devuelve `None`).
 
+- Después de la revisión de la ronda 1:
+  - H10: `a_failed_move_leaves_the_chunk_as_it_was` corta `move_chunk` con un `TEMP TRIGGER` sobre `memory_vectors_rowids` que aborta el insert de la última fila del bloque, después de borrar todas las filas y liberar el bloque. Con `move_chunk` sin transacción, el test falla (se probó cambiando la transacción por la conexión y quitando el `commit`).
+  - H12: `a_pass_merges_the_docs_text_index` cuenta los segmentos con `count(DISTINCT segid)` de `project_doc_fts_idx`: más de uno antes, uno después.
+  - H14: `compact_gives_the_holes_back_to_the_disk` siembra 200 memorias y 200 pasajes con texto y reindexa la mitad de los pasajes en transacciones propias. Antes y después compara el contenido de `memory`, el de `project_doc_chunk` y una búsqueda en cada FTS.
+  - Se sumó una guarda que no estaba en el plan: `plan` deja una tabla como está cuando algún bloque de `<tabla>_vector_chunks00` tiene el rowid oculto distinto de su columna `rowid` (`a_table_whose_chunks_lost_their_rowids_is_left_alone`). sqlite-vec lee los vectores por el primero y libera el bloque por la segunda. En `prod` y en las dos copias medidas los dos coinciden en todos los bloques, antes y después del `VACUUM`.
+  - H6 y SC2 aclaran los empates: con dos vectores idénticos, una fila movida puede quedar detrás de su gemela. sqlite-vec recorre los bloques en orden y, en un empate exacto, gana la fila ya acumulada (`sqlite-vec.c:5881`, `:6047`).
+  - SC2 limita los ⌈vivos / tamaño⌉ bloques a la partición que SC1 manda mover.
+  - Archivos tocados fuera de la lista de «lo que no cambia», todos conexiones que pide el paso 4: `crates/clawg-cli/src/lib.rs` (`pub mod compact`), `crates/clawg-cli/src/secrets.rs` (`Rewrite::Compact` y sus mensajes), `crates/clawg-core/src/memory/mod.rs` (`pub use upkeep::compaction`) y `state.yaml`.
+  - Los commits de los pasos 1 a 3 dejan funciones que sólo usan los tests, y eso da `dead_code` en un build sin tests. El último commit está limpio. No se reescribió el historial.
+
 ## Verificación
+
+**Los cierres** sobre `886b9da1`, en Windows con `target-test`: `cargo test --workspace` y `cargo clippy --workspace --all-targets -- -D warnings` dieron 0. Después de los arreglos de la ronda 1 (`d662ba21`, `12ce8e52`), los dos dieron 0 otra vez sobre `12ce8e52`.
+
+**La medición**, el 2026-12-06, sobre copias de `prod` (0.98.1, 973 MiB) hechas con `sqlite3 ... ".backup"` desde `?mode=ro`, con el binario de debug de `target-test` y `CLAWG_TEST_HOME` apuntando a la carpeta de cada copia. Antes de usarlo se comprobó que el binario lee esa variable (`rg -c -a CLAWG_TEST_HOME`), porque sin la feature `testing` usaría el `~/.clawg-dev` real.
+
+| Qué | Umbral | Resultado |
+|---|---|---|
+| `clawg compact` | `memory.db` baja al menos 200 MiB | de 972,8 a 647,2 MiB (−325,6 MiB): movió 55.379 filas de 234 bloques en 22,7 s. `memory_vectors` pasó de 86 a 61 bloques y `project_doc_vectors` de 271 a 117 |
+| La pasada diaria sobre una copia sin compactar | ninguna transacción de un bloque pasa 1 s | la más larga tardó 409 ms. La compactación entera tardó unos 16 s, repartidos en 234 transacciones, y dejó 80.211 páginas (313 MiB) en la lista libre |
+| 10 búsquedas de memorias y 10 de docs, con el modelo real, sobre una copia sin compactar y otra compactada con `clawg compact` | los mismos ids en el mismo orden | iguales, también los puntajes de docs hasta 6 decimales. Las de docs usan dos proyectos cuya carpeta ya no existe, para que el refresco no reindexe a mitad |
+
+Además, una huella de cada `(rowid, vector)` de las dos tablas, leída de las tablas sombra sin sqlite-vec (`<t>_rowids` contra `<t>_vector_chunks00.vectors`), dio igual antes y después de `clawg compact` y de la pasada diaria, igual que los conteos de `memory` y `project_doc_chunk`. En las dos copias y en `prod`, el rowid oculto de `<t>_vector_chunks00` coincide con su columna `rowid` en todos los bloques, también después del `VACUUM`.
+
+**Ronda 1 de la revisión.** `clawg review` no pudo correr: Cursor contestó que el equipo agotó su límite de uso hasta el 2026-12-23, con `gemini-4-carbon-high` y con `gpt-5.3-codex-high` (sesiones `411e2454` y `d865920c`, 0 tokens). Como dice el flujo sin el CLI de Cursor, `change-reviewer` ocupó su lugar, y `revisor-de-cambios` hizo de segundo revisor independiente. Los dos dieron BLOCKED.
+
+| Hallazgo | Quién | Qué se hizo |
+|---|---|---|
+| H10 sin test (CRITICAL) | los dos | `a_failed_move_leaves_the_chunk_as_it_was`, con un `TEMP TRIGGER` que corta el insert. Falla si se quita la transacción (`d662ba21`) |
+| H12 no prueba un solo segmento (CRITICAL) | los dos | se cuenta `count(DISTINCT segid)` de `project_doc_fts_idx` (`d662ba21`) |
+| H14 sin pasajes ni memorias con contenido (CRITICAL) | los dos | 200 memorias y 200 pasajes con texto, la mitad reindexados, comparados antes y después, con una búsqueda en cada FTS (`d662ba21`) |
+| SC2 dice ⌈vivos / tamaño⌉ también para una partición que no se mueve (WARNING) | los dos | limitado a la partición que SC1 manda mover (`12ce8e52`) |
+| Archivos fuera de la lista de «lo que no cambia» (WARNING) | los dos | anotados en el Registro: son las conexiones del paso 4 |
+| Commits de los pasos 1 a 3 con `dead_code` en un build sin tests (WARNING) | `change-reviewer` | anotado en el Registro. No se reescribió el historial |
+| H6: con vectores idénticos, una fila movida pierde el empate (WARNING) | `revisor-de-cambios` | SC2 lo dice. Las 20 búsquedas reales dieron iguales |
+| El rowid oculto de `_vector_chunks00` distinto de su columna haría liberar el blob equivocado (SUGGESTION) | `revisor-de-cambios` | se sumó la guarda en `plan` con su test (`12ce8e52`) |
+| La spec enlaza el archivo antes de que exista (SUGGESTION) | los dos | se corrige al archivar si la fecha cambia |
+| Fijar `sqlite-vec = "=0.1.9"` (SUGGESTION, anterior) | `change-reviewer` | no se hizo: `Cargo.lock` y `--locked` ya la fijan, y una versión nueva rompe H4 a H9 en el CI antes de llegar a una base. Queda como idea |
+| Un bloque con el bitmap en 0 que dejó otra versión nunca se libera (SUGGESTION, anterior) | `revisor-de-cambios` | no se hizo: sqlite-vec 0.1.9 libera un bloque al vaciarlo y `prod` no tiene ninguno así |
+| El test de H13 compara la mtime, que un checkpoint del daemon podría mover (SUGGESTION) | los dos | no se cambió: el daemon recién arrancado no escribe `memory.db` en ese lapso |
+| Con huecos repartidos, una pasada reescribe casi toda la tabla para liberar pocos bloques (SUGGESTION) | `change-reviewer` | es la decisión 2. En `prod`, la primera pasada tardó unos 16 s en tandas de menos de 0,5 s |
+
+**Pendiente en local, después de publicar:** con el daemon detenido (`clawg stop`), correr `clawg compact --profile prod` y mirar el tamaño de `memory.db`. Después, en una semana de uso, ver en `clawg metrics report --metric db.file_bytes --label file=db --by day` que la base deja de crecer por los huecos, y en el evento `maintenance` (`moved_chunks`, `moved_rows`) cuánto mueve cada pasada.
+
