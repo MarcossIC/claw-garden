@@ -5,6 +5,137 @@
 //! leaves in an older chunk is never used again. Moving the live rows of such
 //! a chunk into the newest one empties it, and sqlite-vec frees it: its pages
 //! go to SQLite's free list, which the writes after it reuse.
+//!
+//! The chunks are read from the shadow tables sqlite-vec 0.1.9 keeps for
+//! every `vec0` table (`<table>_chunks`, `<table>_rowids`). A version that
+//! lays them out otherwise fails the tests below before it reaches a store.
+
+use std::collections::{BTreeMap, HashMap};
+
+use rusqlite::{Connection, OptionalExtension};
+
+/// A `vec0` table a compaction works on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VectorTable {
+    /// `memory_vectors`, with no partition key.
+    Memories,
+    /// `project_doc_vectors`, partitioned by `project_id`.
+    Docs,
+}
+
+impl VectorTable {
+    pub(crate) const ALL: [VectorTable; 2] = [VectorTable::Memories, VectorTable::Docs];
+
+    fn name(self) -> &'static str {
+        match self {
+            VectorTable::Memories => "memory_vectors",
+            VectorTable::Docs => "project_doc_vectors",
+        }
+    }
+
+    /// The partition of a row of `<table>_chunks`, as SQL.
+    fn partition(self) -> &'static str {
+        match self {
+            VectorTable::Memories => "NULL",
+            VectorTable::Docs => "partition00",
+        }
+    }
+}
+
+/// What a compaction moved: the chunks it emptied and the rows in them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Compacted {
+    pub chunks: usize,
+    pub rows: usize,
+}
+
+impl Compacted {
+    pub(crate) fn add(&mut self, rows: usize) {
+        if rows > 0 {
+            self.chunks += 1;
+            self.rows += rows;
+        }
+    }
+}
+
+/// The chunks of `table` a compaction moves, partition by partition.
+pub(crate) fn plan(c: &Connection, table: VectorTable) -> rusqlite::Result<Vec<i64>> {
+    let name = table.name();
+    let live: HashMap<i64, i64> = c
+        .prepare(&format!("SELECT chunk_id, count(*) FROM {name}_rowids GROUP BY chunk_id"))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut partitions: BTreeMap<Option<String>, Vec<Chunk>> = BTreeMap::new();
+    let mut stmt = c.prepare(&format!("SELECT chunk_id, size, {} FROM {name}_chunks", table.partition()))?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?)))?;
+    for row in rows {
+        let (id, size, partition) = row?;
+        let live = live.get(&id).copied().unwrap_or(0);
+        partitions.entry(partition).or_default().push(Chunk { id, size, live });
+    }
+    Ok(partitions.values().flat_map(|chunks| chunks_to_move(chunks)).collect())
+}
+
+/// Moves the live rows of chunk `chunk_id` of `table` into the newest chunk
+/// of its partition, in one transaction, and returns how many it moved. Each
+/// row keeps its rowid, its vector and its partition. A chunk freed since it
+/// was planned, or that is now the newest of its partition, is left alone.
+pub(crate) fn move_chunk(c: &mut Connection, table: VectorTable, chunk_id: i64) -> rusqlite::Result<usize> {
+    let name = table.name();
+    let partition_of = table.partition();
+    let tx = c.transaction()?;
+    let Some(partition) = tx
+        .query_row(&format!("SELECT {partition_of} FROM {name}_chunks WHERE chunk_id = ?1"), [chunk_id], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .optional()?
+    else {
+        return Ok(0);
+    };
+    let newest: i64 = tx.query_row(
+        &format!("SELECT max(chunk_id) FROM {name}_chunks WHERE {partition_of} IS ?1"),
+        [&partition],
+        |r| r.get(0),
+    )?;
+    if newest == chunk_id {
+        return Ok(0);
+    }
+    let rows: Vec<(i64, Vec<u8>)> = {
+        let ids: Vec<i64> = tx
+            .prepare(&format!("SELECT rowid FROM {name}_rowids WHERE chunk_id = ?1 ORDER BY rowid"))?
+            .query_map([chunk_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut vector = tx.prepare(&format!("SELECT embedding FROM {name} WHERE rowid = ?1"))?;
+        ids.into_iter().map(|id| Ok((id, vector.query_row([id], |r| r.get(0))?))).collect::<rusqlite::Result<_>>()?
+    };
+    for (id, _) in &rows {
+        tx.execute(&format!("DELETE FROM {name} WHERE rowid = ?1"), [id])?;
+    }
+    for (id, vector) in &rows {
+        match table {
+            VectorTable::Memories => {
+                tx.execute("INSERT INTO memory_vectors (rowid, embedding) VALUES (?1, ?2)", rusqlite::params![id, vector])?
+            }
+            VectorTable::Docs => tx.execute(
+                "INSERT INTO project_doc_vectors (rowid, project_id, embedding) VALUES (?1, ?2, ?3)",
+                rusqlite::params![id, partition, vector],
+            )?,
+        };
+    }
+    tx.commit()?;
+    Ok(rows.len())
+}
+
+/// Compacts every `vec0` table, one chunk per transaction.
+pub(crate) fn compact_tables(c: &mut Connection) -> rusqlite::Result<Compacted> {
+    let mut done = Compacted::default();
+    for table in VectorTable::ALL {
+        for chunk in plan(c, table)? {
+            done.add(move_chunk(c, table, chunk)?);
+        }
+    }
+    Ok(done)
+}
 
 /// One chunk of a `vec0` partition: its id in `<table>_chunks`, how many
 /// slots it has and how many of them hold a live row.
@@ -63,5 +194,201 @@ mod tests {
     fn a_partition_of_one_chunk_moves_nothing() {
         assert_eq!(chunks_to_move(&[chunk(1, 3)]), Vec::<i64>::new());
         assert_eq!(chunks_to_move(&[]), Vec::<i64>::new());
+    }
+
+    use crate::memory::store::db::MemoryStore;
+
+    /// A vector of its own for each `n`, so a moved row that came back with
+    /// another row's vector shows and no two rows tie in a search.
+    fn vector(n: i64) -> Vec<u8> {
+        (0..384i64).flat_map(|i| (((n * 2_654_435_761 + i * 40_503) % 1_000_003) as f32).to_le_bytes()).collect()
+    }
+
+    /// Inserts rows `ids` into `table` (into partition `p` for the docs),
+    /// each with [`vector`] of its id, the way a save or an index writes them.
+    fn insert(c: &Connection, table: VectorTable, p: &str, ids: impl IntoIterator<Item = i64>) {
+        for id in ids {
+            match table {
+                VectorTable::Memories => c
+                    .execute("INSERT INTO memory_vectors (rowid, embedding) VALUES (?1, ?2)", rusqlite::params![id, vector(id)])
+                    .unwrap(),
+                VectorTable::Docs => c
+                    .execute(
+                        "INSERT INTO project_doc_vectors (rowid, project_id, embedding) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![id, p, vector(id)],
+                    )
+                    .unwrap(),
+            };
+        }
+    }
+
+    /// Deletes rows `ids` of `table`, as a delete of a memory or a reindex of
+    /// a file does.
+    fn delete(c: &Connection, table: VectorTable, ids: impl IntoIterator<Item = i64>) {
+        for id in ids {
+            c.execute(&format!("DELETE FROM {} WHERE rowid = ?1", table.name()), [id]).unwrap();
+        }
+    }
+
+    fn chunk_count(c: &Connection, table: VectorTable, p: Option<&str>) -> i64 {
+        c.query_row(&format!("SELECT count(*) FROM {}_chunks WHERE {} IS ?1", table.name(), table.partition()), [p], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    fn chunk_ids(c: &Connection, table: VectorTable, p: Option<&str>) -> Vec<i64> {
+        c.prepare(&format!("SELECT chunk_id FROM {}_chunks WHERE {} IS ?1 ORDER BY chunk_id", table.name(), table.partition()))
+            .unwrap()
+            .query_map([p], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn vectors(c: &Connection, table: VectorTable) -> Vec<(i64, Vec<u8>)> {
+        c.prepare(&format!("SELECT rowid, embedding FROM {} ORDER BY rowid", table.name()))
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// Partition `a` of the docs: 3.000 passages written, then every one
+    /// whose id is not a multiple of 3 rewritten as a reindex does, with new
+    /// ids, which leaves two thirds of the first three chunks empty.
+    fn docs_with_holes(c: &Connection) {
+        insert(c, VectorTable::Docs, "a", 1..=3000);
+        let rewritten: Vec<i64> = (1..=3000).filter(|id| id % 3 != 0).collect();
+        delete(c, VectorTable::Docs, rewritten.iter().copied());
+        insert(c, VectorTable::Docs, "a", rewritten.iter().map(|id| id + 10_000));
+    }
+
+    async fn on<T: Send + 'static>(
+        store: &MemoryStore,
+        f: impl FnOnce(&mut Connection) -> T + Send + 'static,
+    ) -> T {
+        store.conn.call(move |c| Ok::<_, rusqlite::Error>(f(c))).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_compacted_partition_holds_no_more_chunks_than_it_needs() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let (before, after) = on(&store, |c| {
+            docs_with_holes(c);
+            let before = chunk_count(c, VectorTable::Docs, Some("a"));
+            compact_tables(c).unwrap();
+            (before, chunk_count(c, VectorTable::Docs, Some("a")))
+        })
+        .await;
+        assert_eq!(before, 5, "3.000 written and 2.000 rewritten fill five chunks");
+        assert_eq!(after, 3, "3.000 live passages need three chunks of 1.024");
+    }
+
+    #[tokio::test]
+    async fn every_live_row_keeps_its_vector() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let (before, after) = on(&store, |c| {
+            docs_with_holes(c);
+            let before = vectors(c, VectorTable::Docs);
+            let moved = compact_tables(c).unwrap();
+            assert!(moved.rows > 0, "{moved:?}");
+            (before, vectors(c, VectorTable::Docs))
+        })
+        .await;
+        assert_eq!(before.len(), 3000);
+        assert_eq!(after, before);
+        assert!(after.iter().all(|(id, v)| *v == vector(*id)));
+    }
+
+    #[tokio::test]
+    async fn a_search_answers_the_same_after_a_compaction() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let (before, after) = on(&store, |c| {
+            docs_with_holes(c);
+            insert(c, VectorTable::Memories, "", 1..=3000);
+            delete(c, VectorTable::Memories, (1..=3000).filter(|id| id % 2 == 0));
+            let search = |c: &Connection| -> Vec<Vec<i64>> {
+                (0..10i64)
+                    .flat_map(|n| {
+                        let query = vector(n * 97);
+                        let docs: Vec<i64> = c
+                            .prepare(
+                                "SELECT rowid FROM project_doc_vectors \
+                                 WHERE embedding MATCH ?1 AND k = 20 AND project_id = 'a' ORDER BY distance",
+                            )
+                            .unwrap()
+                            .query_map(rusqlite::params![query], |r| r.get(0))
+                            .unwrap()
+                            .collect::<rusqlite::Result<_>>()
+                            .unwrap();
+                        let memories: Vec<i64> = c
+                            .prepare("SELECT rowid FROM memory_vectors WHERE embedding MATCH ?1 AND k = 20 ORDER BY distance")
+                            .unwrap()
+                            .query_map(rusqlite::params![query], |r| r.get(0))
+                            .unwrap()
+                            .collect::<rusqlite::Result<_>>()
+                            .unwrap();
+                        [docs, memories]
+                    })
+                    .collect()
+            };
+            let before = search(c);
+            let moved = compact_tables(c).unwrap();
+            assert!(moved.chunks >= 2, "both tables had holes: {moved:?}");
+            (before, search(c))
+        })
+        .await;
+        assert!(before.iter().all(|hits| hits.len() == 20));
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn a_partition_without_holes_is_left_as_it_is() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let (before, after) = on(&store, |c| {
+            insert(c, VectorTable::Docs, "b", 20_001..=22_500);
+            delete(c, VectorTable::Docs, 20_001..=20_300);
+            docs_with_holes(c);
+            let before = chunk_ids(c, VectorTable::Docs, Some("b"));
+            compact_tables(c).unwrap();
+            assert_eq!(chunk_count(c, VectorTable::Docs, Some("a")), 3, "the partition with holes is compacted");
+            (before, chunk_ids(c, VectorTable::Docs, Some("b")))
+        })
+        .await;
+        assert_eq!(before.len(), 3);
+        assert_eq!(after, before, "300 empty slots are less than a chunk");
+    }
+
+    #[tokio::test]
+    async fn the_memory_vectors_compact_too() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let (before, after, kept) = on(&store, |c| {
+            insert(c, VectorTable::Memories, "", 1..=4096);
+            delete(c, VectorTable::Memories, (1..=3072).filter(|id| id % 4 != 0));
+            let live = vectors(c, VectorTable::Memories);
+            let before = chunk_count(c, VectorTable::Memories, None);
+            compact_tables(c).unwrap();
+            (before, chunk_count(c, VectorTable::Memories, None), vectors(c, VectorTable::Memories) == live)
+        })
+        .await;
+        assert_eq!(before, 4);
+        assert_eq!(after, 2, "1.792 live memories need two chunks");
+        assert!(kept);
+    }
+
+    #[tokio::test]
+    async fn a_second_compaction_moves_nothing() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let (first, second) = on(&store, |c| {
+            docs_with_holes(c);
+            insert(c, VectorTable::Memories, "", 1..=3000);
+            delete(c, VectorTable::Memories, 1..=2000);
+            (compact_tables(c).unwrap(), compact_tables(c).unwrap())
+        })
+        .await;
+        assert!(first.rows > 0, "{first:?}");
+        assert_eq!(second, Compacted::default());
     }
 }

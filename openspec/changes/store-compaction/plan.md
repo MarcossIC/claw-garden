@@ -121,5 +121,7 @@ Leer `<t>_chunks` y `<t>_rowids` ata el código al formato de sqlite-vec 0.1.9. 
 ## Registro
 
 - Plan aprobado por la persona el 2026-12-06.
+- Paso 2: H10 no tiene test propio. Para cortar `move_chunk` a mitad de su transacción haría falta el `progress_handler` de rusqlite, que viene con la feature `hooks` (el workspace no la compila: `Cargo.toml:35`), o un parámetro sólo para el test. Las dos cosas agregan algo sin un uso real. La atomicidad sale de que `move_chunk` lee, borra e inserta dentro de un solo `c.transaction()` … `commit()`, y un error devuelto antes del `commit` descarta la transacción.
+- Paso 2: se sumó `a_partition_of_one_chunk_moves_nothing`, que fija el caso de una partición con un solo bloque y el de ninguno.
 
 ## Verificación
