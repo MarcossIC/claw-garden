@@ -8,7 +8,7 @@
 
 **Sube si**, con 147 y 148 aplicados, la proyección del [ROADMAP](../../ROADMAP.md#almacenamiento-2-gb-a-fines-de-2029) a fines de 2029 sigue pasando los 2 GB. Mientras tanto, la parte D (abajo) se puede aplicar ya, sin código.
 
-**De dónde sale.** Del hallazgo H4 de la investigación sobre el crecimiento del almacenamiento que describe [store-compaction](../store-compaction/exploration.md).
+**De dónde sale.** Del hallazgo H4 de la investigación sobre el crecimiento del almacenamiento que describe [store-compaction](../archive/2026-12-06-store-compaction/exploration.md).
 
 ## Premisas de la investigación, verificadas contra `develop`
 

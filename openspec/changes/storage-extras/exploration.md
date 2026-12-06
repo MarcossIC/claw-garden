@@ -4,7 +4,7 @@
 |---|---|---|---|
 | transversal (el directorio del perfil acotado) | tres partes independientes: S (C), M (A), L (B) | la etapa 5 del [ROADMAP](../../ROADMAP.md#almacenamiento-2-gb-a-fines-de-2029): cada parte tiene su puerta y ninguna depende de las otras | en cola, con puerta por parte |
 
-**Tesis:** tres hallazgos de la investigación sobre el crecimiento del almacenamiento (H7, H8 y H9, ver [store-compaction](../store-compaction/exploration.md)) ahorran poco frente a las etapas 1 a 4, y la forma en que los proponía tenía un costo que no se justificaba. Ninguno se tira: cada uno tiene acá una alternativa más barata que conserva la mayor parte del ahorro, y una puerta medible que dice cuándo vale la pena. Se juntan en un cambio porque comparten el momento (después de las etapas grandes) y la medición (el paso 0 repetido), pero cada parte se planifica y se mergea sola.
+**Tesis:** tres hallazgos de la investigación sobre el crecimiento del almacenamiento (H7, H8 y H9, ver [store-compaction](../archive/2026-12-06-store-compaction/exploration.md)) ahorran poco frente a las etapas 1 a 4, y la forma en que los proponía tenía un costo que no se justificaba. Ninguno se tira: cada uno tiene acá una alternativa más barata que conserva la mayor parte del ahorro, y una puerta medible que dice cuándo vale la pena. Se juntan en un cambio porque comparten el momento (después de las etapas grandes) y la medición (el paso 0 repetido), pero cada parte se planifica y se mergea sola.
 
 ## Parte A: el vector de las filas `superseded` (H7)
 

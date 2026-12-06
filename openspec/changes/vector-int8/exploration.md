@@ -8,7 +8,7 @@
 
 **Sube si**, con las etapas 1 a 3 aplicadas, la proyección del [ROADMAP](../../ROADMAP.md#almacenamiento-2-gb-a-fines-de-2029) a fines de 2029 sigue pasando los 2 GB, o si se quiere bajar de la meta. La medición de calidad (abajo) se puede correr antes, en local, porque no cambia el producto. Así, cuando la puerta abra, ya se sabe si int8 pasa.
 
-**De dónde sale.** Del hallazgo H6 de la investigación sobre el crecimiento del almacenamiento que describe [store-compaction](../store-compaction/exploration.md).
+**De dónde sale.** Del hallazgo H6 de la investigación sobre el crecimiento del almacenamiento que describe [store-compaction](../archive/2026-12-06-store-compaction/exploration.md).
 
 ## Premisas de la investigación, verificadas contra `develop`
 

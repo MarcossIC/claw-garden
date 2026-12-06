@@ -13,12 +13,12 @@ Corre en: nube o local (se prueba con el embedder falso); la medición sobre una
 
 ## Objetivo y fuera de alcance
 
-Sirve a los objetivos 1 y 3 y a la meta de almacenamiento del [ROADMAP](../../ROADMAP.md#almacenamiento-2-gb-a-fines-de-2029): que la base deje de crecer por los huecos y que devuelva al disco, una vez, lo que ya acumuló.
+Sirve a los objetivos 1 y 3 y a la meta de almacenamiento del [ROADMAP](../../../ROADMAP.md#almacenamiento-2-gb-a-fines-de-2029): que la base deje de crecer por los huecos y que devuelva al disco, una vez, lo que ya acumuló.
 
 Fuera de alcance:
 
 - **Cambiar cómo indexa `replace_doc`** (el enfoque B de la exploración). Baja los huecos pero no los elimina, y no toca `memory_vectors`.
-- **Lo de [docs-index-footprint](../docs-index-footprint/exploration.md)** (148): la copia del texto en `project_doc_fts_content` y las raíces cuya carpeta falta.
+- **Lo de [docs-index-footprint](../../docs-index-footprint/exploration.md)** (148): la copia del texto en `project_doc_fts_content` y las raíces cuya carpeta falta.
 - **`auto_vacuum`**, el tamaño de bloque de `vec0` y los vectores int8.
 - **Los snapshots:** no se escribe ninguno nuevo y no cambia su poda.
 - Ningún resultado de búsqueda, ranking ni contrato MCP.
@@ -226,5 +226,30 @@ Además, una huella de cada `(rowid, vector)` de las dos tablas, leída de las t
 | El Registro exageraba por qué H14 no está en el binario (WARNING) | `change-reviewer` | dice ahora que es posible pero lento |
 | `clawg compact` no dice en su salida cuando la guarda saltea una tabla (SUGGESTION) | `revisor-de-cambios` | no se hizo: sólo pasa en una base que 0.1.9 no escribe, y el daemon y el log lo avisan con `warn` |
 
-**Pendiente en local, después de publicar:** con el daemon detenido (`clawg stop`), correr `clawg compact --profile prod` y mirar el tamaño de `memory.db`. Después, en una semana de uso, ver en `clawg metrics report --metric db.file_bytes --label file=db --by day` que la base deja de crecer por los huecos, y en el evento `maintenance` (`moved_chunks`, `moved_rows`) cuánto mueve cada pasada.
+**La ampliación (H16 a H21).** Los cierres sobre `1ed27d14`, el último commit: `cargo test --workspace` y `cargo clippy --workspace --all-targets -- -D warnings` dieron 0. Antes, clippy marcó `type_complexity` en un helper de test (`48a44902` le dio un alias).
+
+La medición, sobre una copia de `prod` de 973 MiB que abre por primera vez el daemon de esta versión (binario de debug, embedder falso), sin correr `clawg compact`. Se hizo dos veces: con el binario de `fc37a440` y con el de `1ed27d14`.
+
+| Qué | Umbral | Resultado |
+|---|---|---|
+| El primer arranque convierte la base | dentro de los 60 s del bridge | 23,9 s la primera vez y 8,5 s la segunda, con el archivo ya en la caché del sistema |
+| La primera pasada diaria compacta | ninguna transacción de un bloque pasa 1 s | 214 ms y 272 ms |
+| Y devuelve las páginas | ninguna tanda pasa 1 s | 73.338 páginas; la tanda más larga tardó 2 ms |
+| `memory.db` sin `clawg compact` | baja al menos 200 MiB | de 972,8 a 648,5 MiB (−324 MiB) |
+
+La huella `(rowid, vector)` de las dos tablas y los conteos y largos de `memory` y `project_doc_chunk` dieron iguales antes y después.
+
+**Ronda 3,** con los mismos dos revisores, sobre `d597be50..48a44902`: los dos dieron WARNINGS y lo mergearían. Ninguno encontró un camino que deje una base sin abrir o pierda datos. `change-reviewer` revisó las 30 tablas de las migraciones: todas tienen `INTEGER PRIMARY KEY`, otra clave, `WITHOUT ROWID` o un índice, así que el `VACUUM` conserva sus rowids.
+
+| Hallazgo | Quién | Qué se hizo |
+|---|---|---|
+| El doc de `check_schema` quedó sobre `VacuumOnOpen` (WARNING) | los dos | vuelto a su lugar (`4b625672`) |
+| Sin disco para la copia, la conversión se reintentaba entera en cada arranque (WARNING) | los dos | sólo se intenta con el doble del tamaño de la base libre en el disco (`room_to_convert`, con `fs2::available_space`, que la descarga del modelo ya usa). Con menos, avisa y el arranque sigue rápido (`4b625672`) |
+| El checkpoint después de la conversión no decía si un lector lo frenó (SUGGESTION) | `revisor-de-cambios` | se avisa, y H18 comprueba que `-wal` queda en 0 (`4b625672`) |
+| La medición no daba la tanda más larga (WARNING) | los dos | el log la dice (`1ed27d14`) y la medición repetida la midió |
+| `798a3bd2` deja `vacuum_on_open` usado sólo por tests (WARNING) | `change-reviewer` | anotado; el commit siguiente lo usa |
+| H17 escribía la versión 32 a mano (SUGGESTION) | `change-reviewer` | compara con la más alta de `known_migrations()` |
+| H20 comparaba los datos sólo después del segundo intento (SUGGESTION) | `change-reviewer` | los compara también después del fallo |
+
+**Pendiente en local, después de publicar:** nada a mano. El primer arranque de la versión nueva en `prod` convierte la base, y la primera pasada diaria, 5 minutos después, la compacta y devuelve el espacio. Se mira en `serve.log` (las líneas «now gives its free pages back» y «gave … free pages») y en `clawg metrics report --metric db.file_bytes --label file=db --by day`, que tiene que bajar de unos 1.000 a unos 650 MiB y dejar de crecer por los huecos.
 

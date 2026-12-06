@@ -2,11 +2,11 @@
 
 | Objetivo | Tamaño | Depende de | Estado |
 |---|---|---|---|
-| 3 (indexar proyectos), sin cambiar lo que devuelve una búsqueda | L para la parte A (una migración que reconstruye dos tablas del índice); M para la parte B (cambia un escenario de [`specs/project-docs`](../../specs/project-docs/spec.md)) | el paso 0 de [store-compaction](../store-compaction/exploration.md) (147); se coordina con 147 por la rutina que reconstruye una `vec0` | exploración (borrador) |
+| 3 (indexar proyectos), sin cambiar lo que devuelve una búsqueda | L para la parte A (una migración que reconstruye dos tablas del índice); M para la parte B (cambia un escenario de [`specs/project-docs`](../../specs/project-docs/spec.md)) | el paso 0 de [store-compaction](../archive/2026-12-06-store-compaction/exploration.md) (147); se coordina con 147 por la rutina que reconstruye una `vec0` | exploración (borrador) |
 
 **Tesis:** el índice de docs paga dos costos que no compran nada. Cada raíz indexada reserva un bloque entero de 1.024 vectores aunque tenga un solo `README.md` (unos 1,5 MB), y `project_doc_fts` guarda una segunda copia del texto que ya está en `project_doc_chunk`, aunque la búsqueda sólo lee su `rowid`. La parte A los saca con una migración que reconstruye las dos tablas desde lo que ya está guardado, sin volver a pasar el modelo ni leer el disco. La parte B, con puerta, saca del índice las raíces cuya carpeta ya no existe. Ninguna de las dos cambia un resultado de búsqueda.
 
-**De dónde sale.** De los hallazgos H2, H3 y H5 de la investigación sobre el crecimiento del almacenamiento que describe [store-compaction](../store-compaction/exploration.md). Los tres son del índice de docs, que es derivado del disco (`crates/clawg-core/migrations/V12__project_docs.sql:3-5`), así que se juntan en un cambio: una sola migración reconstruye las dos tablas, y B se mide después de A, porque A baja el costo de cada raíz muerta.
+**De dónde sale.** De los hallazgos H2, H3 y H5 de la investigación sobre el crecimiento del almacenamiento que describe [store-compaction](../archive/2026-12-06-store-compaction/exploration.md). Los tres son del índice de docs, que es derivado del disco (`crates/clawg-core/migrations/V12__project_docs.sql:3-5`), así que se juntan en un cambio: una sola migración reconstruye las dos tablas, y B se mide después de A, porque A baja el costo de cada raíz muerta.
 
 ## Premisas de la investigación, verificadas contra `develop`
 
