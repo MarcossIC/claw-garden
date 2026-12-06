@@ -289,14 +289,51 @@ mod tests {
             .unwrap()
     }
 
+    /// The passages [`docs_with_holes`] writes first.
+    const DOCS_WRITTEN: i64 = 3000;
+
     /// Partition `a` of the docs: 3.000 passages written, then every one
     /// whose id is not a multiple of 3 rewritten as a reindex does, with new
-    /// ids, which leaves two thirds of the first three chunks empty.
+    /// ids, which leaves two thirds of the chunks of the first write empty
+    /// but its last, which the rewritten passages fill.
     fn docs_with_holes(c: &Connection) {
-        insert(c, VectorTable::Docs, "a", 1..=3000);
-        let rewritten: Vec<i64> = (1..=3000).filter(|id| id % 3 != 0).collect();
+        insert(c, VectorTable::Docs, "a", 1..=DOCS_WRITTEN);
+        let rewritten: Vec<i64> = (1..=DOCS_WRITTEN).filter(|id| id % 3 != 0).collect();
         delete(c, VectorTable::Docs, rewritten.iter().copied());
         insert(c, VectorTable::Docs, "a", rewritten.iter().map(|id| id + 10_000));
+    }
+
+    /// How many slots a chunk of `table` has, read from its first chunk.
+    fn chunk_size(c: &Connection, table: VectorTable) -> i64 {
+        c.query_row(&format!("SELECT size FROM {}_chunks ORDER BY chunk_id LIMIT 1", table.name()), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// The chunks of `size` slots that `rows` rows fill.
+    fn chunks_for(rows: i64, size: i64) -> i64 {
+        (rows as u64).div_ceil(size as u64) as i64
+    }
+
+    /// The chunks of [`docs_with_holes`] left with holes, for chunks of
+    /// `size`: those of the first write but its last.
+    fn holed_chunks(size: i64) -> i64 {
+        chunks_for(DOCS_WRITTEN, size) - 1
+    }
+
+    /// The live rows of the [`holed_chunks`]: the multiples of 3 among them.
+    fn rows_in_holed_chunks(size: i64) -> i64 {
+        holed_chunks(size) * size / 3
+    }
+
+    /// The chunks [`docs_with_holes`] leaves, for chunks of `size`: its
+    /// first write, then the rewritten passages, which fill the free slots of
+    /// the newest chunk before they open new ones.
+    fn chunks_with_holes(size: i64) -> i64 {
+        let written = chunks_for(DOCS_WRITTEN, size);
+        let before_last = (written - 1) * size;
+        let live_in_last = DOCS_WRITTEN / 3 - before_last / 3;
+        let rewritten = DOCS_WRITTEN - DOCS_WRITTEN / 3;
+        written + chunks_for(rewritten - (size - live_in_last), size)
     }
 
     async fn on<T: Send + 'static>(
@@ -309,15 +346,16 @@ mod tests {
     #[tokio::test]
     async fn a_compacted_partition_holds_no_more_chunks_than_it_needs() {
         let store = MemoryStore::new_for_test().await.unwrap();
-        let (before, after) = on(&store, |c| {
+        let (size, before, after) = on(&store, |c| {
             docs_with_holes(c);
             let before = chunk_count(c, VectorTable::Docs, Some("a"));
             compact_tables(c).unwrap();
-            (before, chunk_count(c, VectorTable::Docs, Some("a")))
+            (chunk_size(c, VectorTable::Docs), before, chunk_count(c, VectorTable::Docs, Some("a")))
         })
         .await;
-        assert_eq!(before, 5, "3.000 written and 2.000 rewritten fill five chunks");
-        assert_eq!(after, 3, "3.000 live passages need three chunks of 1.024");
+        let needed = chunks_for(DOCS_WRITTEN, size);
+        assert_eq!(before, chunks_with_holes(size), "3.000 written and 2.000 rewritten in chunks of {size}");
+        assert_eq!(after, needed, "3.000 live passages need {needed} chunks of {size}");
     }
 
     #[tokio::test]
@@ -381,18 +419,20 @@ mod tests {
     #[tokio::test]
     async fn a_partition_without_holes_is_left_as_it_is() {
         let store = MemoryStore::new_for_test().await.unwrap();
-        let (before, after) = on(&store, |c| {
+        let (size, before, after) = on(&store, |c| {
             insert(c, VectorTable::Docs, "b", 20_001..=22_500);
-            delete(c, VectorTable::Docs, 20_001..=20_300);
+            let size = chunk_size(c, VectorTable::Docs);
+            delete(c, VectorTable::Docs, 20_001..20_000 + size);
             docs_with_holes(c);
             let before = chunk_ids(c, VectorTable::Docs, Some("b"));
             compact_tables(c).unwrap();
-            assert_eq!(chunk_count(c, VectorTable::Docs, Some("a")), 3, "the partition with holes is compacted");
-            (before, chunk_ids(c, VectorTable::Docs, Some("b")))
+            let compacted = chunk_count(c, VectorTable::Docs, Some("a"));
+            assert_eq!(compacted, chunks_for(DOCS_WRITTEN, size), "the partition with holes is compacted");
+            (size, before, chunk_ids(c, VectorTable::Docs, Some("b")))
         })
         .await;
-        assert_eq!(before.len(), 3);
-        assert_eq!(after, before, "300 empty slots are less than a chunk");
+        assert_eq!(before.len() as i64, chunks_for(2500, size));
+        assert_eq!(after, before, "one empty slot fewer than a chunk of {size} moves nothing");
     }
 
     #[tokio::test]
@@ -480,9 +520,12 @@ mod tests {
         assert!(!before.3 .0.is_empty() && !before.3 .1.is_empty());
         let size_before = std::fs::metadata(&db).unwrap().len();
 
+        let size = chunk_size(&Connection::open(&db).unwrap(), VectorTable::Docs);
+
         let moved = compact(dir.path()).unwrap();
 
-        assert_eq!(moved, Compacted { chunks: 4, rows: 682 + 1024 });
+        let docs = Compacted { chunks: holed_chunks(size) as usize, rows: rows_in_holed_chunks(size) as usize };
+        assert_eq!(moved, Compacted { chunks: docs.chunks + 2, rows: docs.rows + 1024 });
         let size_after = std::fs::metadata(&db).unwrap().len();
         assert!(size_after + 2 * 1024 * 1536 < size_before, "{size_before} bytes before, {size_after} after");
         let wal = std::fs::metadata(dir.path().join("memory.db-wal")).map(|m| m.len()).unwrap_or(0);
@@ -521,7 +564,7 @@ mod tests {
     #[tokio::test]
     async fn a_table_whose_chunks_lost_their_rowids_is_left_alone() {
         let store = MemoryStore::new_for_test().await.unwrap();
-        let (planned, docs) = on(&store, |c| {
+        let (planned, docs, size) = on(&store, |c| {
             insert(c, VectorTable::Memories, "", 1..=3000);
             delete(c, VectorTable::Memories, (1..=3000).filter(|id| id % 2 == 0));
             docs_with_holes(c);
@@ -529,11 +572,11 @@ mod tests {
             // and frees it by the `rowid` column; once they differ, a move
             // would free a blob it did not read.
             c.execute("UPDATE memory_vectors_vector_chunks00 SET rowid = rowid + 1000", []).unwrap();
-            (plan(c, VectorTable::Memories).unwrap(), plan(c, VectorTable::Docs).unwrap())
+            (plan(c, VectorTable::Memories).unwrap(), plan(c, VectorTable::Docs).unwrap(), chunk_size(c, VectorTable::Docs))
         })
         .await;
         assert_eq!(planned, Vec::<i64>::new());
-        assert_eq!(docs.len(), 2, "the other table is compacted as before");
+        assert_eq!(docs.len() as i64, holed_chunks(size), "the other table is compacted as before");
     }
 
     #[tokio::test]

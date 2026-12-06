@@ -115,4 +115,38 @@ Lo que se pierde: no se puede leer el texto desde el FTS ni reconstruirlo con `'
 
 ## Registro
 
+- El plan se aprobó al pedir su implementación, el 2026-12-06. Se implementa en la nube, sin acceso a `cdn.pyke.io`, de donde `ort-sys` baja ONNX Runtime al compilar: se compiló contra la 1.24.2 de la rueda de PyPI con `ORT_LIB_LOCATION` y `ORT_PREFER_DYNAMIC_LINK=1`. No cambia nada del repositorio.
+- Paso 1: `dump` arma el texto indexado de la fila de `project_doc_chunk` sólo cuando el FTS tiene una fila con ese `rowid`, así que sigue comprobando que cada pasaje tiene su entrada léxica.
+- Paso 2: H4 pasa también antes de V33: con contenido propio, el `DELETE` por `rowid` funciona. Protege `contentless_delete=1` (sin esa opción, el `DELETE` falla) y se vio fallar H2 sin la migración. Los tres tests que cuentan las migraciones aplicadas (`a_v8_database_opens_unchanged_under_grouped_migrations`, `idempotent_migrations_second_open` y `e2e_store_smoke`, en `db.rs`) pasan a 33 en ese commit y a 34 en el de V34; no estaban en la lista del plan.
+- Paso 3, la medición del tamaño de bloque. Una base con 19 particiones que suman 108.028 vectores, la más grande de 24.831, con el binario de test de debug, en Linux con 4 núcleos; 10 búsquedas de calentamiento y 200 medidas con `k = 50` sobre la partición más grande. El ruido entre corridas es grande, así que se corrió cinco veces. Cociente del p95 contra el de 1.024, umbral 1,25:
+
+  | N | corrida 1 | 2 | 3 | 4 | 5 |
+  |---|---|---|---|---|---|
+  | 256 | 1,06 | 1,16 | 1,08 | 0,90 | 0,85 |
+  | 128 | 1,09 | 0,98 | 1,10 | 0,86 | 0,89 |
+  | 64 | 1,03 | **1,26** | 1,18 | 1,03 | 1,02 |
+
+  64 pasó el umbral en una corrida de cinco, así que se eligió **128**, el más chico que lo cumple en todas. En esa base el archivo pasó de 170,6 MiB con 1.024 a 162,9 MiB con 128.
+- Paso 3, el tiempo de la migración. Una base en V32 con esos 108.028 pasajes y 87,9 MiB de texto: V33 y V34 juntas tardaron 17,3 s con el binario de debug (umbral 20 s). Después de la conversión a `INCREMENTAL` y un `incremental_vacuum`, el archivo bajó de 404,6 a 291,9 MiB.
+- Paso 4: `a_partition_without_holes_is_left_as_it_is` borra un lugar menos que un bloque (`size - 1`) en vez de 300, que con bloques de 128 ya son más de uno. Con 1.024 borra 1.023: el caso borde, más fuerte que antes. `a_compacted_partition_holds_no_more_chunks_than_it_needs` deja de fijar los 5 bloques de antes, que dependen de cómo sqlite-vec reusa los lugares del bloque más nuevo, y pide al menos dos bloques de más; lo que fija igual que antes es el después, ⌈3.000 / tamaño⌉. `compact_gives_the_holes_back_to_the_disk` y `a_table_whose_chunks_lost_their_rowids_is_left_alone` calculan los bloques y las filas que se mueven con el tamaño leído.
+- Paso 5: los vectores del test se arman con splitmix64 en [−1, 1]. Con los de `compaction.rs`, que repiten un patrón lineal, muchas distancias empatan y el orden entre empates cambió con la nueva disposición de bloques, como ya dice SC2 de [`specs/storage`](../../specs/storage/spec.md). Con vectores sin empates, H7 compara las listas enteras con su distancia. En `prod`, dos pasajes con el mismo texto indexado tienen el mismo vector, y entre ellos el orden puede cambiar: la medición del paso 8 lo dirá si alguna de sus búsquedas lo toca.
+- Paso 2: los tests de V33 y V34 abren el store con `MemoryStore::open` en el cuerpo de cada uno, sin un helper, porque `a_unit_test_closes_the_store_it_opens_on_disk` lee los tests como texto y le carga al test anterior lo que abre un helper.
+- H1, H3, H5, H7 y H8 pasan también sin las migraciones: comprueban que nada cambia. Los que se vieron fallar sin ellas son H2 (sin V33) y H6 (sin V34).
+- Pasos 1 a 6 hechos, con la revisión de la ronda 1 (abajo). Queda la medición sobre la copia de `prod` (paso 8), que es local.
+
 ## Verificación
+
+**Los cierres** sobre `3404627`, en Linux (nube): `cargo test --workspace --no-fail-fast` y `cargo clippy --workspace --all-targets -- -D warnings` dieron 0. Después de los arreglos de la ronda 1 se corrieron los tests de `compaction.rs`, y los cierres otra vez sobre el último commit.
+
+**Ronda 1 de la revisión.** Sin el CLI de Cursor en la nube, `change-reviewer` ocupó el lugar de `clawg review`. Dio WARNINGS: H1 a H11 se cumplen, ningún test se borró ni se ignoró, y las dos migraciones no pierden datos.
+
+| Hallazgo | Qué se hizo |
+|---|---|
+| W1: `a_compacted_partition_holds_no_more_chunks_than_it_needs` aflojó el «antes» de `== 5` a una cota | Arreglado: `chunks_with_holes` calcula el número exacto para el tamaño del bloque (5 con 1.024, 39 con 128) |
+| W2: entre vectores idénticos el orden puede cambiar, y H7 no lo permitía | Aceptado: es la regla que SC2 ya tiene para la compactación, y la spec lo dice. La medición del paso 8 lo comprueba sobre `prod` |
+| W3: H8 no puede fallar, porque una base nueva corre las mismas migraciones | Aceptado: H8 es cierto por cómo se construye una base; el test queda como guarda si un día una base nueva se arma de otra forma |
+| W4: `specs/storage` seguía diciendo V32 y 3 bloques en el escenario de SC2 | Arreglado: V34 y ⌈3.000 / 128⌉ = 24 bloques |
+| Sugerencia: durante V34 la base tiene a la vez los bloques viejos, la copia y los nuevos, además del snapshot y el WAL | Para el paso 8: mirar el espacio libre que pide el primer arranque. Si el disco se llena, la migración vuelve atrás y la base queda en V32 |
+
+**Pendiente en local** (paso 8): el primer arranque sobre una copia de `prod` dentro de 60 s, `memory.db` al menos 100 MiB más chica después de la primera pasada y las 10 búsquedas de docs iguales.
+
