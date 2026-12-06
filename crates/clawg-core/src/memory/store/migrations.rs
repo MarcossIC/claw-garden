@@ -128,6 +128,7 @@ mod tests {
             (30, "project_subfolder", 596964247716918935),
             (31, "import_registry", 7644682682507967915),
             (32, "retire_legacy_kinds", 10641941920249750761),
+            (33, "docs_text_index_without_content", 16293497824054811265),
         ];
         let mut actual: Vec<(i32, String, u64)> = runner()
             .get_migrations()

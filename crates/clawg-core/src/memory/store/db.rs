@@ -814,7 +814,7 @@ mod tests {
 
         let after = conn.call(snapshot).await.unwrap();
         assert_eq!(before, after);
-        assert_eq!(after.0, 32);
+        assert_eq!(after.0, 33);
     }
 
     /// Rows written before `project` existed keep their project ids when the
@@ -3035,7 +3035,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(count, 32, "Expected exactly 32 applied migrations, got {}", count);
+        assert_eq!(count, 33, "Expected exactly 33 applied migrations, got {}", count);
     }
 
     /// V8 — a fresh store records V8 as applied and carries the FTS5 lexical
@@ -3494,7 +3494,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(migration_count, 32);
+        assert_eq!(migration_count, 33);
     }
 
     // -----------------------------------------------------------------------
@@ -3772,5 +3772,216 @@ mod tests {
             MemoryError::DataDir { path, .. } => assert_eq!(path, base),
             other => panic!("expected DataDir naming the directory, got {other:?}"),
         }
+    }
+
+    // ── the docs index of a store from before it shrank ─────────────────
+
+    /// The last schema before the docs index dropped its copy of the text.
+    const DOCS_INDEX_BEFORE: i32 = 32;
+    const SMALL_ROOT: &str = "small";
+    const LARGE_ROOT: &str = "large";
+    const SMALL_ROOT_PASSAGES: i64 = 3;
+    /// More than one chunk of the 1.024 vectors the index used to reserve.
+    const LARGE_ROOT_PASSAGES: i64 = 1_100;
+    const DOC_VECTOR_DIMENSIONS: i64 = 384;
+    const WORDS: [&str; 12] = [
+        "daemon", "socket", "index", "vector", "chunk", "token", "snapshot",
+        "project", "search", "memory", "quokka", "user_id",
+    ];
+    const LEXICAL_QUERIES: [&str; 5] = [
+        "\"daemon\"",
+        "\"quokka\" \"chunk\"",
+        "\"user\" \"id\"",
+        "\"section\" OR \"vector\"",
+        "\"memory\" \"snapshot\" \"vector\"",
+    ];
+
+    /// The breadcrumb and body of passage `n` of `path`: a few words of
+    /// [`WORDS`] picked by `n`, so passages differ in words and length.
+    fn doc_passage(path: &str, n: i64) -> (String, String) {
+        let length = 3 + n % 5;
+        let words: Vec<&str> = (0..length)
+            .map(|k| WORDS[((n * 7 + k * 3) % WORDS.len() as i64) as usize])
+            .collect();
+        (format!("{path} > Section {n}"), words.join(" "))
+    }
+
+    /// A vector of its own for each `n`, so no two passages tie in a search.
+    fn doc_vector(n: i64) -> Vec<u8> {
+        (0..DOC_VECTOR_DIMENSIONS)
+            .flat_map(|i| {
+                let value = (n * 2_654_435_761 + i * 40_503) % 1_000_003;
+                (value as f32).to_le_bytes()
+            })
+            .collect()
+    }
+
+    /// Indexes `passages` passages of one file under `root`, with the
+    /// statements `replace_doc` writes them with.
+    fn index_doc(
+        c: &rusqlite::Connection,
+        root: &str,
+        passages: i64,
+    ) -> rusqlite::Result<()> {
+        let path = format!("{root}/guide.md");
+        for ordinal in 0..passages {
+            let (breadcrumb, body) = doc_passage(&path, ordinal);
+            c.execute(
+                "INSERT INTO project_doc_chunk \
+                 (project_id, path, ordinal, breadcrumb, body) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![root, path, ordinal, breadcrumb, body],
+            )?;
+            let id = c.last_insert_rowid();
+            c.execute(
+                "INSERT INTO project_doc_vectors (rowid, project_id, embedding) \
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![id, root, doc_vector(id)],
+            )?;
+            c.execute(
+                "INSERT INTO project_doc_fts (rowid, text, project_id) \
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![id, format!("{breadcrumb}\n\n{body}"), root],
+            )?;
+        }
+        c.execute(
+            "INSERT INTO project_doc_file \
+             (project_id, path, content_hash, model_id, chunks, indexed_at) \
+             VALUES (?1, ?2, 'hash', 'model', ?3, 1)",
+            rusqlite::params![root, path, passages],
+        )?;
+        Ok(())
+    }
+
+    /// A store at [`DOCS_INDEX_BEFORE`] in `dir` with a memory and two
+    /// indexed roots: one of three passages and one past a chunk of 1.024.
+    async fn seed_docs_index(dir: &Path) {
+        seed_on_disk(dir, Some(DOCS_INDEX_BEFORE)).await;
+        let conn = Connection::open(dir.join("memory.db")).await.unwrap();
+        conn.call(|c| -> rusqlite::Result<()> {
+            let tx = c.transaction()?;
+            index_doc(&tx, SMALL_ROOT, SMALL_ROOT_PASSAGES)?;
+            index_doc(&tx, LARGE_ROOT, LARGE_ROOT_PASSAGES)?;
+            tx.commit()
+        })
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    type Table = Vec<Vec<rusqlite::types::Value>>;
+
+    fn whole_table(c: &rusqlite::Connection, sql: &str) -> rusqlite::Result<Table> {
+        let mut stmt = c.prepare(sql)?;
+        let n = stmt.column_count();
+        let rows = stmt.query_map([], |r| (0..n).map(|i| r.get(i)).collect())?;
+        rows.collect()
+    }
+
+    /// Every row of the tables the docs index migrations must not touch.
+    fn kept_rows(c: &rusqlite::Connection) -> rusqlite::Result<Vec<Table>> {
+        [
+            "SELECT * FROM project_doc_chunk ORDER BY id",
+            "SELECT * FROM project_doc_file ORDER BY project_id, path",
+            "SELECT * FROM memory ORDER BY id",
+        ]
+        .iter()
+        .map(|sql| whole_table(c, sql))
+        .collect()
+    }
+
+    /// What each of [`LEXICAL_QUERIES`] finds in each root, with its rank.
+    fn lexical_ranking(c: &rusqlite::Connection) -> rusqlite::Result<Vec<Vec<(i64, f64)>>> {
+        let mut stmt = c.prepare(
+            "SELECT rowid, rank FROM project_doc_fts \
+             WHERE project_doc_fts MATCH ?1 AND project_id = ?2 \
+             ORDER BY rank, rowid",
+        )?;
+        let mut found = Vec::new();
+        for root in [SMALL_ROOT, LARGE_ROOT] {
+            for query in LEXICAL_QUERIES {
+                let hits = stmt.query_map([query, root], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                found.push(hits.collect::<rusqlite::Result<_>>()?);
+            }
+        }
+        Ok(found)
+    }
+
+    async fn read<T: Send + 'static>(
+        store: &MemoryStore,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> T {
+        store.conn.call(move |c| f(c)).await.unwrap()
+    }
+
+    async fn read_seed<T: Send + 'static>(
+        dir: &Path,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> T {
+        let conn = Connection::open(dir.join("memory.db")).await.unwrap();
+        let found = conn.call(move |c| f(c)).await.unwrap();
+        conn.close().await.unwrap();
+        found
+    }
+
+    #[tokio::test]
+    async fn the_docs_index_keeps_every_passage_when_its_text_index_drops_its_copy() {
+        let dir = crate::test_dir::test_dir();
+        seed_docs_index(dir.path()).await;
+        let before = read_seed(dir.path(), kept_rows).await;
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+
+        let after = read(&store, kept_rows).await;
+        store.conn.clone().close().await.unwrap();
+        let passages = (SMALL_ROOT_PASSAGES + LARGE_ROOT_PASSAGES) as usize;
+        assert_eq!(before[0].len(), passages);
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn the_docs_text_index_keeps_no_copy_of_the_text() {
+        let dir = crate::test_dir::test_dir();
+        seed_docs_index(dir.path()).await;
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+
+        let (bodies, kept, texts) = read(&store, |c| {
+            let bodies: Vec<String> = c
+                .prepare("SELECT body FROM project_doc_chunk")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let kept = whole_table(c, "SELECT * FROM project_doc_fts_content")?;
+            let texts: Vec<Option<String>> = c
+                .prepare("SELECT text FROM project_doc_fts")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((bodies, kept, texts))
+        })
+        .await;
+        store.conn.clone().close().await.unwrap();
+        let holds_a_body = |value: &rusqlite::types::Value| match value {
+            rusqlite::types::Value::Text(t) => bodies.iter().any(|b| t.contains(b.as_str())),
+            _ => false,
+        };
+        assert_eq!(kept.len(), bodies.len(), "a row per passage, for its project");
+        assert!(!kept.iter().flatten().any(holds_a_body), "{kept:?}");
+        assert_eq!(texts.len(), bodies.len());
+        assert!(texts.iter().all(Option::is_none), "{texts:?}");
+    }
+
+    #[tokio::test]
+    async fn the_docs_text_index_finds_the_same_after_dropping_its_copy() {
+        let dir = crate::test_dir::test_dir();
+        seed_docs_index(dir.path()).await;
+        let before = read_seed(dir.path(), lexical_ranking).await;
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+
+        let after = read(&store, lexical_ranking).await;
+        store.conn.clone().close().await.unwrap();
+        let large = &before[LEXICAL_QUERIES.len()..];
+        assert!(large.iter().all(|hits| !hits.is_empty()), "every query finds");
+        assert!(after == before, "the same passages with the same rank");
     }
 }
