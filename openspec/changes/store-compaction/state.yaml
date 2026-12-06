@@ -1,10 +1,10 @@
 change: store-compaction
 objective: "transversal"
 depends_on: []
-phase: explore
+phase: apply
 artifacts:
   exploration: draft  # premisas de H1 verificadas contra develop (664ee1e); espera el paso 0 en local
-  plan: pending
+  plan: done  # aprobado el 2026-12-06
   apply: pending
   verify: pending
   archive: pending
