@@ -1040,7 +1040,7 @@ No hace falta correrlo: SC5 y SC6 devuelven el espacio solos. Queda como herrami
 `MemoryStore::open` (`crates/clawg-core/src/memory/store/db.rs`) MUST dejar `memory.db` en `auto_vacuum = INCREMENTAL`. Lo decide `vacuum_on_open` con el plan de esquema y el modo que lee:
 
 - Una base nueva (`SchemaPlan::Fresh`) MUST fijar el modo antes de `journal_mode = WAL`, porque después de WAL ya no toma efecto. No reescribe nada y no escribe ningún snapshot.
-- Una base existente en `NONE` MUST reescribirse una vez con `VACUUM`, después de sus migraciones y de su `pre-migration` si las había, y vaciar el WAL (`convert_to_incremental`). Una reescritura que falla MUST NOT impedir que la base abra: se registra, el modo queda como estaba y el próximo arranque lo intenta de nuevo.
+- Una base existente en `NONE` MUST reescribirse una vez con `VACUUM`, después de sus migraciones y de su `pre-migration` si las había, y vaciar el WAL (`convert_to_incremental`); si un lector no deja vaciarlo, se avisa y lo vacía un checkpoint posterior. Sólo se intenta con el doble del tamaño de la base libre en el disco (`room_to_convert`), lo que el `VACUUM` en WAL escribe; con menos, se avisa y el próximo arranque vuelve a mirar. Una reescritura que falla MUST NOT impedir que la base abra: se registra, el modo queda como estaba y el próximo arranque lo intenta de nuevo.
 - Una base ya en `INCREMENTAL` o `FULL` MUST NOT reescribirse.
 
 Los snapshots (`VACUUM INTO`) conservan el modo, y cualquier SQLite lo lee, así que un clawg anterior abre la base como siempre.
@@ -1055,7 +1055,7 @@ Los snapshots (`VACUUM INTO`) conservan el modo, y cualquier SQLite lo lee, así
 - WHEN se abre
 - THEN se migra con su `pre-migration`, queda en `INCREMENTAL` y conserva cada memoria y cada vector
 
-**Tests:** `what_an_open_does_with_the_vacuum_mode`, `a_new_store_is_born_returning_its_free_pages`, `an_older_store_migrates_and_then_converts`, `an_empty_store_converts_without_a_snapshot` y `a_conversion_that_fails_leaves_the_store_as_it_was` (`db.rs`).
+**Tests:** `what_an_open_does_with_the_vacuum_mode`, `a_conversion_waits_for_twice_the_store_free_on_disk`, `a_new_store_is_born_returning_its_free_pages`, `an_older_store_migrates_and_then_converts`, `an_empty_store_converts_without_a_snapshot` y `a_conversion_that_fails_leaves_the_store_as_it_was` (`db.rs`).
 
 ### SC6. El mantenimiento devuelve las páginas libres
 

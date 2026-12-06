@@ -118,9 +118,9 @@ pub(crate) async fn run_maintenance_once_at(store: &MemoryStore, now_ms: Timesta
         );
     }
     merge_docs_text_index(store).await;
-    let returned = give_pages_back(store).await;
+    let (returned, longest_batch_ms) = give_pages_back(store).await;
     if returned > 0 {
-        log::info!("maintenance: gave {returned} free pages of memory.db back to the disk");
+        log::info!("maintenance: gave {returned} free pages of memory.db back to the disk, the longest batch in {longest_batch_ms} ms");
     }
 
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -197,12 +197,15 @@ const PAGES_PER_CALL: i64 = 2048;
 
 /// Gives the free pages of an `auto_vacuum = INCREMENTAL` store back to the
 /// disk, a batch per call, and returns by how many pages the file shrank
-/// (a page of SQLite's own pointer map can go with them). A store in another mode is
+/// (a page of SQLite's own pointer map can go with them) and how long the
+/// longest batch took, in milliseconds. A store in another mode is
 /// left to its next open, which converts it. A failure is logged and ends
 /// the pass: the pages stay free inside the file, where writes reuse them.
-async fn give_pages_back(store: &MemoryStore) -> u64 {
+async fn give_pages_back(store: &MemoryStore) -> (u64, u64) {
     let mut returned = 0u64;
+    let mut longest_ms = 0u64;
     loop {
+        let started = std::time::Instant::now();
         let batch = store
             .conn
             .call(|c| -> rusqlite::Result<i64> {
@@ -218,7 +221,10 @@ async fn give_pages_back(store: &MemoryStore) -> u64 {
             })
             .await;
         match batch {
-            Ok(n) if n > 0 => returned += u64::try_from(n).unwrap_or(0),
+            Ok(n) if n > 0 => {
+                returned += u64::try_from(n).unwrap_or(0);
+                longest_ms = longest_ms.max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            }
             Ok(_) => break,
             Err(e) => {
                 log::warn!("maintenance: giving the free pages back to the disk failed: {e}");
@@ -226,7 +232,7 @@ async fn give_pages_back(store: &MemoryStore) -> u64 {
             }
         }
     }
-    returned
+    (returned, longest_ms)
 }
 
 /// Rows [`classify_languages`] reads and writes per transaction, so a save
