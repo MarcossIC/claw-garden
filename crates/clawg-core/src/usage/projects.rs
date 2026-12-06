@@ -12,7 +12,8 @@ use crate::memory::identity::ProjectIdentity;
 use crate::memory::merge::canonical_in;
 
 /// The live project the folder at `cwd` belongs to, past any merge, or
-/// `None` when no project registered its root or that project is deleted.
+/// `None` when no project registered its root, that project is deleted or
+/// its id has no row in `project`.
 /// Reads the filesystem to find the root, as a registration does.
 pub async fn project_of_folder(
     store: &MemoryStore,
@@ -59,6 +60,7 @@ fn project_of_root_in(
         _ => None,
     };
     let live = canonical_in(c, &project.or(shared).unwrap_or(id))?;
+    // An id without a row in `project` is no project to give the usage to.
     let deleted: Option<bool> = c
         .query_row(
             "SELECT deleted_at IS NOT NULL FROM project WHERE id = ?1",
@@ -66,5 +68,34 @@ fn project_of_root_in(
             |r| r.get(0),
         )
         .optional()?;
-    Ok((deleted != Some(true)).then_some(live))
+    Ok((deleted == Some(false)).then_some(live))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_folder_gives_a_project_only_with_its_row() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let found = store
+            .conn_for_test()
+            .call(|c| {
+                c.execute_batch(
+                    "INSERT INTO project (id, name, born, reviewed, created_at) \
+                     VALUES ('app-1a2b', 'app', 'root', 1, 1);
+                     INSERT INTO project_path (id, root_path, created_at) VALUES \
+                       ('app-1a2b', '/work/app', 1), \
+                       ('orphan-3c4d', '/work/orphan', 2);",
+                )?;
+                Ok::<_, rusqlite::Error>((
+                    project_of_root_in(c, "/work/app")?,
+                    project_of_root_in(c, "/work/orphan")?,
+                ))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(found, (Some("app-1a2b".to_string()), None));
+    }
 }
