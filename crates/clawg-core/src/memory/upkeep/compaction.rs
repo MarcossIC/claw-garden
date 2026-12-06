@@ -325,6 +325,17 @@ mod tests {
         holed_chunks(size) * size / 3
     }
 
+    /// The chunks [`docs_with_holes`] leaves, for chunks of `size`: its
+    /// first write, then the rewritten passages, which fill the free slots of
+    /// the newest chunk before they open new ones.
+    fn chunks_with_holes(size: i64) -> i64 {
+        let written = chunks_for(DOCS_WRITTEN, size);
+        let before_last = (written - 1) * size;
+        let live_in_last = DOCS_WRITTEN / 3 - before_last / 3;
+        let rewritten = DOCS_WRITTEN - DOCS_WRITTEN / 3;
+        written + chunks_for(rewritten - (size - live_in_last), size)
+    }
+
     async fn on<T: Send + 'static>(
         store: &MemoryStore,
         f: impl FnOnce(&mut Connection) -> T + Send + 'static,
@@ -343,7 +354,7 @@ mod tests {
         })
         .await;
         let needed = chunks_for(DOCS_WRITTEN, size);
-        assert!(before >= needed + 2, "2.000 rewritten passages leave two chunks of holes: {before}");
+        assert_eq!(before, chunks_with_holes(size), "3.000 written and 2.000 rewritten in chunks of {size}");
         assert_eq!(after, needed, "3.000 live passages need {needed} chunks of {size}");
     }
 
