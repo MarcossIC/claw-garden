@@ -2832,9 +2832,12 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// Each memory's id and text, and each memory vector's rowid and bytes.
+    type Rows = (Vec<(i64, String)>, Vec<(i64, Vec<u8>)>);
+
     /// Every memory and every memory vector of the file in `dir`, read on a
     /// connection of its own.
-    fn rows_in(dir: &Path) -> (Vec<(i64, String)>, Vec<(i64, Vec<u8>)>) {
+    fn rows_in(dir: &Path) -> Rows {
         ensure_vec0_registered();
         let c = rusqlite::Connection::open(dir.join("memory.db")).unwrap();
         let memories = c
