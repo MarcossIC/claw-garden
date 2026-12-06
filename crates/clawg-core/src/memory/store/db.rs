@@ -442,6 +442,31 @@ fn configured_to(runner: refinery::Runner, up_to: Option<i32>) -> refinery::Runn
 
 /// Refuses a database this binary must not migrate, and says what opening it
 /// would do otherwise.
+/// What opening a store does with SQLite's `auto_vacuum`, so that the pages
+/// a delete or a compaction frees go back to the disk without a `VACUUM`
+/// anyone has to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VacuumOnOpen {
+    /// A new database: the mode is set before its first table and before
+    /// WAL, which would otherwise fix the header with the mode it has.
+    SetBeforeWal,
+    /// A database written without it: one `VACUUM` after the migrations,
+    /// the only way the mode of a database with tables changes.
+    ConvertAfterMigrations,
+    /// Already giving its pages back (`INCREMENTAL` or `FULL`).
+    Nothing,
+}
+
+/// [`VacuumOnOpen`] for a database at `plan` whose `PRAGMA auto_vacuum`
+/// reads `auto_vacuum` (0 `NONE`, 1 `FULL`, 2 `INCREMENTAL`).
+pub(crate) fn vacuum_on_open(plan: &SchemaPlan, auto_vacuum: i64) -> VacuumOnOpen {
+    match (plan, auto_vacuum) {
+        (_, 1 | 2) => VacuumOnOpen::Nothing,
+        (SchemaPlan::Fresh, _) => VacuumOnOpen::SetBeforeWal,
+        _ => VacuumOnOpen::ConvertAfterMigrations,
+    }
+}
+
 async fn check_schema(conn: &Connection) -> Result<SchemaPlan, MemoryError> {
     let applied = conn
         .call(|c| backup::read_history(c))
@@ -2737,6 +2762,18 @@ mod tests {
     // WAL durability — production open() enables journal_mode=WAL and
     // synchronous=NORMAL; the in-memory test path is deliberately untouched.
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn what_an_open_does_with_the_vacuum_mode() {
+        let pending = SchemaPlan::Pending { from: 31, to: 32 };
+        assert_eq!(vacuum_on_open(&SchemaPlan::Fresh, 0), VacuumOnOpen::SetBeforeWal);
+        assert_eq!(vacuum_on_open(&SchemaPlan::UpToDate, 0), VacuumOnOpen::ConvertAfterMigrations);
+        assert_eq!(vacuum_on_open(&pending, 0), VacuumOnOpen::ConvertAfterMigrations);
+        for plan in [SchemaPlan::Fresh, SchemaPlan::UpToDate, pending] {
+            assert_eq!(vacuum_on_open(&plan, 2), VacuumOnOpen::Nothing, "{plan:?} incremental");
+            assert_eq!(vacuum_on_open(&plan, 1), VacuumOnOpen::Nothing, "{plan:?} full");
+        }
+    }
 
     /// WAL-1 — production open() path reports journal_mode "wal" on read-back.
     #[tokio::test]

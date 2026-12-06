@@ -118,6 +118,51 @@ Leer `<t>_chunks` y `<t>_rowids` ata el código al formato de sqlite-vec 0.1.9. 
 5. Se agrega la sección de compactación a `openspec/specs/storage/spec.md` y la entrada de `clawg compact` a `docs/reference/commands.md`. → `docs(storage): say how the vector tables are compacted and how the space goes back to the disk`
 6. La medición sobre la copia de `prod` (local), anotada abajo.
 
+## Ampliación: el espacio vuelve al disco solo
+
+Aprobada por la persona el 2026-12-06, después de la ronda 2: todo tiene que ser automático, sin un comando que haya que acordarse de correr. Reemplaza la decisión 3 como camino principal. `clawg compact` queda como herramienta opcional.
+
+**Problema.** La compactación diaria deja las páginas que libera en la lista libre de SQLite: el archivo deja de crecer, pero no se achica. En la copia de `prod` quedaron 313 MiB libres adentro del archivo. Hoy la base tiene `auto_vacuum = NONE`: `MemoryStore::open` no lo fija (`crates/clawg-core/src/memory/store/db.rs:195-253`).
+
+**Cómo funciona.** Comprobado con `sqlite3` el 2026-12-06:
+- En una base nueva, `PRAGMA auto_vacuum = INCREMENTAL` toma efecto sólo si va antes de `PRAGMA journal_mode = WAL`. Después de WAL queda en 0.
+- En una base con tablas, toma efecto con un `VACUUM`. Sin el `VACUUM` sigue en 0 para cualquier conexión, así que un intento fallido no deja nada a medias.
+- `VACUUM INTO`, que es lo que escribe los snapshots, conserva el modo.
+
+**Lo que se agrega:**
+1. **Una base nueva** (`SchemaPlan::Fresh`) nace con `auto_vacuum = INCREMENTAL`, fijado antes de WAL. No se reescribe nada y no se escribe ningún snapshot: alguien que arranca con 0 memorias no ve nada distinto.
+2. **Una base existente con `auto_vacuum = NONE`** se convierte una vez al abrir, después de las migraciones y de su snapshot `pre-migration` si las había: `PRAGMA auto_vacuum = INCREMENTAL` y `VACUUM`. Si falla (disco sin lugar, base ocupada), se registra un aviso, la base abre como estaba y el próximo arranque lo intenta de nuevo. Con 0 memorias, la reescritura es de un archivo chico y tarda milisegundos.
+3. **El mantenimiento diario**, después de compactar, devuelve al disco las páginas libres de una base incremental con `PRAGMA incremental_vacuum` por tandas, una tanda por llamada a la conexión. El evento `maintenance` suma `returned_pages`.
+4. La decisión de qué hacer al abrir es una función pura del plan de esquema y del modo actual.
+
+**Hecho:**
+- H16. Dada una carpeta sin `memory.db`, cuando se abre el store, entonces la base MUST quedar con `auto_vacuum = INCREMENTAL` y en WAL, y `backups/` MUST NOT tener ningún snapshot → `db::tests::a_new_store_is_born_returning_its_free_pages`
+- H17. Dada una base de una versión anterior, con migraciones pendientes, memorias y vectores, cuando se abre, entonces MUST migrarse con su `pre-migration`, quedar en `INCREMENTAL` y conservar cada memoria y cada vector → `db::tests::an_older_store_migrates_and_then_converts`
+- H18. Dada una base al día con `auto_vacuum = NONE` y sin memorias, cuando se abre, entonces MUST quedar en `INCREMENTAL` sin escribir ningún snapshot → `db::tests::an_empty_store_converts_without_a_snapshot`
+- H19. Dada la decisión al abrir, entonces una base nueva MUST fijar el modo antes de WAL, una existente en `NONE` MUST convertirse después de migrar, y una ya incremental MUST NOT reescribirse → `db::tests::what_an_open_does_with_the_vacuum_mode` (pura)
+- H20. Dada una base en `NONE` que no se puede reescribir al abrir, cuando se abre, entonces MUST abrir igual, con sus datos, y quedar en `NONE` para el próximo intento → `db::tests::a_conversion_that_fails_leaves_the_store_open_as_it_was`
+- H21. Dada una base incremental con páginas libres, cuando corre una pasada de mantenimiento, entonces la lista libre MUST quedar vacía y el evento MUST llevar `returned_pages` → `maintenance::tests::a_pass_gives_the_free_pages_back_to_the_disk`
+- No cambia nada fuera de `crates/clawg-core/src/memory/store/db.rs`, `crates/clawg-core/src/memory/upkeep/maintenance.rs`, sus tests, `openspec/specs/storage/spec.md`, `openspec/specs/metrics/spec.md`, `docs/reference/commands.md` y `docs/reference/data-profiles.md`.
+
+**Medición,** sobre una copia de `prod` con el binario de debug: el primer arranque convierte la base y su tiempo queda anotado. Después, la pasada diaria compacta y devuelve las páginas: `memory.db` MUST bajar al menos 200 MiB sin correr `clawg compact`, y ninguna tanda de `incremental_vacuum` MUST pasar 1 s.
+
+**Datos y vuelta atrás.** No cambia el esquema ni ninguna fila. `auto_vacuum` es una opción del encabezado del archivo, y cualquier SQLite la lee, así que un clawg anterior abre una base incremental sin notar nada. Para volver a `NONE` a mano: `PRAGMA auto_vacuum = NONE; VACUUM;` con el daemon detenido.
+
+**Costo.** El primer arranque después de actualizar una base grande tarda lo que un `VACUUM` (7,8 s sobre 1 GB con `sqlite3`), dentro de los 60 s que el bridge espera a un daemon (`AUTOSTART_TIMEOUT`, `crates/clawg-cli/src/client.rs:52`). Un hook que justo coincida con ese arranque puede quedarse sin contexto una vez.
+
+| Alternativa | Por qué no |
+|---|---|
+| Convertir en el mantenimiento diario, con el daemon andando | Tomaría la conexión unos segundos mientras la persona trabaja. El arranque ya es el momento en que se migra. |
+| Convertir dentro de una migración | Las migraciones corren en una transacción (`specs/storage`, «Migraciones atómicas») y `VACUUM` no puede ir dentro de una. |
+| Dejar sólo `clawg compact` | Pide un paso manual, que es lo que no se quiere. |
+
+**Pasos:**
+7. H19 falla: la decisión pura. → `feat(store): decide what opening a store does with its vacuum mode`
+8. H16 a H18 y H20 fallan: `open` fija el modo en una base nueva y convierte una existente. → `feat(store): give the store's free pages back to the disk by itself`
+9. H21 falla: el mantenimiento corre `incremental_vacuum` por tandas y lo cuenta en el evento. → `feat(maintenance): give the free pages back to the disk every day`
+10. Spec (SC5 y SC6), métricas y referencias. `clawg compact` pasa a ser opcional. → `docs(storage): say that the store gives its free pages back by itself`
+11. La medición sobre la copia de `prod` y la revisión de la ampliación.
+
 ## Registro
 
 - Plan aprobado por la persona el 2026-12-06.
