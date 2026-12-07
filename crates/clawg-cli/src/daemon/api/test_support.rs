@@ -53,6 +53,7 @@ pub(super) fn daemon_on(runtime: MemoryRuntime) -> Arc<AppCtx> {
         save_timeout: SAVE_CONFIRM_TIMEOUT,
         sessions: Default::default(),
         imports: Default::default(),
+        usage: Default::default(),
     })
 }
 

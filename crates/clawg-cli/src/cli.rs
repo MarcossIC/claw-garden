@@ -79,6 +79,15 @@ pub enum Command {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Compact the memory store and give the space its empty vector slots hold
+    /// back to the disk: moves the vectors out of chunks with empty slots,
+    /// merges the text indexes and rebuilds the file. Memories, vectors and
+    /// passages stay as they are, and no snapshot is taken first: run
+    /// `clawg backup` before it to keep one. The daemon must be stopped.
+    Compact {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Replace the memory store with a snapshot. The daemon must be stopped;
     /// the store being replaced is snapshotted first.
     Restore {
@@ -267,6 +276,24 @@ pub enum Command {
     Metrics {
         #[command(subcommand)]
         action: MetricsAction,
+    },
+    /// Read the usage record kept in `<data>/usage.db`: the responses of
+    /// each model, their tokens by kind, the active time and the calls of
+    /// clawg's tools, summed by `--by`, as JSON. Read-only; works with the
+    /// daemon running or stopped. `export` and `import` carry the record
+    /// to another profile or machine.
+    #[command(args_conflicts_with_subcommands = true)]
+    Usage {
+        #[command(subcommand)]
+        action: Option<UsageAction>,
+        #[arg(long, value_enum, default_value_t = UsageBy::Day)]
+        by: UsageBy,
+        /// Only what happened since then, in days (`30d`) or hours (`12h`);
+        /// everything when left out.
+        #[arg(long, value_name = "AGE", value_parser = parse_since)]
+        since: Option<std::time::Duration>,
+        #[command(flatten)]
+        profile: ProfileArg,
     },
     /// Browse what the daemon has stored. Read-only; needs a running daemon.
     Memories {
@@ -766,6 +793,45 @@ impl MetricsAction {
     }
 }
 
+/// What `clawg usage` does besides its report.
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+pub enum UsageAction {
+    /// Write a copy of the usage record to a file another profile or
+    /// machine can import. On Unix only its owner can read it.
+    Export {
+        /// The file to write. It must not exist yet.
+        file: PathBuf,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Add what a copy of a usage record has and this one lacks: a file of
+    /// `clawg usage export`, or a `usage-*.db` that `clawg backup` wrote.
+    /// What is already here is left as it is.
+    Import {
+        file: PathBuf,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+/// What `clawg usage` groups by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum UsageBy {
+    /// The local date.
+    Day,
+    /// The hour of the local day, 00 to 23, across every day.
+    Hour,
+    /// The day of the week, across every week.
+    Weekday,
+    Model,
+    Agent,
+    /// The project's id; `clawg projects list` names each.
+    Project,
+    /// The random id each record gives the machine it was written on.
+    Machine,
+    Session,
+}
+
 /// What `clawg metrics sessions` groups by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum SessionsBy {
@@ -803,13 +869,13 @@ fn parse_label(raw: &str) -> Result<(String, String), String> {
 fn parse_since(raw: &str) -> Result<std::time::Duration, String> {
     let raw = raw.trim();
     let invalid = || format!("{raw:?} is not an age such as 30d or 12h");
-    let (number, unit) = raw.split_at(raw.len().saturating_sub(1));
-    let n: u64 = number.parse().map_err(|_| invalid())?;
-    let hours = match unit {
-        "d" => n.checked_mul(24).ok_or_else(invalid)?,
-        "h" => n,
+    let (number, hours_per_unit) = match (raw.strip_suffix('d'), raw.strip_suffix('h')) {
+        (Some(number), _) => (number, 24),
+        (_, Some(number)) => (number, 1),
         _ => return Err(invalid()),
     };
+    let n: u64 = number.parse().map_err(|_| invalid())?;
+    let hours = n.checked_mul(hours_per_unit).ok_or_else(invalid)?;
     Ok(std::time::Duration::from_secs(hours.checked_mul(3600).ok_or_else(invalid)?))
 }
 
@@ -1938,6 +2004,44 @@ mod tests {
     }
 
     #[test]
+    fn usage_takes_a_grouping_an_age_and_its_actions() {
+        let Command::Usage { action, by, since, .. } =
+            parse(&["clawg", "usage"]).command
+        else {
+            panic!("usage")
+        };
+        assert_eq!((action, by, since), (None, UsageBy::Day, None));
+        let args = ["clawg", "usage", "--by", "model", "--since", "7d"];
+        let Command::Usage { by, since, .. } = parse(&args).command else {
+            panic!("usage")
+        };
+        let week = std::time::Duration::from_secs(7 * 86_400);
+        assert_eq!((by, since), (UsageBy::Model, Some(week)));
+        let args = ["clawg", "usage", "export", "out.db", "--profile", "dev"];
+        let Command::Usage { action: Some(action), .. } = parse(&args).command
+        else {
+            panic!("usage export")
+        };
+        let dev = ProfileArg { profile: Some("dev".into()) };
+        let file = "out.db".into();
+        let export = UsageAction::Export { file, profile: dev };
+        assert_eq!(action, export);
+        let args = ["clawg", "usage", "import", "usage-1.db"];
+        let Command::Usage { action: Some(action), .. } = parse(&args).command
+        else {
+            panic!("usage import")
+        };
+        assert!(matches!(action, UsageAction::Import { .. }));
+        for refused in [
+            &["clawg", "usage", "--by", "version"][..],
+            &["clawg", "usage", "--by", "model", "export", "x.db"],
+            &["clawg", "usage", "import"],
+        ] {
+            assert!(Cli::try_parse_from(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
     fn metrics_sessions_takes_a_grouping_an_age_and_a_session() {
         let Command::Metrics { action: MetricsAction::Sessions { by, since, session, .. } } = parse(&["clawg", "metrics", "sessions"]).command
         else {
@@ -2069,10 +2173,11 @@ mod tests {
         for bad in ["route", "=x", "route=", "a"] {
             assert!(parse_label(bad).is_err(), "{bad}");
         }
-        for bad in ["30", "d", "3w", "-1d", "99999999999999999d"] {
+        for bad in ["30", "d", "3w", "-1d", "99999999999999999d", "7日"] {
             assert!(parse_since(bad).is_err(), "{bad}");
         }
         assert_eq!(parse_since("1d"), Ok(std::time::Duration::from_secs(86_400)));
+        assert_eq!(parse_since("7d"), Ok(std::time::Duration::from_secs(7 * 86_400)));
     }
 
     #[test]

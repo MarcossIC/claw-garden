@@ -445,6 +445,7 @@ async fn serve(runtime: MemoryRuntime) -> Result<Session, RunError> {
         save_timeout: SAVE_CONFIRM_TIMEOUT,
         sessions: Default::default(),
         imports: Default::default(),
+        usage: Default::default(),
     });
     let (addr, server) = serve_ephemeral(app.clone()).await.map_err(RunError::Serve)?;
     let client = DaemonClient::new(format!("http://{addr}"), TOKEN, base_dir);

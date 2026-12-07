@@ -1,0 +1,11 @@
+change: review-fallback
+objective: "4"
+depends_on: []
+phase: archive
+artifacts:
+  exploration: skipped  # la prueba de los modelos y el código que se toca van en el plan, bajo Problema
+  plan: done  # aprobado por la persona el 2026-12-04
+  apply: done  # los tres pasos; los dos primeros en un commit
+  verify: done  # en Linux y en el CI de Windows, con el CLI de prueba; la revisión real queda para después de publicar
+  archive: done  # 2026-12-04
+updated: 2026-12-04

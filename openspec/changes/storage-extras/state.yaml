@@ -1,0 +1,15 @@
+change: storage-extras
+objective: "transversal"
+depends_on: []
+phase: explore  # tres partes independientes, cada una con su puerta del paso 0
+artifacts:
+  exploration: draft  # H7, H8 y H9 verificados contra develop (664ee1e), cada uno con una alternativa
+  plan: pending
+  apply: pending
+  verify: pending
+  archive: pending
+gates:
+  A: closed  # 2026-12-06: 1.262 de 61.973 filas (2 %); la puerta: las filas superseded pesan más del 5 % de memory.db
+  B: closed  # 2026-12-06: memory con sus índices pesa menos de 100 MiB de 973; la puerta: memory con sus índices es más de la mitad de memory.db después de las etapas 1 a 4
+  C: closed  # 2026-12-06: logs/ pesa 0,6 MiB; la puerta: logs/ pasa 30 MiB
+updated: 2026-12-06

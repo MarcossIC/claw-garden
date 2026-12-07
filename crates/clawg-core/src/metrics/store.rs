@@ -754,11 +754,11 @@ fn read_gauges(tx: &rusqlite::Transaction<'_>, period: Period, filter: &str, val
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn is_unreadable(e: &rusqlite::Error) -> bool {
+pub(crate) fn is_unreadable(e: &rusqlite::Error) -> bool {
     matches!(e.sqlite_error_code(), Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt))
 }
 
-fn set_aside_path(path: &Path, now_ms: i64) -> PathBuf {
+pub(crate) fn set_aside_path(path: &Path, now_ms: i64) -> PathBuf {
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(format!(".corrupt-{now_ms}"));
     path.with_file_name(name)
@@ -767,7 +767,7 @@ fn set_aside_path(path: &Path, now_ms: i64) -> PathBuf {
 /// Creates `path` empty and owner-only when it is missing, so SQLite opens a
 /// file that was never readable by anyone else.
 #[cfg(unix)]
-fn create_private(path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
         Ok(_) => Ok(()),
@@ -777,7 +777,7 @@ fn create_private(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_private(_path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 

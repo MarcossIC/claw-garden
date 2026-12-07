@@ -63,6 +63,9 @@ pub struct SessionRegistry {
 #[derive(Debug, Default)]
 struct Sessions {
     by_key: HashMap<(String, Option<String>), (String, u64)>,
+    /// The agent and the project each session registered for last, kept
+    /// until it is forgotten even once another session takes its key.
+    by_session: HashMap<String, (String, Option<String>)>,
     registered: u64,
     /// The sessions already asked for their summary, by host session id.
     asked: HashSet<String>,
@@ -78,6 +81,7 @@ impl SessionRegistry {
         let mut sessions = self.lock();
         sessions.registered += 1;
         let order = sessions.registered;
+        sessions.by_session.insert(session_id.to_string(), key.clone());
         sessions.by_key.insert(key, (session_id.to_string(), order));
     }
 
@@ -93,11 +97,33 @@ impl SessionRegistry {
         self.current(agent_id, project_id).or_else(|| project_id.and_then(|_| self.current(agent_id, None)))
     }
 
+    /// The agent and the project `session_id` is registered for, the one
+    /// registered last when it is registered for several.
+    pub fn who(&self, session_id: &str) -> Option<(String, Option<String>)> {
+        self.lock().by_session.get(session_id).cloned()
+    }
+
     /// Forgets `session_id` wherever it is registered, once its client says it
     /// ended: a save or a call made after that belongs to no session until
     /// another one registers, instead of to one that is over.
     pub fn forget(&self, session_id: &str) {
-        self.lock().by_key.retain(|_, (session, _)| session != session_id);
+        let mut sessions = self.lock();
+        sessions.by_key.retain(|_, (session, _)| session != session_id);
+        sessions.by_session.remove(session_id);
+    }
+
+    /// The sessions of a deleted project lead to it no more: a save or a
+    /// call that follows belongs to the agent's session without a project,
+    /// and a session that ends is the agent's without it, so what it spent
+    /// is kept without the deleted project.
+    pub fn delete_project(&self, project_id: &str) {
+        let mut sessions = self.lock();
+        sessions.by_key.retain(|(_, project), _| project.as_deref() != Some(project_id));
+        for (_, project) in sessions.by_session.values_mut() {
+            if project.as_deref() == Some(project_id) {
+                *project = None;
+            }
+        }
     }
 
     /// Whether `session_id` is asked for its summary now: true the first
@@ -117,6 +143,11 @@ impl SessionRegistry {
             let into = (key.0, Some(target.to_string()));
             if sessions.by_key.get(&into).is_none_or(|(_, order)| *order < entry.1) {
                 sessions.by_key.insert(into, entry);
+            }
+        }
+        for (_, project) in sessions.by_session.values_mut() {
+            if project.as_deref() == Some(source) {
+                *project = Some(target.to_string());
             }
         }
     }
@@ -142,6 +173,46 @@ mod tests {
     }
 
     #[test]
+    fn a_session_names_its_agent_and_project() {
+        let registry = SessionRegistry::default();
+        registry.register("a", Some("p"), "s1");
+        registry.register("a", Some("q"), "s1");
+        registry.register("b", None, "s2");
+
+        let in_q = Some(("a".to_string(), Some("q".to_string())));
+        assert_eq!(registry.who("s1"), in_q);
+        assert_eq!(registry.who("s2"), Some(("b".to_string(), None)));
+        assert_eq!(registry.who("s3"), None);
+    }
+
+    #[test]
+    fn a_session_keeps_its_agent_and_project_after_another_takes_its_place() {
+        let registry = SessionRegistry::default();
+        registry.register("a", Some("p"), "s1");
+        registry.register("a", Some("p"), "s2");
+
+        assert_eq!(registry.current("a", Some("p")).as_deref(), Some("s2"));
+        assert_eq!(registry.who("s1"), Some(("a".to_string(), Some("p".to_string()))));
+
+        registry.forget("s1");
+        assert_eq!(registry.who("s1"), None);
+        assert_eq!(registry.current("a", Some("p")).as_deref(), Some("s2"), "forgetting s1 leaves s2");
+    }
+
+    #[test]
+    fn a_deleted_project_leaves_its_sessions_without_it() {
+        let registry = SessionRegistry::default();
+        registry.register("a", Some("gone"), "s1");
+        registry.register("a", Some("kept"), "s2");
+
+        registry.delete_project("gone");
+
+        assert_eq!(registry.who("s1"), Some(("a".to_string(), None)));
+        assert_eq!(registry.current("a", Some("gone")), None);
+        assert_eq!(registry.who("s2"), Some(("a".to_string(), Some("kept".to_string()))));
+    }
+
+    #[test]
     fn a_merge_moves_the_sessions_of_its_source_and_the_last_registered_stays() {
         let registry = SessionRegistry::default();
         registry.register("a", Some("target"), "a-older");
@@ -160,6 +231,7 @@ mod tests {
         for agent in ["a", "b", "c"] {
             assert_eq!(registry.current(agent, Some("source")), None, "{agent}");
         }
+        assert_eq!(registry.who("c-older"), Some(("c".to_string(), Some("target".to_string()))));
     }
 
     #[test]

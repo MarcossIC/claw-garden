@@ -1,0 +1,13 @@
+change: store-compaction
+objective: "transversal"
+depends_on: []
+phase: archive
+artifacts:
+  exploration: done  # el paso 0 medido en prod el 2026-12-06
+  plan: done  # aprobado por la persona el 2026-12-06; la ampliación (auto_vacuum) también
+  apply: done  # los pasos 1 a 10, más los arreglos de las tres rondas de revisión
+  verify: done  # en Windows con el embedder falso y sobre copias de prod; tres rondas, la última WARNINGS
+  archive: done  # 2026-12-06
+gates:
+  "0": passed  # 2026-12-06: project_doc_vectors al 39 %, memory_vectors al 70 %
+updated: 2026-12-06

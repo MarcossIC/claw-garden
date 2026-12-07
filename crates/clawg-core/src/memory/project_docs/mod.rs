@@ -1962,17 +1962,94 @@ a
         let bodies = passages(&store, "p").await;
         assert_eq!(bodies.len(), 1);
         assert!(bodies[0].2.contains("[REDACTED:github_token]"), "{}", bodies[0].2);
-        let indexed: Vec<String> = store
+        let phrase = format!("\"{token}\"");
+        assert_eq!(lexical_hits(&store, &phrase).await, Vec::<i64>::new());
+        let redacted = "\"REDACTED github_token\"";
+        assert_eq!(lexical_hits(&store, redacted).await.len(), 1);
+        assert!(bodies.iter().all(|(_, _, b)| !b.contains(&token)));
+    }
+
+    #[tokio::test]
+    async fn a_reindexed_doc_leaves_no_old_word_in_the_text_index() {
+        let dir = crate::test_dir::test_dir();
+        write(dir.path(), "a.md", "# A\nzebrafish swim here\n");
+        let store = store_with_project("p", dir.path()).await;
+        let index = Arc::new(DocIndex::default());
+        let embedder = Counting::new("m1");
+        refreshed(&index, &store, &embedder, "p").await;
+        assert_eq!(lexical_hits(&store, "zebrafish").await.len(), 1);
+
+        write(dir.path(), "a.md", "# A\nplatypus swim here\n");
+        refreshed(&index, &store, &embedder, "p").await;
+
+        assert_eq!(lexical_hits(&store, "zebrafish").await, Vec::<i64>::new());
+        assert_eq!(lexical_hits(&store, "platypus").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_doc_leaves_no_word_in_the_text_index() {
+        let dir = crate::test_dir::test_dir();
+        write(dir.path(), "a.md", "# A\nplatypus swim here\n");
+        write(dir.path(), "b.md", "# B\nwombats dig here\n");
+        let store = store_with_project("p", dir.path()).await;
+        let index = Arc::new(DocIndex::default());
+        let embedder = Counting::new("m1");
+        refreshed(&index, &store, &embedder, "p").await;
+        assert_eq!(lexical_hits(&store, "platypus").await.len(), 1);
+
+        std::fs::remove_file(dir.path().join("a.md")).unwrap();
+        refreshed(&index, &store, &embedder, "p").await;
+        assert_eq!(lexical_hits(&store, "platypus").await, Vec::<i64>::new());
+        assert_eq!(lexical_hits(&store, "wombats").await.len(), 1);
+
+        store.conn.call(|c| drop_root_index_in(c, "p")).await.unwrap();
+        assert_eq!(lexical_hits(&store, "wombats").await, Vec::<i64>::new());
+    }
+
+    #[tokio::test]
+    async fn a_word_only_a_breadcrumb_holds_finds_that_passage() {
+        let doc = "# Handbook\n## Kangaroo\nrun the installer\n## Wallaby\nrun it daily\n";
+        let dir = crate::test_dir::test_dir();
+        write(dir.path(), "a.md", doc);
+        let store = store_with_project("p", dir.path()).await;
+        let index = Arc::new(DocIndex::default());
+        let embedder = Recording::new("rec");
+        refreshed(&index, &store, &embedder, "p").await;
+        write(dir.path(), "a.md", &doc.replace("run it daily", "run it hourly"));
+        let report = refreshed(&index, &store, &embedder, "p").await;
+        assert_eq!((report.passages, report.reused), (2, 1));
+
+        let ids: Vec<(i64, String)> = store
             .conn
             .call(|c| -> rusqlite::Result<_> {
-                let mut stmt = c.prepare("SELECT text FROM project_doc_fts")?;
-                let rows = stmt.query_map([], |r| r.get(0))?.collect();
+                let mut stmt = c.prepare("SELECT id, breadcrumb FROM project_doc_chunk ORDER BY id")?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
                 rows
             })
             .await
             .unwrap();
-        assert!(indexed.iter().all(|t| !t.contains(&token)));
-        assert!(bodies.iter().all(|(_, _, b)| !b.contains(&token)));
+        let under = |heading: &str| -> Vec<i64> { ids.iter().filter(|(_, b)| b.ends_with(heading)).map(|(id, _)| *id).collect() };
+        assert_eq!(under("Kangaroo").len(), 1);
+        assert_eq!(lexical_hits(&store, "kangaroo").await, under("Kangaroo"));
+        assert_eq!(lexical_hits(&store, "wallaby").await, under("Wallaby"));
+        assert_eq!(lexical_hits(&store, "handbook").await, ids.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+    }
+
+    /// The passages the docs text index finds for an FTS5 `expression`.
+    async fn lexical_hits(store: &MemoryStore, expression: &str) -> Vec<i64> {
+        let expression = expression.to_string();
+        store
+            .conn
+            .call(move |c| -> rusqlite::Result<_> {
+                let mut stmt = c.prepare(
+                    "SELECT rowid FROM project_doc_fts \
+                     WHERE project_doc_fts MATCH ?1 ORDER BY rowid",
+                )?;
+                let rows = stmt.query_map([expression], |r| r.get(0))?.collect();
+                rows
+            })
+            .await
+            .unwrap()
     }
 
     /// `FakeEmbedder` that records the texts it is asked for. `salt` shifts
@@ -2019,7 +2096,8 @@ a
     const GUIDE: &str = "# Guide\n## Install\nrun the installer\n## Usage\nrun it daily\n## Limits\nnone known\n";
 
     /// Everything a doc holds in the index but its row ids and dates: per
-    /// passage its place, text, vector and indexed text, then the doc's row.
+    /// passage its place, text, vector and, when the text index holds it,
+    /// its indexed text, then the doc's row.
     type Dump = (Vec<(String, i64, String, String, Vec<u8>, String)>, Vec<(String, String, String, i64)>);
 
     async fn dump(store: &MemoryStore) -> Dump {
@@ -2029,7 +2107,8 @@ a
                 let passages = c
                     .prepare(
                         "SELECT c.path, c.ordinal, c.breadcrumb, c.body, v.embedding, \
-                                (SELECT f.text FROM project_doc_fts f WHERE f.rowid = c.id) \
+                                (SELECT c.breadcrumb || char(10, 10) || c.body \
+                                 FROM project_doc_fts f WHERE f.rowid = c.id) \
                          FROM project_doc_chunk c JOIN project_doc_vectors v ON v.rowid = c.id \
                          ORDER BY c.path, c.ordinal",
                     )?

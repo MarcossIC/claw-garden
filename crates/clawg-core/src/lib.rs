@@ -13,6 +13,7 @@ pub mod private_dir;
 /// Host-agnostic assembly of the memory substrate — the store, the ingest
 /// channel and the background workers, without any UI runtime.
 pub mod runtime;
+pub mod usage;
 #[cfg(test)]
 mod test_dir;
 

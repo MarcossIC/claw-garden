@@ -13,9 +13,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clawg_cli::backup;
+use clawg_cli::compact;
 use clawg_cli::cli::{
     is_bare_invocation, is_hook_invocation, preferences_profile, sharing_profile, Cli, Command,
     PreferencesAction, ProfileArg, SetPreference, SetupClient, UnsetPreference,
+    UsageAction,
 };
 use clawg_cli::daemon::lifecycle::now_ms;
 use clawg_cli::daemon::serve;
@@ -40,9 +42,11 @@ use clawg_cli::status;
 use clawg_cli::stop;
 use clawg_cli::undelete;
 use clawg_cli::update;
+use clawg_cli::usage;
 use clawg_cli::user_path;
 use clawg_core::memory::embedder::keep_one_malloc_arena;
 use clawg_core::paths::data_dir;
+use clawg_core::usage::store::UsageError;
 
 /// Exit code for "the command ran and failed", as opposed to clap's `2` for
 /// "the command was never valid".
@@ -159,7 +163,23 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
 
         Command::Backup { profile } => {
             let base_dir = data_dir(profile.resolve()?)?;
-            println!("{}", backup::command(&base_dir).await?.display());
+            let snapshot = backup::command(&base_dir).await?;
+            println!("{}", snapshot.display());
+            // Stdout stays the snapshot's path alone, as scripts read it.
+            let lang = language(&base_dir);
+            match backup::copy_usage(&base_dir, &snapshot) {
+                Ok(Some(copy)) => eprintln!("{}", copy.display()),
+                Ok(None) => {}
+                // A record of a newer clawg is left as it is: going back
+                // to this version must not stop its backups.
+                Err(e @ UsageError::Newer(_)) => {
+                    eprintln!("{}", backup::not_copied(lang, &e));
+                }
+                Err(e) => {
+                    let said = backup::not_copied(lang, &e);
+                    return Err(CliError::Failed(said));
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
 
@@ -194,6 +214,12 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
         Command::Secrets { mask_reasons, yes, profile } => {
             let base_dir = data_dir(profile.resolve()?)?;
             println!("{}", secrets::command(&base_dir, mask_reasons, yes)?);
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Compact { profile } => {
+            let base_dir = data_dir(profile.resolve()?)?;
+            println!("{}", compact::command(&base_dir)?);
             Ok(ExitCode::SUCCESS)
         }
 
@@ -270,6 +296,23 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
         Command::Metrics { action } => {
             let base_dir = data_dir(action.profile().resolve()?)?;
             println!("{}", metrics::command(language(&base_dir), &base_dir, &action, now_ms() as i64)?);
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Usage { action, by, since, profile } => {
+            let profile = match &action {
+                Some(
+                    UsageAction::Export { profile, .. }
+                    | UsageAction::Import { profile, .. },
+                ) => profile,
+                None => &profile,
+            };
+            let base_dir = data_dir(profile.resolve()?)?;
+            let asked = usage::Asked { action: action.as_ref(), by, since };
+            let lang = language(&base_dir);
+            let now = now_ms() as i64;
+            let printed = usage::command(lang, &base_dir, &asked, now);
+            println!("{}", printed.map_err(CliError::Failed)?);
             Ok(ExitCode::SUCCESS)
         }
 

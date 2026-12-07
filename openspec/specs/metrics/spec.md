@@ -217,7 +217,7 @@ Cada uno de estos MUST registrarse como un evento (R2) que el escritor guarda en
 | `model_unload` | el modelo se suelta por no usarse (`idle_embedder.rs:290`) | `idle_s`, `woken_unused` |
 | `embedder_recovery` | un pedido encuentra muerto el hilo de inferencia y carga el modelo otra vez (`idle_embedder.rs:238`) | — |
 | `model_download` | una descarga del modelo; una caché verificada no registra ninguno (`bootstrap.rs:349`) | `result` (`ok`, `failed`), `bytes`, `ms` |
-| `maintenance` | cada pasada de mantenimiento (`crates/clawg-core/src/memory/upkeep/maintenance.rs:141`) | `ms`, `swept`, `released`, `revived`, `dropped_pairs`, `classified` |
+| `maintenance` | cada pasada de mantenimiento (`crates/clawg-core/src/memory/upkeep/maintenance.rs`, `run_maintenance_once_at`) | `ms`, `swept`, `released`, `revived`, `dropped_pairs`, `classified`, `moved_chunks` y `moved_rows` (los bloques de `vec0` que la compactación vació y las filas que movió), `returned_pages` (las páginas en que se achicó `memory.db` al devolver las libres al disco) |
 | `backup` | cada snapshot (`crates/clawg-core/src/memory/store/db.rs:297`) | `reason`, `ms`, `bytes` |
 | `import` | cada import que termina con su informe, también en seco, por `POST /v1/import` y como tarea (`record_import`, `api/portability.rs`, llamado por `import_memories` y `import_as_job`); uno que falla o se para no registra ninguno | `source`, `dry_run`, `ms`, `rows`, `inserted`, `present` |
 | `outbox_failed` | una fila del outbox que pasa a `failed` (`crates/clawg-core/src/memory/ingest/outbox.rs:355`, `:385`, `:548`) | `cause` (`failure`, `gave_up`, `unparsable`), `attempts` salvo `unparsable` |

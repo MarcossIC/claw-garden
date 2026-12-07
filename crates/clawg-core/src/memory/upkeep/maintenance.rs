@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::memory::store::error::{ClosedAs, failed_call};
+use crate::memory::upkeep::compaction::{move_chunk, plan, Compacted, VectorTable};
 use crate::memory::embedding::chunker::embedding_text;
 use crate::memory::domain::clock::TimestampMs;
 use crate::memory::store::db::{EmbeddingIdentity, MemoryStore};
@@ -107,6 +108,21 @@ pub(crate) async fn run_maintenance_once_at(store: &MemoryStore, now_ms: Timesta
     if classified > 0 {
         log::info!("maintenance: recorded the language of {classified} rows saved before it was recorded");
     }
+
+    let (moved, longest_ms) = compact_vectors(store).await;
+    if moved.rows > 0 {
+        log::info!(
+            "maintenance: moved {} vector rows out of {} chunks with empty slots, the longest chunk in {longest_ms} ms",
+            moved.rows,
+            moved.chunks
+        );
+    }
+    merge_docs_text_index(store).await;
+    let (returned, longest_batch_ms) = give_pages_back(store).await;
+    if returned > 0 {
+        log::info!("maintenance: gave {returned} free pages of memory.db back to the disk, the longest batch in {longest_batch_ms} ms");
+    }
+
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     store.metrics().event(
         EventKind::Maintenance,
@@ -117,6 +133,9 @@ pub(crate) async fn run_maintenance_once_at(store: &MemoryStore, now_ms: Timesta
             ("revived", revived.into()),
             ("dropped_pairs", dropped.into()),
             ("classified", classified.into()),
+            ("moved_chunks", moved.chunks.into()),
+            ("moved_rows", moved.rows.into()),
+            ("returned_pages", returned.into()),
         ],
     );
 
@@ -129,6 +148,125 @@ pub(crate) async fn run_maintenance_once_at(store: &MemoryStore, now_ms: Timesta
         }
         Err(e) => log::warn!("maintenance: row count query failed: {e}"),
     }
+}
+
+/// Compacts the `vec0` tables one chunk per call, so a save or a search
+/// waiting for the single connection waits for one chunk at most, and
+/// returns what moved and how long the longest chunk took, in milliseconds.
+/// A failure is logged and ends the table it happened in: the chunks already
+/// moved stay moved, and the next pass plans again.
+async fn compact_vectors(store: &MemoryStore) -> (Compacted, u64) {
+    let mut done = Compacted::default();
+    let mut longest_ms = 0u64;
+    for table in VectorTable::ALL {
+        let chunks = match store.conn.call(move |c| plan(c, table)).await {
+            Ok(chunks) => chunks,
+            Err(e) => {
+                log::warn!("maintenance: reading the chunks of {table:?} failed: {e}");
+                continue;
+            }
+        };
+        for chunk in chunks {
+            let started = std::time::Instant::now();
+            match store.conn.call(move |c| move_chunk(c, table, chunk)).await {
+                Ok(rows) => done.add(rows),
+                Err(e) => {
+                    log::warn!("maintenance: moving chunk {chunk} of {table:?} failed: {e}");
+                    break;
+                }
+            }
+            longest_ms = longest_ms.max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        }
+    }
+    (done, longest_ms)
+}
+
+/// Merges the segments of the docs text index into one. Every reindex of a
+/// file deletes and inserts its passages, and the index keeps what they
+/// replaced until a merge.
+async fn merge_docs_text_index(store: &MemoryStore) {
+    let merged = store.conn.call(|c| c.execute("INSERT INTO project_doc_fts(project_doc_fts) VALUES ('optimize')", [])).await;
+    if let Err(e) = merged {
+        log::warn!("maintenance: merging the docs text index failed: {e}");
+    }
+}
+
+/// Pages [`give_pages_back`] returns to the disk per call, 8 MiB at 4 KiB a
+/// page, so a save or a search waits for one batch at most.
+const PAGES_PER_CALL: i64 = 2048;
+
+/// Gives the free pages of an `auto_vacuum = INCREMENTAL` store back to the
+/// disk, a batch per call, then folds the WAL into the file, and returns by
+/// how many pages the file shrank (a page of SQLite's own pointer map can go
+/// with them) and how long the longest batch took, in milliseconds. In WAL
+/// mode the file only shrinks at a checkpoint. A store in another mode is
+/// left to its next open, which converts it. A failure is logged and ends
+/// the pass: the pages stay free inside the file, where writes reuse them.
+async fn give_pages_back(store: &MemoryStore) -> (u64, u64) {
+    let size_before = store.conn.call(|c| Ok::<_, rusqlite::Error>(file_size(c))).await.ok().flatten();
+    let mut gave_back = false;
+    let mut longest_ms = 0u64;
+    loop {
+        let started = std::time::Instant::now();
+        let batch = store
+            .conn
+            .call(|c| -> rusqlite::Result<i64> {
+                let mode: i64 = c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+                let free: i64 = c.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+                if mode != 2 || free == 0 {
+                    return Ok(0);
+                }
+                let pages = |c: &rusqlite::Connection| c.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0));
+                let before = pages(c)?;
+                // Every step gives one page back and yields a row, so the
+                // statement runs until it has no more rows.
+                let mut stmt = c.prepare(&format!("PRAGMA incremental_vacuum({PAGES_PER_CALL})"))?;
+                let mut rows = stmt.query([])?;
+                while rows.next()?.is_some() {}
+                Ok(before - pages(c)?)
+            })
+            .await;
+        match batch {
+            Ok(n) if n > 0 => {
+                gave_back = true;
+                longest_ms = longest_ms.max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            }
+            Ok(_) => break,
+            Err(e) => {
+                log::warn!("maintenance: giving the free pages back to the disk failed: {e}");
+                break;
+            }
+        }
+    }
+    if !gave_back {
+        return (0, longest_ms);
+    }
+    let after = store
+        .conn
+        .call(|c| -> rusqlite::Result<(Option<u64>, i64)> {
+            let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            if busy != 0 {
+                log::warn!("maintenance: a reader kept the WAL from being folded into memory.db; a later checkpoint shrinks the file");
+            }
+            Ok((file_size(c), c.query_row("PRAGMA page_size", [], |r| r.get(0))?))
+        })
+        .await;
+    let returned = match (size_before, after) {
+        (Some(before), Ok((Some(after), page_size))) => before.saturating_sub(after) / u64::try_from(page_size).unwrap_or(1).max(1),
+        (_, Err(e)) => {
+            log::warn!("maintenance: folding the WAL into memory.db after giving its free pages back failed: {e}");
+            0
+        }
+        _ => 0,
+    };
+    (returned, longest_ms)
+}
+
+/// The size of the file behind `c`, in bytes, or `None` for a store in
+/// memory or a file that cannot be read.
+fn file_size(c: &rusqlite::Connection) -> Option<u64> {
+    let path = c.path().filter(|p| !p.is_empty())?;
+    std::fs::metadata(path).ok().map(|m| m.len())
 }
 
 /// Rows [`classify_languages`] reads and writes per transaction, so a save
@@ -720,7 +858,127 @@ mod tests {
         let events = store.metrics().take_events();
         assert_eq!(events.iter().map(|e| e.kind).collect::<Vec<_>>(), [crate::metrics::EventKind::Maintenance]);
         let keys: Vec<&str> = events[0].detail.keys().copied().collect();
-        assert_eq!(keys, ["classified", "dropped_pairs", "ms", "released", "revived", "swept"]);
+        assert_eq!(keys, ["classified", "dropped_pairs", "moved_chunks", "moved_rows", "ms", "released", "returned_pages", "revived", "swept"]);
+    }
+
+    async fn count(store: &MemoryStore, sql: &'static str) -> i64 {
+        store.conn.call(move |c| c.query_row(sql, [], |r| r.get(0))).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_pass_compacts_the_vector_tables() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        store
+            .conn
+            .call(|c| -> rusqlite::Result<()> {
+                for id in 1..=3000i64 {
+                    let v: Vec<u8> = (0..384i64).flat_map(|i| ((id * 384 + i) as f32).to_le_bytes()).collect();
+                    c.execute("INSERT INTO memory_vectors (rowid, embedding) VALUES (?1, ?2)", rusqlite::params![id, v])?;
+                    c.execute(
+                        "INSERT INTO project_doc_vectors (rowid, project_id, embedding) VALUES (?1, 'p', ?2)",
+                        rusqlite::params![id, v],
+                    )?;
+                }
+                for id in (2..=3000i64).step_by(2) {
+                    c.execute("DELETE FROM memory_vectors WHERE rowid = ?1", [id])?;
+                    c.execute("DELETE FROM project_doc_vectors WHERE rowid = ?1", [id])?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(count(&store, "SELECT count(*) FROM memory_vectors_chunks").await, 3);
+        let size = count(&store, "SELECT size FROM project_doc_vectors_chunks ORDER BY chunk_id LIMIT 1").await;
+        let chunks_for = |rows: u64| rows.div_ceil(size as u64) as i64;
+        let docs_chunks = chunks_for(3000);
+        assert_eq!(count(&store, "SELECT count(*) FROM project_doc_vectors_chunks").await, docs_chunks);
+        super::run_maintenance_once(&store).await;
+        assert_eq!(count(&store, "SELECT count(*) FROM memory_vectors_chunks").await, 2, "1.500 live rows need two chunks");
+        let needed = chunks_for(1500);
+        assert_eq!(count(&store, "SELECT count(*) FROM project_doc_vectors_chunks").await, needed);
+        assert_eq!(count(&store, "SELECT count(*) FROM memory_vectors").await, 1500);
+        let events = store.metrics().take_events();
+        let detail = &events[0].detail;
+        use crate::metrics::DetailValue::Number;
+        // Every chunk but the newest keeps half its rows, and moves them.
+        let (chunks, rows) = (2 + docs_chunks - 1, 1024 + (docs_chunks - 1) * size / 2);
+        let moved = (&Number(chunks as f64), &Number(rows as f64));
+        assert_eq!((&detail["moved_chunks"], &detail["moved_rows"]), moved, "{detail:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pass_gives_the_free_pages_back_to_the_disk() {
+        let dir = crate::test_dir::test_dir();
+        let store = MemoryStore::open(dir.path(), crate::memory::store::store_lock::StoreHolder::Eval).await.unwrap();
+        store
+            .conn
+            .call(|c| -> rusqlite::Result<()> {
+                let tx = c.transaction()?;
+                for id in 1..=4096i64 {
+                    let v: Vec<u8> = (0..384i64).flat_map(|i| ((id * 384 + i) as f32).to_le_bytes()).collect();
+                    tx.execute("INSERT INTO memory_vectors (rowid, embedding) VALUES (?1, ?2)", rusqlite::params![id, v])?;
+                }
+                tx.execute("DELETE FROM memory_vectors WHERE rowid <= 3072 AND rowid % 4 <> 0", [])?;
+                tx.commit()
+            })
+            .await
+            .unwrap();
+        let page_size = count(&store, "SELECT page_size FROM pragma_page_size()").await;
+        // Before the pass the file holds every page the WAL had: a closing
+        // checkpoint can then not pass for a shrink the pass left undone.
+        assert_eq!(count(&store, "PRAGMA wal_checkpoint(TRUNCATE)").await, 0);
+        let file_pages = || {
+            let len = std::fs::metadata(dir.path().join("memory.db")).unwrap().len();
+            i64::try_from(len).unwrap() / page_size
+        };
+        let before = file_pages();
+
+        super::run_maintenance_once(&store).await;
+
+        let after = file_pages();
+        let free = count(&store, "SELECT freelist_count FROM pragma_freelist_count()").await;
+        let events = store.metrics().take_events();
+        store.conn.clone().close().await.unwrap();
+        assert_eq!(free, 0, "no free page left in the file");
+        assert!(after + 700 < before, "two chunks of 1,5 MiB (384 pages each) went back: {before} pages before, {after} after");
+        let crate::metrics::DetailValue::Number(returned) = events[0].detail["returned_pages"] else { panic!("{events:?}") };
+        assert_eq!(returned as i64, before - after);
+    }
+
+    #[tokio::test]
+    async fn a_pass_merges_the_docs_text_index() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        for n in 0..24i64 {
+            store
+                .conn
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO project_doc_fts (rowid, text, project_id) VALUES (?1, ?2, 'p')",
+                        rusqlite::params![n + 1, format!("passage {n} about compaction and chunk {}", n % 5)],
+                    )
+                })
+                .await
+                .unwrap();
+        }
+        async fn hits(store: &MemoryStore) -> Vec<i64> {
+            store
+                .conn
+                .call(|c| {
+                    c.prepare("SELECT rowid FROM project_doc_fts WHERE project_doc_fts MATCH 'chunk' ORDER BY rowid")?
+                        .query_map([], |r| r.get::<_, i64>(0))?
+                        .collect::<rusqlite::Result<Vec<i64>>>()
+                })
+                .await
+                .unwrap()
+        }
+        // Every segment with a leaf has a row in `%_idx`.
+        let segments = "SELECT count(DISTINCT segid) FROM project_doc_fts_idx";
+        let before = (count(&store, segments).await, hits(&store).await);
+        super::run_maintenance_once(&store).await;
+        let after = (count(&store, segments).await, hits(&store).await);
+        assert!(before.0 > 1, "{} segments before", before.0);
+        assert_eq!(after.0, 1);
+        assert_eq!(after.1, before.1);
     }
 
     /// Current wall-clock time in milliseconds since UNIX epoch — same

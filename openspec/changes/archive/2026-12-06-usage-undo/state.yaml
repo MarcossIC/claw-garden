@@ -1,0 +1,11 @@
+change: usage-undo
+objective: "4"
+depends_on: [usage-record]
+phase: archive
+artifacts:
+  exploration: done  # el hueco y tres enfoques; lo eligió la persona el 2026-12-04 en la revisión de usage-record
+  plan: done  # aprobado por la persona el 2026-12-04
+  apply: done  # los cuatro pasos, más los arreglos de las dos rondas de revisión
+  verify: done  # en Windows con el embedder falso; dos rondas, CLEAN y WARNINGS arreglado
+  archive: done  # 2026-12-06
+updated: 2026-12-06

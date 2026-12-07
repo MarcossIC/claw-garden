@@ -204,6 +204,12 @@ impl MemoryStore {
         // First, before any pragma: switching the journal mode rewrites the
         // file header, and a database this binary refuses must stay untouched.
         let plan = check_schema(&conn).await?;
+        let auto_vacuum: i64 =
+            conn.call(|c| c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))).await.map_err(MemoryError::from)?;
+        let vacuum = vacuum_on_open(&plan, auto_vacuum);
+        if vacuum == VacuumOnOpen::SetBeforeWal {
+            conn.call(|c| c.execute_batch("PRAGMA auto_vacuum = INCREMENTAL")).await.map_err(MemoryError::from)?;
+        }
         // WAL plus synchronous=NORMAL: a commit appends without an fsync,
         // which the checkpoint pays instead, and a snapshot reading on its
         // own connection does not stop this one from writing. Set before the
@@ -243,6 +249,27 @@ impl MemoryStore {
             .map_err(MemoryError::from)??;
         }
         run_migrations(&conn).await?;
+        if vacuum == VacuumOnOpen::ConvertAfterMigrations {
+            let size = |name: &str| std::fs::metadata(base_dir.join(name)).map(|m| m.len()).unwrap_or(0);
+            let store = size("memory.db") + size("memory.db-wal");
+            let available = fs2::available_space(base_dir);
+            if room_to_convert(store, available.as_ref().ok().copied()) {
+                convert_to_incremental(&conn).await;
+            } else {
+                match available {
+                    Ok(available) => log::warn!(
+                        "memory.db ({store} bytes) needs twice its size free on the disk to be rewritten so it gives \
+                         its free pages back, and there are {available} bytes free; it works as before and the next \
+                         start checks again"
+                    ),
+                    Err(e) => log::warn!(
+                        "could not read the free space on the disk of memory.db ({e}), which needs twice its size \
+                         free to be rewritten so it gives its free pages back; it works as before and the next start \
+                         checks again"
+                    ),
+                }
+            }
+        }
         Ok(Self {
             conn,
             knn_latency: Arc::new(KnnLatency::new()),
@@ -437,6 +464,73 @@ fn configured_to(runner: refinery::Runner, up_to: Option<i32>) -> refinery::Runn
     match up_to {
         Some(newest) => runner.set_target(refinery::Target::Version(newest)),
         None => runner,
+    }
+}
+
+/// What opening a store does with SQLite's `auto_vacuum`, so that the pages
+/// a delete or a compaction frees go back to the disk without a `VACUUM`
+/// anyone has to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VacuumOnOpen {
+    /// A new database: the mode is set before its first table and before
+    /// WAL, which would otherwise fix the header with the mode it has.
+    SetBeforeWal,
+    /// A database written without it: one `VACUUM` after the migrations,
+    /// the only way the mode of a database with tables changes.
+    ConvertAfterMigrations,
+    /// Already giving its pages back (`INCREMENTAL` or `FULL`).
+    Nothing,
+}
+
+/// [`VacuumOnOpen`] for a database at `plan` whose `PRAGMA auto_vacuum`
+/// reads `auto_vacuum` (0 `NONE`, 1 `FULL`, 2 `INCREMENTAL`).
+pub(crate) fn vacuum_on_open(plan: &SchemaPlan, auto_vacuum: i64) -> VacuumOnOpen {
+    match (plan, auto_vacuum) {
+        (_, 1 | 2) => VacuumOnOpen::Nothing,
+        (SchemaPlan::Fresh, _) => VacuumOnOpen::SetBeforeWal,
+        _ => VacuumOnOpen::ConvertAfterMigrations,
+    }
+}
+
+/// Whether a disk with `available` free bytes has room to rewrite a store of
+/// `store` bytes: in WAL the `VACUUM` writes a temporary copy of the whole
+/// database and then the whole database again through the WAL. A free space
+/// that could not be read (`None`) is no room: the next start reads it again.
+pub(crate) fn room_to_convert(store: u64, available: Option<u64>) -> bool {
+    available.is_some_and(|available| available >= store.saturating_mul(2))
+}
+
+/// Rewrites the database once with `auto_vacuum = INCREMENTAL`, so that the
+/// maintenance pass can give its free pages back to the disk from then on,
+/// and says whether it did. Never fatal: a rewrite that fails (no room on
+/// the disk for the copy, a transaction in the way) leaves the mode as it
+/// was, the store opens as before, and the next open tries again.
+async fn convert_to_incremental(conn: &Connection) -> bool {
+    let started = std::time::Instant::now();
+    let converted = conn
+        .call(|c| -> rusqlite::Result<i64> {
+            c.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+            // The rewrite went through the WAL whole.
+            let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            if busy != 0 {
+                log::warn!("memory.db was rewritten, but a reader kept its WAL from being emptied; a later checkpoint empties it");
+            }
+            c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+        })
+        .await;
+    match converted {
+        Ok(2) => {
+            log::info!("memory.db now gives its free pages back to the disk; rewriting it took {} ms", started.elapsed().as_millis());
+            true
+        }
+        Ok(mode) => {
+            log::warn!("memory.db kept auto_vacuum {mode} after its rewrite; the next start tries again");
+            false
+        }
+        Err(e) => {
+            log::warn!("could not rewrite memory.db to give its free pages back ({e}); it opens as it was and the next start tries again");
+            false
+        }
     }
 }
 
@@ -730,7 +824,7 @@ mod tests {
 
         let after = conn.call(snapshot).await.unwrap();
         assert_eq!(before, after);
-        assert_eq!(after.0, 32);
+        assert_eq!(after.0, 34);
     }
 
     /// Rows written before `project` existed keep their project ids when the
@@ -2738,6 +2832,149 @@ mod tests {
     // synchronous=NORMAL; the in-memory test path is deliberately untouched.
     // -----------------------------------------------------------------------
 
+    #[test]
+    fn a_conversion_waits_for_twice_the_store_free_on_disk() {
+        assert!(room_to_convert(1_000, Some(2_000)));
+        assert!(!room_to_convert(1_000, Some(1_999)));
+        assert!(room_to_convert(0, Some(0)), "a new file needs nothing");
+        assert!(!room_to_convert(u64::MAX, Some(u64::MAX - 1)), "no overflow");
+        assert!(!room_to_convert(0, None), "a free space that cannot be read defers it");
+    }
+
+    #[test]
+    fn what_an_open_does_with_the_vacuum_mode() {
+        let pending = SchemaPlan::Pending { from: 31, to: 32 };
+        assert_eq!(vacuum_on_open(&SchemaPlan::Fresh, 0), VacuumOnOpen::SetBeforeWal);
+        assert_eq!(vacuum_on_open(&SchemaPlan::UpToDate, 0), VacuumOnOpen::ConvertAfterMigrations);
+        assert_eq!(vacuum_on_open(&pending, 0), VacuumOnOpen::ConvertAfterMigrations);
+        for plan in [SchemaPlan::Fresh, SchemaPlan::UpToDate, pending] {
+            assert_eq!(vacuum_on_open(&plan, 2), VacuumOnOpen::Nothing, "{plan:?} incremental");
+            assert_eq!(vacuum_on_open(&plan, 1), VacuumOnOpen::Nothing, "{plan:?} full");
+        }
+    }
+
+    /// `PRAGMA auto_vacuum` and `PRAGMA journal_mode` of an open store.
+    async fn vacuum_and_journal(store: &MemoryStore) -> (i64, String) {
+        store
+            .conn
+            .call(|c| -> rusqlite::Result<(i64, String)> {
+                Ok((c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?, c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?))
+            })
+            .await
+            .unwrap()
+    }
+
+    fn snapshots_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(crate::paths::backups_dir(dir))
+            .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Each memory's id and text, and each memory vector's rowid and bytes.
+    type Rows = (Vec<(i64, String)>, Vec<(i64, Vec<u8>)>);
+
+    /// Every memory and every memory vector of the file in `dir`, read on a
+    /// connection of its own.
+    fn rows_in(dir: &Path) -> Rows {
+        ensure_vec0_registered();
+        let c = rusqlite::Connection::open(dir.join("memory.db")).unwrap();
+        let memories = c
+            .prepare("SELECT id, content FROM memory ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let vectors = c
+            .prepare("SELECT rowid, embedding FROM memory_vectors ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        (memories, vectors)
+    }
+
+    #[tokio::test]
+    async fn a_new_store_is_born_returning_its_free_pages() {
+        let dir = crate::test_dir::test_dir();
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+        let (vacuum, journal) = vacuum_and_journal(&store).await;
+        store.conn.clone().close().await.unwrap();
+        assert_eq!(vacuum, 2, "INCREMENTAL");
+        assert!(journal.eq_ignore_ascii_case("wal"), "{journal}");
+        assert_eq!(snapshots_in(dir.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn an_older_store_migrates_and_then_converts() {
+        let dir = crate::test_dir::test_dir();
+        seed_on_disk(dir.path(), Some(31)).await;
+        {
+            let c = rusqlite::Connection::open(dir.path().join("memory.db")).unwrap();
+            for id in 1..=1500i64 {
+                let v: Vec<u8> = (0..384i64).flat_map(|i| ((id * 384 + i) as f32).to_le_bytes()).collect();
+                c.execute("INSERT INTO memory_vectors (rowid, embedding) VALUES (?1, ?2)", rusqlite::params![id, v]).unwrap();
+            }
+            c.execute("DELETE FROM memory_vectors WHERE rowid > 1000", []).unwrap();
+        }
+        let before = rows_in(dir.path());
+        assert_eq!((before.0.len(), before.1.len()), (1, 1000));
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+        let (vacuum, _) = vacuum_and_journal(&store).await;
+        let version: i64 =
+            store.conn.call(|c| c.query_row("SELECT max(version) FROM refinery_schema_history", [], |r| r.get(0))).await.unwrap();
+        store.conn.clone().close().await.unwrap();
+
+        assert_eq!(vacuum, 2, "INCREMENTAL");
+        let latest = backup::known_migrations().iter().map(|m| i64::from(m.version)).max().unwrap();
+        assert_eq!(version, latest, "migrated");
+        let snapshots = snapshots_in(dir.path());
+        assert!(snapshots.len() == 1 && snapshots[0].ends_with("-pre-migration.db"), "{snapshots:?}");
+        assert_eq!(rows_in(dir.path()), before);
+    }
+
+    #[tokio::test]
+    async fn an_empty_store_converts_without_a_snapshot() {
+        let dir = crate::test_dir::test_dir();
+        seed_on_disk(dir.path(), None).await;
+        rusqlite::Connection::open(dir.path().join("memory.db")).unwrap().execute("DELETE FROM memory", []).unwrap();
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+        let (vacuum, journal) = vacuum_and_journal(&store).await;
+        let wal = std::fs::metadata(dir.path().join("memory.db-wal")).map(|m| m.len()).unwrap_or(0);
+        store.conn.clone().close().await.unwrap();
+
+        assert_eq!(vacuum, 2, "INCREMENTAL");
+        assert!(journal.eq_ignore_ascii_case("wal"), "{journal}");
+        assert_eq!(wal, 0, "the rewrite left nothing in the WAL");
+        assert_eq!(snapshots_in(dir.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_conversion_that_fails_leaves_the_store_as_it_was() {
+        let dir = crate::test_dir::test_dir();
+        seed_on_disk(dir.path(), None).await;
+        let before = rows_in(dir.path());
+        let conn = Connection::open(dir.path().join("memory.db")).await.unwrap();
+        // SQLite refuses a VACUUM inside a transaction, as it refuses one
+        // with no room on the disk for the copy: the rewrite fails whole.
+        conn.call(|c| c.execute_batch("BEGIN; SELECT count(*) FROM memory;")).await.unwrap();
+
+        let failed = convert_to_incremental(&conn).await;
+        conn.call(|c| c.execute_batch("ROLLBACK")).await.unwrap();
+        let after_failure: i64 = conn.call(|c| c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))).await.unwrap();
+        assert_eq!(rows_in(dir.path()), before, "the failed rewrite changed nothing");
+        let converted = convert_to_incremental(&conn).await;
+        conn.close().await.unwrap();
+
+        assert!(!failed);
+        assert_eq!(after_failure, 0, "the mode stays as it was");
+        assert!(converted, "the next try converts it");
+        assert_eq!(rows_in(dir.path()), before);
+    }
+
     /// WAL-1 — production open() path reports journal_mode "wal" on read-back.
     #[tokio::test]
     async fn open_sets_journal_mode_wal() {
@@ -2809,7 +3046,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(count, 32, "Expected exactly 32 applied migrations, got {}", count);
+        assert_eq!(count, 34, "Expected exactly 34 applied migrations, got {}", count);
     }
 
     /// V8 — a fresh store records V8 as applied and carries the FTS5 lexical
@@ -3268,7 +3505,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(migration_count, 32);
+        assert_eq!(migration_count, 34);
     }
 
     // -----------------------------------------------------------------------
@@ -3546,5 +3783,339 @@ mod tests {
             MemoryError::DataDir { path, .. } => assert_eq!(path, base),
             other => panic!("expected DataDir naming the directory, got {other:?}"),
         }
+    }
+
+    // ── the docs index of a store from before it shrank ─────────────────
+
+    /// The last schema before the docs index dropped its copy of the text.
+    const DOCS_INDEX_BEFORE: i32 = 32;
+    const SMALL_ROOT: &str = "small";
+    const LARGE_ROOT: &str = "large";
+    const SMALL_ROOT_PASSAGES: i64 = 3;
+    /// More than one chunk of the 1.024 vectors the index used to reserve.
+    const LARGE_ROOT_PASSAGES: i64 = 1_100;
+    const DOC_VECTOR_DIMENSIONS: i64 = 384;
+    const DOC_NEIGHBOURS: i64 = 50;
+    const DOC_VECTOR_QUERIES: i64 = 5;
+    /// The slots of a chunk of `project_doc_vectors`.
+    const DOCS_CHUNK_SIZE: i64 = 128;
+    const WORDS: [&str; 12] = [
+        "daemon", "socket", "index", "vector", "chunk", "token", "snapshot",
+        "project", "search", "memory", "quokka", "user_id",
+    ];
+    const LEXICAL_QUERIES: [&str; 5] = [
+        "\"daemon\"",
+        "\"quokka\" \"chunk\"",
+        "\"user\" \"id\"",
+        "\"section\" OR \"vector\"",
+        "\"memory\" \"snapshot\" \"vector\"",
+    ];
+
+    /// The breadcrumb and body of passage `n` of `path`: a few words of
+    /// [`WORDS`] picked by `n`, so passages differ in words and length.
+    fn doc_passage(path: &str, n: i64) -> (String, String) {
+        let length = 3 + n % 5;
+        let words: Vec<&str> = (0..length)
+            .map(|k| WORDS[((n * 7 + k * 3) % WORDS.len() as i64) as usize])
+            .collect();
+        (format!("{path} > Section {n}"), words.join(" "))
+    }
+
+    /// A vector of its own for each `n`, its components spread as a real
+    /// model's are, so no two passages tie in a search.
+    fn doc_vector(n: i64) -> Vec<u8> {
+        let mut state = n as u64;
+        (0..DOC_VECTOR_DIMENSIONS)
+            .flat_map(|_| {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let unit = (z >> 40) as f32 / (1u64 << 24) as f32;
+                (unit * 2.0 - 1.0).to_le_bytes()
+            })
+            .collect()
+    }
+
+    /// Indexes `passages` passages of one file under `root`, with the
+    /// statements `replace_doc` writes them with.
+    fn index_doc(
+        c: &rusqlite::Connection,
+        root: &str,
+        passages: i64,
+    ) -> rusqlite::Result<()> {
+        let path = format!("{root}/guide.md");
+        for ordinal in 0..passages {
+            let (breadcrumb, body) = doc_passage(&path, ordinal);
+            c.execute(
+                "INSERT INTO project_doc_chunk \
+                 (project_id, path, ordinal, breadcrumb, body) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![root, path, ordinal, breadcrumb, body],
+            )?;
+            let id = c.last_insert_rowid();
+            c.execute(
+                "INSERT INTO project_doc_vectors (rowid, project_id, embedding) \
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![id, root, doc_vector(id)],
+            )?;
+            c.execute(
+                "INSERT INTO project_doc_fts (rowid, text, project_id) \
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![id, format!("{breadcrumb}\n\n{body}"), root],
+            )?;
+        }
+        c.execute(
+            "INSERT INTO project_doc_file \
+             (project_id, path, content_hash, model_id, chunks, indexed_at) \
+             VALUES (?1, ?2, 'hash', 'model', ?3, 1)",
+            rusqlite::params![root, path, passages],
+        )?;
+        Ok(())
+    }
+
+    /// A store at [`DOCS_INDEX_BEFORE`] in `dir` with a memory and two
+    /// indexed roots: one of three passages and one past a chunk of 1.024.
+    async fn seed_docs_index(dir: &Path) {
+        seed_on_disk(dir, Some(DOCS_INDEX_BEFORE)).await;
+        let conn = Connection::open(dir.join("memory.db")).await.unwrap();
+        conn.call(|c| -> rusqlite::Result<()> {
+            let tx = c.transaction()?;
+            index_doc(&tx, SMALL_ROOT, SMALL_ROOT_PASSAGES)?;
+            index_doc(&tx, LARGE_ROOT, LARGE_ROOT_PASSAGES)?;
+            tx.commit()
+        })
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    type Table = Vec<Vec<rusqlite::types::Value>>;
+
+    fn whole_table(c: &rusqlite::Connection, sql: &str) -> rusqlite::Result<Table> {
+        let mut stmt = c.prepare(sql)?;
+        let n = stmt.column_count();
+        let rows = stmt.query_map([], |r| (0..n).map(|i| r.get(i)).collect())?;
+        rows.collect()
+    }
+
+    /// Every row of the tables the docs index migrations must not touch.
+    fn kept_rows(c: &rusqlite::Connection) -> rusqlite::Result<Vec<Table>> {
+        [
+            "SELECT * FROM project_doc_chunk ORDER BY id",
+            "SELECT * FROM project_doc_file ORDER BY project_id, path",
+            "SELECT * FROM memory ORDER BY id",
+        ]
+        .iter()
+        .map(|sql| whole_table(c, sql))
+        .collect()
+    }
+
+    /// What each of [`LEXICAL_QUERIES`] finds in each root, with its rank.
+    fn lexical_ranking(c: &rusqlite::Connection) -> rusqlite::Result<Vec<Vec<(i64, f64)>>> {
+        let mut stmt = c.prepare(
+            "SELECT rowid, rank FROM project_doc_fts \
+             WHERE project_doc_fts MATCH ?1 AND project_id = ?2 \
+             ORDER BY rank, rowid",
+        )?;
+        let mut found = Vec::new();
+        for root in [SMALL_ROOT, LARGE_ROOT] {
+            for query in LEXICAL_QUERIES {
+                let hits = stmt.query_map([query, root], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                found.push(hits.collect::<rusqlite::Result<_>>()?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Every docs vector with its rowid and its partition.
+    fn docs_vectors(c: &rusqlite::Connection) -> rusqlite::Result<Table> {
+        whole_table(c, "SELECT rowid, project_id, embedding FROM project_doc_vectors ORDER BY rowid")
+    }
+
+    /// The [`DOC_NEIGHBOURS`] nearest passages of each root to a few
+    /// vectors, with their distance.
+    fn vector_ranking(c: &rusqlite::Connection) -> rusqlite::Result<Vec<Vec<(i64, f64)>>> {
+        let mut stmt = c.prepare(
+            "SELECT rowid, distance FROM project_doc_vectors \
+             WHERE embedding MATCH ?1 AND k = ?2 AND project_id = ?3 \
+             ORDER BY distance",
+        )?;
+        let mut found = Vec::new();
+        for root in [SMALL_ROOT, LARGE_ROOT] {
+            for query in 0..DOC_VECTOR_QUERIES {
+                let vector = doc_vector(1_000_000 + query);
+                let params = rusqlite::params![vector, DOC_NEIGHBOURS, root];
+                let hits = stmt.query_map(params, |r| Ok((r.get(0)?, r.get(1)?)))?;
+                found.push(hits.collect::<rusqlite::Result<_>>()?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// How `sqlite_master` declares the two docs indexes.
+    fn docs_index_schema(c: &rusqlite::Connection) -> rusqlite::Result<Table> {
+        whole_table(
+            c,
+            "SELECT name, sql FROM sqlite_master \
+             WHERE name IN ('project_doc_fts', 'project_doc_vectors') ORDER BY name",
+        )
+    }
+
+    async fn read<T: Send + 'static>(
+        store: &MemoryStore,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> T {
+        store.conn.call(move |c| f(c)).await.unwrap()
+    }
+
+    async fn read_seed<T: Send + 'static>(
+        dir: &Path,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> T {
+        let conn = Connection::open(dir.join("memory.db")).await.unwrap();
+        let found = conn.call(move |c| f(c)).await.unwrap();
+        conn.close().await.unwrap();
+        found
+    }
+
+    #[tokio::test]
+    async fn the_docs_index_keeps_every_passage_when_its_text_index_drops_its_copy() {
+        let dir = crate::test_dir::test_dir();
+        seed_docs_index(dir.path()).await;
+        let before = read_seed(dir.path(), kept_rows).await;
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+
+        let after = read(&store, kept_rows).await;
+        store.conn.clone().close().await.unwrap();
+        let passages = (SMALL_ROOT_PASSAGES + LARGE_ROOT_PASSAGES) as usize;
+        assert_eq!(before[0].len(), passages);
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn the_docs_text_index_keeps_no_copy_of_the_text() {
+        let dir = crate::test_dir::test_dir();
+        seed_docs_index(dir.path()).await;
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+
+        let (bodies, kept, texts) = read(&store, |c| {
+            let bodies: Vec<String> = c
+                .prepare("SELECT body FROM project_doc_chunk")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let kept = whole_table(c, "SELECT * FROM project_doc_fts_content")?;
+            let texts: Vec<Option<String>> = c
+                .prepare("SELECT text FROM project_doc_fts")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((bodies, kept, texts))
+        })
+        .await;
+        store.conn.clone().close().await.unwrap();
+        let holds_a_body = |value: &rusqlite::types::Value| match value {
+            rusqlite::types::Value::Text(t) => bodies.iter().any(|b| t.contains(b.as_str())),
+            _ => false,
+        };
+        assert_eq!(kept.len(), bodies.len(), "a row per passage, for its project");
+        assert!(!kept.iter().flatten().any(holds_a_body), "{kept:?}");
+        assert_eq!(texts.len(), bodies.len());
+        assert!(texts.iter().all(Option::is_none), "{texts:?}");
+    }
+
+    #[tokio::test]
+    async fn the_docs_text_index_finds_the_same_after_dropping_its_copy() {
+        let dir = crate::test_dir::test_dir();
+        seed_docs_index(dir.path()).await;
+        let before = read_seed(dir.path(), lexical_ranking).await;
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+
+        let after = read(&store, lexical_ranking).await;
+        store.conn.clone().close().await.unwrap();
+        let large = &before[LEXICAL_QUERIES.len()..];
+        assert!(large.iter().all(|hits| !hits.is_empty()), "every query finds");
+        assert!(after == before, "the same passages with the same rank");
+    }
+
+    #[tokio::test]
+    async fn every_docs_vector_keeps_its_bytes_and_its_project_through_the_new_chunk_size() {
+        let dir = crate::test_dir::test_dir();
+        seed_docs_index(dir.path()).await;
+        let before = read_seed(dir.path(), docs_vectors).await;
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+
+        let after = read(&store, docs_vectors).await;
+        store.conn.clone().close().await.unwrap();
+        assert_eq!(before.len() as i64, SMALL_ROOT_PASSAGES + LARGE_ROOT_PASSAGES);
+        assert!(after == before, "every vector, with its rowid and its project");
+    }
+
+    #[tokio::test]
+    async fn the_docs_vectors_take_chunks_of_the_new_size() {
+        let dir = crate::test_dir::test_dir();
+        seed_docs_index(dir.path()).await;
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+
+        let (sizes, chunks) = read(&store, |c| {
+            let sizes: Vec<i64> = c
+                .prepare("SELECT DISTINCT size FROM project_doc_vectors_chunks")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let chunks: Vec<(String, i64)> = c
+                .prepare(
+                    "SELECT partition00, count(*) FROM project_doc_vectors_chunks \
+                     GROUP BY partition00 ORDER BY partition00",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((sizes, chunks))
+        })
+        .await;
+        store.conn.clone().close().await.unwrap();
+        let needed = |rows: i64| (rows as u64).div_ceil(DOCS_CHUNK_SIZE as u64) as i64;
+        assert_eq!(sizes, [DOCS_CHUNK_SIZE]);
+        let expected = [
+            (LARGE_ROOT.to_string(), needed(LARGE_ROOT_PASSAGES)),
+            (SMALL_ROOT.to_string(), needed(SMALL_ROOT_PASSAGES)),
+        ];
+        assert_eq!(chunks, expected);
+    }
+
+    #[tokio::test]
+    async fn the_docs_vectors_find_the_same_with_the_new_chunk_size() {
+        let dir = crate::test_dir::test_dir();
+        seed_docs_index(dir.path()).await;
+        let before = read_seed(dir.path(), vector_ranking).await;
+
+        let store = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+
+        let after = read(&store, vector_ranking).await;
+        store.conn.clone().close().await.unwrap();
+        let full = |hits: &Vec<(i64, f64)>| hits.len() as i64 == DOC_NEIGHBOURS;
+        let large = &before[DOC_VECTOR_QUERIES as usize..];
+        assert!(large.iter().all(full), "each search of the large root fills k");
+        assert!(after == before, "the same passages at the same distance");
+    }
+
+    #[tokio::test]
+    async fn a_new_store_and_a_migrated_one_build_the_docs_index_alike() {
+        let dir = crate::test_dir::test_dir();
+        seed_docs_index(dir.path()).await;
+        let migrated = MemoryStore::open(dir.path(), StoreHolder::Eval).await.unwrap();
+        let fresh = MemoryStore::new_for_test().await.unwrap();
+
+        let (declared, born) = (
+            read(&migrated, docs_index_schema).await,
+            read(&fresh, docs_index_schema).await,
+        );
+        migrated.conn.clone().close().await.unwrap();
+        assert_eq!(declared.len(), 2);
+        assert_eq!(declared, born);
     }
 }

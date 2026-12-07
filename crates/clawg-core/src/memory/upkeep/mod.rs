@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod bootstrap;
+pub mod compaction;
 pub(crate) mod maintenance;
 pub mod secrets;
 pub mod synthesis;

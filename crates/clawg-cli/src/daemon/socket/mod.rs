@@ -154,6 +154,7 @@ async fn test_app(dir: &Path) -> std::sync::Arc<crate::daemon::api::AppCtx> {
         save_timeout: SAVE_CONFIRM_TIMEOUT,
         sessions: Default::default(),
         imports: Default::default(),
+        usage: Default::default(),
     })
 }
 

@@ -358,6 +358,7 @@ pub fn purge_delete_report(lang: Lang, delete_id: i64, purged: &PurgedDelete) ->
 pub enum Rewrite {
     Purge,
     MaskReasons,
+    Compact,
 }
 
 /// A rewrite refused because the daemon holds the store says how to free
@@ -369,6 +370,8 @@ pub fn explain(lang: Lang, err: MemoryError, rewrite: Rewrite) -> String {
             (Lang::En, Rewrite::MaskReasons) => format!("{err}; run `clawg stop` first, then mask the reasons"),
             (Lang::Es, Rewrite::Purge) => format!("{err}; ejecuta primero `clawg stop` y después purga"),
             (Lang::Es, Rewrite::MaskReasons) => format!("{err}; ejecuta primero `clawg stop` y después enmascara las razones"),
+            (Lang::En, Rewrite::Compact) => format!("{err}; run `clawg stop` first, then compact"),
+            (Lang::Es, Rewrite::Compact) => format!("{err}; ejecuta primero `clawg stop` y después compacta"),
         },
         _ => err.to_string(),
     }

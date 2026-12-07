@@ -11,3 +11,4 @@ pub mod serve;
 pub mod sessions;
 pub mod socket;
 mod store_probe;
+pub mod usage;

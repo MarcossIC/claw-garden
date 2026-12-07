@@ -27,6 +27,7 @@
 pub mod backup;
 pub mod cli;
 pub mod client;
+pub mod compact;
 pub mod daemon;
 #[cfg(windows)]
 pub mod detach;
@@ -56,4 +57,5 @@ pub mod status;
 pub mod stop;
 pub mod undelete;
 pub mod update;
+pub mod usage;
 pub mod user_path;

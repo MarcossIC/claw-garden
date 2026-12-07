@@ -95,6 +95,7 @@ pub use ingest::worker;
 
 pub use upkeep::admin;
 pub use upkeep::bootstrap;
+pub use upkeep::compaction;
 pub use upkeep::secrets;
 pub use upkeep::synthesis;
 
