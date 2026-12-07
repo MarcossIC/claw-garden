@@ -1,9 +1,10 @@
 change: memory-score-fusion
 objective: "1"
 depends_on: []
-phase: apply  # reabierto el 2026-12-07 por search-real-queries (157); antes cerrado sin código el 2026-11-22
+phase: verify  # reabierto el 2026-12-07 por search-real-queries (157); antes cerrado sin código el 2026-11-22
 artifacts:
   exploration: done
   plan: done  # aprobado por la persona el 2026-12-07
-  apply: in_progress
+  apply: done  # pasos 1 a 7; el peso queda en 0 porque ningún valor cumplió la medición
+  verify: in_progress
 updated: 2026-12-07

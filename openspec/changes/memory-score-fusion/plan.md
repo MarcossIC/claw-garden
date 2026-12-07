@@ -136,13 +136,50 @@ No toca datos guardados: ni el esquema, ni los identificadores, ni el contrato d
 - 2026-12-07: la persona aprobó el plan.
 - 2026-12-07: paso 1 en `fcccf26f`.
 - 2026-12-07: los pasos 2, 3 y 4 van en un solo commit. La normalización y el ancla no tienen otro uso hasta que la búsqueda las llama, y un build sin tests da `dead_code`, que en este repositorio es un error.
-- 2026-12-07: el ancla vive en su propio módulo, `retrieval/bm25_anchor.rs`, y sus tests usan una conexión de SQLite con una tabla FTS5 del mismo nombre, sin abrir el store. H12 y H13 quedaron ahí, no en `search.rs`.
+- 2026-12-07: el ancla vive en su propio módulo, `store/bm25_anchor.rs` (al principio en `retrieval/`, ver abajo), y sus tests usan una conexión de SQLite con una tabla FTS5 del mismo nombre, sin abrir el store. H12 y H13 quedaron ahí, no en `search.rs`.
 - 2026-12-07: H11 decía «los scores son los de `w = 0`». Eso es falso por la fórmula: sin `bm25'` la relevancia es `(1 − w)·cos'`. El orden y el corte relativo no cambian, porque escalan todo por igual. H11 se corrigió para decir eso.
 - 2026-12-07: los tests de los pasos 3 y 4 se escribieron antes del código, pero se corrieron recién con el código puesto. Para comprobar que detectan el error, se rompió el código a propósito en una corrida y fallaron: los dos del ancla sin el piso del idf y sin el refresco, y H9 y H10 sin la asignación del `bm25'`.
 - 2026-12-07: pasos 2 a 4 en `e5b3e980`.
 - 2026-12-07: `--agent-view` excluye los barridos porque el daemon puntúa con el valor por defecto. Por eso U1, U6 y U7 a cada `w` se miden con los mismos builds del paso 7, con el valor por defecto cambiado sin commitear, y no con `--sweep-bm25-weight`.
 - 2026-12-07: `lexical_candidates` devuelve los ids y, con peso mayor que 0, el `bm25'` de cada uno ya normalizado. Con peso 0 no lee el ancla, así que la búsqueda hace el mismo trabajo que antes. Si el ancla no se puede leer, el término no suma y los candidatos llegan igual.
+- 2026-12-07: paso 5 en `9c439c08`.
+- 2026-12-07: medición sintética (paso 6) con el modelo real, el build de debug de `target-test` y los resultados en `docs/eval/results/2026-12-07-real-msf-*.json` (fuera de git). La primera corrida del script no midió nada: partía las rutas en el `:` de `C:`.
+- 2026-12-07: U0 se midió en un worktree descartable en `22a4181a`, con el mismo `target-test`, y el worktree se borró al terminar. La búsqueda dio igual en todo; sólo los tokens de `recall_context` del ampliado con `--agent-view` se movieron. La causa es la sección LAST SESSION, que mide distinto según la carpeta desde la que corre `rag-eval`: 83 tokens desde el worktree, 125 desde el repositorio y 121 desde otra carpeta, con el mismo binario y la misma búsqueda. Repetida desde el repositorio, la base dio idéntica, tokens incluidos.
+- 2026-12-07: la fase de búsquedas reales (paso 7) se cortó por falta de memoria del sistema mientras compilaba el peso 0,5. Quedaron la base y los pesos 0,1, 0,2 y 0,3, y el valor por defecto volvió a 0. El peso 0,5 no se corrió de nuevo: ya falla U3 y U4 en los sintéticos, así que no puede ser el elegido. La primera corrida de esta fase falló con 503: el daemon acepta conexiones antes de cargar el modelo, y el script ahora espera a que `GET /health` diga `embedder: ready`.
+- 2026-12-07: la base de las búsquedas reales se corrió de nuevo y no se usa la de 157: el decaimiento lee el reloj, y diez horas después lo visible coincide en 151 de las 343 consultas.
+- 2026-12-07: ningún peso cumple los sintéticos, así que el valor por defecto queda en 0. La persona eligió que el juez califique los pares pendientes de la base y de 0,1, el único peso que estuvo cerca, para tener completo el resultado de las búsquedas reales. También eligió dejar el código con el peso en 0, en lugar de revertirlo: con 0 no lee nada extra ni cambia resultados, y deja el barrido listo para medir otra forma del cambio, o 137 y 139.
+- 2026-12-07: la suite completa falló en `conventions::a_memory_folder_names_only_the_folders_its_row_allows`: `store/db.rs` nombraba `retrieval/bm25_anchor`, y el almacenamiento no puede conocer la búsqueda. El ancla pasó a `store/bm25_anchor.rs`, junto a `KnnLatency`: es lo mismo, un estado que comparten los clones del store, y sólo depende de SQLite.
 
 ## Verificación
 
-Pendiente.
+Medido el 2026-12-07 en `9c439c08`, con el modelo real y el build de debug. La base es ese commit con `w = 0`.
+
+**Sintéticos.**
+
+| # | Umbral | 0,1 | 0,2 | 0,3 | 0,5 |
+|---|---|---|---|---|---|
+| U0 | diff vacío con `w = 0` | cumple en la búsqueda (ver Registro: LAST SESSION depende de la carpeta) | | | |
+| U1 | `lexical_related` todas a la vista, no baja de 0,70 | 1,00 | 1,00 | 1,00 | no medido |
+| U2 | `lexical` 30/30, R@5 ≥ 0,90, MRR ≥ 0,80 | cumple | cumple | cumple | cumple |
+| U3 | golden de 46: a lo sumo 2 peores y no más peores que mejores, en recall@5 y en `search.found` | **no**: recall@5 2 mejores y 1 peor, `search.found` 1 mejor y 4 peores | no: 6 y 7 peores | no: 8 y 10 peores | no: 9 peores en recall@5 |
+| U4 | R@5 de cada subconjunto del ampliado no baja | cumple | no: `natural` 0,435 → 0,413 | cumple | no: `natural` 0,413 |
+| U6 | tokens a lo sumo +10 % | **no**: `search_memory` 766,6 → 860,6 (+12,3 %); `recall_context` +9,2 % | no: +18,1 % | no: +24,5 % | no medido |
+| U7 | latencia p99 a lo sumo +20 % | cumple: búsqueda +8 % | cumple | no: contexto +40 % | no medido |
+
+Fuera de los umbrales: con 0,1 recall@10 del golden de 46 pierde 5 casos y no gana ninguno; 4 de los 5 son preguntas en español con la respuesta en inglés (`es>en`), cuya fila esperada estaba entre los puestos 6 y 9 y la desplazan filas que comparten palabras con la pregunta. En el ampliado, `lexical_related` con todas las esperadas en el top 10 pasa de 21 a 29 de 30.
+
+**Ningún peso cumple U1 a U8**, así que por la regla de decisión el valor por defecto queda en 0. U5 y U8 no se midieron: no cambian el resultado.
+
+**Búsquedas reales.** La base y 0,1 sobre una copia nueva del snapshot cada una, con el juez de 157 (`judge.md`, Sonnet, a ciegas) sobre los 479 pares que todavía no tenían nota, en 13 lotes; ningún par quedó sin nota. 0,2 y 0,3 se corrieron pero no se juzgaron (ver Registro), y 0,5 no se corrió.
+
+| # | Umbral | base | 0,1 | Resultado |
+|---|---|---|---|---|
+| R1 | lo visible trae una memoria útil: al menos 6 netas y p < 0,05 | 302 de 343 | 308: 14 mejoran y 8 empeoran, p = 0,29 | **no** |
+| R2 | nDCG@10 no baja | 0,593 | 0,668 | cumple |
+| R3 | filas y caracteres visibles a lo sumo +10 % | 8,08 filas, 4.529 caracteres | +0,1 % y +4,5 % | cumple |
+
+De las 37 consultas cuyo top 10 de la base no trae ninguna memoria útil, 0,1 trae una en 15.
+
+**Cierre.** En `4f6fea6a`, en Windows con `--target-dir target-test`: `cargo test --locked --workspace` pasa, y `cargo clippy --locked --workspace --all-targets -- -D warnings` y `cargo clippy --locked -p clawg-cli -- -D warnings` no dan nada. Una corrida anterior de la suite falló en una convención de dependencias entre carpetas, arreglada en ese commit (ver Registro).
+
+**Resultado.** Ningún peso cumple los umbrales: 0,1, el más cercano, falla U3 y U6 en los sintéticos y R1 en las búsquedas reales. El valor por defecto queda en 0 (H15), y la búsqueda es bit a bit la de antes del cambio (U0). Lo que sí mostraron las mediciones: con 0,1 las memorias útiles suben de lugar en las búsquedas reales (nDCG@10 +0,075) y en las de identificador del golden (`lexical_related` de 0,70 a 1,00), y lo que se pierde son sobre todo preguntas en español con la respuesta en inglés y algunos tokens más. Una forma del cambio que no sume el término cuando la pregunta y la memoria están en idiomas distintos es el candidato natural, y el barrido que deja este cambio la puede medir.
