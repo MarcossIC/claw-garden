@@ -493,6 +493,17 @@ mod tests {
     }
 
     #[test]
+    fn too_few_summaries_fail_a_week_without_starts() {
+        let mut seed = Seed::good_weeks(1);
+        seed.contexts.clear();
+        seed.sessions.push(session("bare", NOW - HOUR, &[("semantic_fact", 1)]));
+        let report = seed.report(1);
+        assert_eq!(report.weeks[0].whole_summary.of, 0);
+        assert_eq!(report.weeks[0].verdict, Verdict::NotMet);
+        assert_eq!(report.verdict, Verdict::NotMet);
+    }
+
+    #[test]
     fn a_week_without_saves_and_nothing_failed_has_no_data() {
         let report = starts_without_saves().report(1);
         assert_eq!(report.weeks[0].summaries, Share { part: 0, of: 0, pct: None, met: false });

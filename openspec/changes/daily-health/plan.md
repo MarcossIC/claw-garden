@@ -45,7 +45,7 @@ Una «semana» es la ventana `[now − 7·(k+1) días, now − 7·k días)`, con
 - H15. El reporte MUST decir desde cuándo hay registro de arranques (la línea más vieja de `hook-runs`), para que una semana anterior a esa no se lea como una semana sin fallas. → `metrics::health::tests::the_report_says_where_the_hook_record_starts`
 - H16. Dado un `metrics.db` con minutos, sesiones y eventos sembrados, y un `hook-runs.jsonl` con un arranque `timed_out`, cuando `clawg_cli::metrics::health` lee el directorio, entonces el JSON MUST traer las semanas con sus tres criterios y ese arranque. Las sesiones de `clawg review` MUST quedar afuera, como en `metrics sessions`. → `metrics::tests::health_reads_the_data_dir`
 - H17. Sin `metrics.db`, `metrics health` MUST fallar con el mismo mensaje que `metrics report`. → `metrics::tests::health_without_metrics_db_says_so`
-- H18. `clawg metrics health --weeks 0` MUST ser un error de uso, y `--weeks` MUST tener 2 por defecto. → `cli::tests::metrics_health_parses_weeks`
+- H18. `clawg metrics health --weeks 0` MUST ser un error de uso, igual que un valor por encima de 57, las semanas que guardan las horas de `metrics.db`. `--weeks` MUST tener 2 por defecto. → `cli::tests::metrics_health_parses_weeks`
 - H19. `clawg metrics health --profile dev` sobre un home de prueba MUST imprimir JSON con `weeks` y `doctor`, y salir con 0. → `tests/binary.rs::metrics_health_prints_the_weeks`
 - No cambia nada fuera de `crates/clawg-core/src/metrics/` (un módulo nuevo y su línea en `mod.rs`), `crates/clawg-cli/src/metrics.rs`, `crates/clawg-cli/src/cli.rs`, `crates/clawg-cli/src/main.rs`, `crates/clawg-cli/tests/binary.rs`, `openspec/specs/metrics/spec.md` y `docs/reference/commands.md`.
 - No se afloja ni se borra ningún test existente.
