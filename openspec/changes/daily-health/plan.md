@@ -87,4 +87,4 @@ Una «semana» es la ventana `[now − 7·(k+1) días, now − 7·k días)`, con
 
 ## Verificación
 
-Pendiente en local, con el binario de debug de `target-test` y la autorización de la persona para leer `~/.clawg`: copiar `metrics.db` y los `hook-runs*.jsonl` de `prod` a un home de prueba (`CLAWG_TEST_HOME`), correr `clawg metrics health --profile dev` y comparar la semana del 2026-11-30 al 2026-12-06 con lo medido a mano (75 de 75 arranques con el resumen entero, 0 guardados fallidos y los 3 arranques sin contexto). La proporción de resúmenes tiene que dar 73 % o más, porque ahora cuenta sólo las sesiones que guardaron.
+Pendiente en local, con el binario de debug de `target-test` y la autorización de la persona para leer `~/.clawg`: copiar `metrics.db` y los `hook-runs*.jsonl` de `prod` a un home de prueba (`CLAWG_TEST_HOME`), correr `clawg metrics health --profile dev` y comparar la semana del 2026-11-30 al 2026-12-06 con lo medido a mano (72 de 72 arranques con el resumen entero, 0 guardados fallidos y los 3 arranques sin contexto). La proporción de resúmenes tiene que dar 73 % o más, porque ahora cuenta sólo las sesiones que guardaron.
