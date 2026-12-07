@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use clawg_core::metrics::health::{self, Doctor, Start, StartOutcome};
 use clawg_core::metrics::report::{report as group, since_for, By, Rows};
 use clawg_core::metrics::session_report::{self, SessionsBy as GroupBy};
 use clawg_core::metrics::store::{MetricsDb, MetricsError, METRICS_FILE};
@@ -13,11 +14,19 @@ use clawg_core::preferences::Lang;
 
 use crate::cli::{MetricsAction, ReportBy, SessionsBy};
 use crate::error::CliError;
+use crate::hook_log::{Event as HookEvent, Outcome};
 
 /// `clawg metrics report`: the report of `--metric`, or with `--events` the
 /// events of each run. `clawg metrics sessions`: the sessions by group, or
-/// with `--session` one of them.
-pub fn command(lang: Lang, base_dir: &Path, action: &MetricsAction, now_ms: i64) -> Result<String, CliError> {
+/// with `--session` one of them. `clawg metrics health`: the daily-use
+/// criteria by week, with what `doctor` says now, which only it asks for.
+pub fn command(
+    lang: Lang,
+    base_dir: &Path,
+    action: &MetricsAction,
+    now_ms: i64,
+    doctor: impl FnOnce() -> Doctor,
+) -> Result<String, CliError> {
     match action {
         MetricsAction::Report { metric: Some(metric), events: false, labels, by, since, .. } => {
             report(lang, base_dir, metric, labels, *by, *since, now_ms)
@@ -26,8 +35,49 @@ pub fn command(lang: Lang, base_dir: &Path, action: &MetricsAction, now_ms: i64)
         MetricsAction::Sessions { by, since, session, with_reviews, .. } => {
             sessions(lang, base_dir, *by, *since, session.as_deref(), *with_reviews, now_ms)
         }
+        MetricsAction::Health { weeks, .. } => health(lang, base_dir, *weeks, &doctor(), now_ms),
     }
     .map_err(CliError::Failed)
+}
+
+/// The daily-use criteria of the `weeks` weeks before `now_ms`, as pretty
+/// JSON: read from `base_dir`'s `metrics.db` (the contexts of a start and
+/// their cuts, the saves that failed, the sessions without those of `clawg
+/// review`) and its hook record, with `doctor` as given.
+pub fn health(lang: Lang, base_dir: &Path, weeks: u32, doctor: &Doctor, now_ms: i64) -> Result<String, String> {
+    let (db, failed) = open(lang, base_dir)?;
+    let since_ms = now_ms.saturating_sub(i64::from(weeks) * health::WEEK_MS);
+    let contexts = db.gauge_rows_since("context.retrieval_state", since_ms).map_err(&failed)?;
+    let cuts = db.gauge_rows_since("context.cut", since_ms).map_err(&failed)?;
+    let ingest = db.gauge_rows_since("ingest.outcome", since_ms).map_err(&failed)?;
+    let events = db.events_since(since_ms).map_err(&failed)?;
+    let mut sessions = db.sessions_since(since_ms).map_err(&failed)?;
+    sessions.retain(|row| row.agent_id != crate::review::DEFAULT_AGENT);
+    let starts: Vec<Start> = crate::hook_log::read_runs(base_dir)
+        .into_iter()
+        .filter(|run| run.event == HookEvent::SessionStart)
+        .map(|run| Start { at_ms: run.at_ms, outcome: start_outcome(run.outcome), folder: run.folder })
+        .collect();
+    let inputs = health::Inputs { contexts: &contexts, cuts: &cuts, ingest: &ingest, events: &events, sessions: &sessions, starts: &starts, doctor };
+    serde_json::to_string_pretty(&health::report(inputs, weeks, now_ms)).map_err(|e| e.to_string())
+}
+
+/// How a start went for its context, from what its hook recorded.
+fn start_outcome(outcome: Outcome) -> StartOutcome {
+    match outcome {
+        Outcome::Injected | Outcome::EmptyContext => StartOutcome::Answered,
+        Outcome::NoDaemon => StartOutcome::NoDaemon,
+        Outcome::DaemonError => StartOutcome::DaemonError,
+        Outcome::TimedOut => StartOutcome::TimedOut,
+        Outcome::ProjectRefused => StartOutcome::ProjectRefused,
+        Outcome::SeveralFolders
+        | Outcome::NoFolder
+        | Outcome::BadInput
+        | Outcome::OtherClient
+        | Outcome::SummaryAsked
+        | Outcome::SummaryNotDue
+        | Outcome::Ended => StartOutcome::Other,
+    }
 }
 
 /// The sessions `base_dir`'s `metrics.db` holds, as pretty JSON: those heard
@@ -178,6 +228,11 @@ mod tests {
 
     const NOW: i64 = 1_790_000_000_000;
 
+    /// What a report other than health is handed for `doctor`: it never asks.
+    fn no_doctor() -> Doctor {
+        panic!("only metrics health asks doctor")
+    }
+
     fn seeded(dir: &Path) {
         let mut db = MetricsDb::open(&dir.join(METRICS_FILE), NOW).unwrap();
         let run = db
@@ -215,13 +270,13 @@ mod tests {
             profile: ProfileArg::default(),
         };
 
-        let of_metric = command(Lang::En, dir.path(), &asked(Some("http.duration"), false), NOW).unwrap();
-        let of_events = command(Lang::En, dir.path(), &asked(None, true), NOW).unwrap();
+        let of_metric = command(Lang::En, dir.path(), &asked(Some("http.duration"), false), NOW, no_doctor).unwrap();
+        let of_events = command(Lang::En, dir.path(), &asked(None, true), NOW, no_doctor).unwrap();
 
         assert_eq!(of_metric, report(Lang::En, dir.path(), "http.duration", &[], ReportBy::Day, day, NOW).unwrap());
         assert_eq!(of_events, events(Lang::En, dir.path(), day, NOW).unwrap());
         let missing = tempfile::tempdir().unwrap();
-        let err = command(Lang::Es, missing.path(), &asked(None, true), NOW).unwrap_err();
+        let err = command(Lang::Es, missing.path(), &asked(None, true), NOW, no_doctor).unwrap_err();
         assert_eq!(err.to_string(), events(Lang::Es, missing.path(), day, NOW).unwrap_err());
     }
 
@@ -335,7 +390,7 @@ mod tests {
         let week = Duration::from_secs(7 * 86_400);
         let asked = |by: SessionsBy, since: Duration| -> Value {
             let action = MetricsAction::Sessions { by, since, session: None, with_reviews: false, profile: ProfileArg::default() };
-            serde_json::from_str(&command(Lang::En, dir.path(), &action, NOW).unwrap()).unwrap()
+            serde_json::from_str(&command(Lang::En, dir.path(), &action, NOW, no_doctor).unwrap()).unwrap()
         };
 
         let by_project = asked(SessionsBy::Project, week);
@@ -416,6 +471,96 @@ mod tests {
         assert_eq!((&rows[1]["end_reason"], &rows[1]["ended_at_ms"]), (&Value::Null, &Value::Null), "the second row is open");
         assert_eq!(one("s-old")["rows"][0]["end_reason"], "idle", "an age does not narrow one session");
         assert_eq!(one("nobody")["rows"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn health_reads_the_data_dir() {
+        use clawg_core::metrics::sessions::{CountKind, Pending, SessionRow};
+        use crate::hook_log::{self, Event, Outcome, Run};
+        let dir = tempfile::tempdir().unwrap();
+        seeded(dir.path());
+        let mut db = MetricsDb::open(&dir.path().join(METRICS_FILE), NOW).unwrap();
+        let r = Recorder::default();
+        for _ in 0..20 {
+            r.gauge("context.retrieval_state", &[("state", "recent")], 1.0);
+        }
+        r.gauge("context.cut", &[("block", "last_session"), ("state", "recent")], 1.0);
+        r.gauge("ingest.outcome", &[("outcome", "stored")], 1.0);
+        db.write_minute(1, NOW - 120_000, &r.take_minute()).unwrap();
+        let row = |session: &str, agent: &str, saves: &[&str]| SessionRow {
+            session_id: session.into(),
+            started_at_ms: NOW - 60_000,
+            agent_id: agent.into(),
+            project_id: Some("p".into()),
+            client: "claude-code".into(),
+            utc_offset_s: 0,
+            last_seen_at_ms: NOW - 30_000,
+            last_save_at_ms: None,
+            ended_at_ms: None,
+            end_reason: None,
+            prompts: 0,
+            empty_searches: 0,
+            counts: saves.iter().map(|t| ((CountKind::Save, t.to_string()), 1)).collect(),
+        };
+        let rows = vec![
+            row("work", "claude-code", &["semantic_fact", "session_summary"]),
+            row("review", crate::review::DEFAULT_AGENT, &["semantic_fact"]),
+        ];
+        db.write_sessions(&Pending { changes: Vec::new(), rows }).unwrap();
+        drop(db);
+        let start = |at_ms: i64, event: Event, outcome: Outcome| Run {
+            at_ms,
+            event,
+            client: "claude-code".into(),
+            agent: "claude-code".into(),
+            source: Some("startup".into()),
+            outcome,
+            bytes: 0,
+            elapsed_ms: 3000,
+            roots: None,
+            folder: Some("/repo".into()),
+            cursor_version: None,
+            input_keys: Vec::new(),
+        };
+        hook_log::record(dir.path(), &start(NOW - 90_000, Event::SessionStart, Outcome::Injected));
+        hook_log::record(dir.path(), &start(NOW - 80_000, Event::SessionStart, Outcome::TimedOut));
+        hook_log::record(dir.path(), &start(NOW - 70_000, Event::Stop, Outcome::TimedOut));
+
+        let json: Value = serde_json::from_str(&health(Lang::En, dir.path(), 1, &Doctor::Errors(0), NOW).unwrap()).unwrap();
+
+        let week = &json["weeks"][0];
+        assert_eq!(week["whole_summary"], serde_json::json!({ "part": 19, "of": 20, "pct": 95.0, "met": true }), "{json}");
+        assert_eq!(week["summaries"], serde_json::json!({ "part": 1, "of": 1, "pct": 100.0, "met": true }), "the review is left out: {json}");
+        assert_eq!(week["failed_saves"], serde_json::json!({ "ingest_failed": 0, "outbox_failed": 0, "met": true }));
+        assert_eq!(week["starts"], 2, "a stop is not a start: {json}");
+        assert_eq!(week["starts_without_context"], serde_json::json!([{ "at_ms": NOW - 80_000, "outcome": "timed_out", "folder": "/repo" }]));
+        assert_eq!((&json["verdict"], &json["doctor"]), (&serde_json::json!("met"), &serde_json::json!({ "errors": 0 })));
+        assert_eq!(json["hook_record_from_ms"], NOW - 90_000);
+    }
+
+    #[test]
+    fn health_without_metrics_db_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        for lang in [Lang::En, Lang::Es] {
+            let err = health(lang, dir.path(), 2, &Doctor::Errors(0), NOW).unwrap_err();
+            assert_eq!(err, events(lang, dir.path(), Duration::from_secs(60), NOW).unwrap_err());
+        }
+        assert!(!dir.path().join(METRICS_FILE).exists(), "reading creates nothing");
+    }
+
+    #[test]
+    fn the_health_action_asks_doctor_once() {
+        let dir = tempfile::tempdir().unwrap();
+        seeded(dir.path());
+        let asked = std::cell::Cell::new(0);
+        let action = MetricsAction::Health { weeks: 2, profile: ProfileArg::default() };
+        let out = command(Lang::En, dir.path(), &action, NOW, || {
+            asked.set(asked.get() + 1);
+            Doctor::Unknown("locked".into())
+        })
+        .unwrap();
+        assert_eq!(asked.get(), 1);
+        assert_eq!(out, health(Lang::En, dir.path(), 2, &Doctor::Unknown("locked".into()), NOW).unwrap());
     }
 
     #[test]
