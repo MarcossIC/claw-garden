@@ -82,6 +82,7 @@ Una «semana» es la ventana `[now − 7·(k+1) días, now − 7·k días)`, con
 - Paso 2 (`78c9e3f0`). Desvíos:
   - `metrics::command` recibe `doctor` como una clausura que sólo llama `metrics health` (test `the_health_action_asks_doctor_once`), así los otros reportes no esperan a `doctor`. Los tests que ya llamaban a `command` le pasan una que entra en pánico si se la llama.
   - `--weeks` tiene un tope de 57, lo que guardan las horas de `metrics.db` (400 días). Sin el tope, un número enorme reservaría memoria por semana.
+- Ronda 1 de `clawg review`, BLOCKED: con el desvío del paso 1, una semana con arranques recortados o con un guardado fallido, pero sin ninguna sesión que guardara, salía `no_data` en vez de `not_met`. Arreglado: un criterio que tiene algo que juzgar y no se cumple decide la semana, y sólo después uno sin datos la deja `no_data` (tests `a_cut_fails_a_week_without_saves`, `a_failed_save_fails_a_week_without_saves` y `a_week_without_saves_and_nothing_failed_has_no_data`). También, por su sugerencia, `health_reads_the_data_dir` siembra un `outbox_failed` y comprueba que se cuenta.
 - Paso 3: `metrics_health_prints_the_weeks` pasó sin cambios de código, así que va en el mismo commit que la spec (SU14 de `specs/metrics`) y `docs/reference/commands.md`.
 
 ## Verificación

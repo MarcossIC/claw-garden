@@ -408,7 +408,7 @@ El cálculo MUST ser una función pura, `report` de `crates/clawg-core/src/metri
 - `failed_saves`: los `ingest.outcome` con `outcome=failed` (R15) y los eventos `outbox_failed` (R18). Cumple con 0 y 0.
 - `summaries`: de las sesiones que guardaron algo, cada una contada una vez aunque tenga varias filas, las que guardaron un `session_summary` en alguna de ellas. Cumple con más del 50 %.
 - `starts`, cuántos `session-start` registró el hook, y `starts_without_context`, los que no recibieron contexto por clawg (`no_daemon`, `daemon_error`, `timed_out`, `project_refused`), del más viejo al más nuevo, cada uno con su hora, su motivo y su carpeta. Los arranques no entran en `whole_summary`.
-- `verdict`: `no_data` sin contextos de arranque o sin sesiones que guardaron; `met` con los tres criterios cumplidos; `not_met` si no.
+- `verdict`: `not_met` si un criterio que tiene algo que juzgar no se cumple, aunque otro no tenga datos; si no, `no_data` sin contextos de arranque o sin sesiones que guardaron; y si no, `met`.
 
 El reporte trae `doctor` tal como se le da: `{ "errors": N }` o `{ "unknown": motivo }`. Trae también `hook_record_from_ms`, el arranque más viejo que guarda el registro del hook (que rota a los 64 KiB), y un `verdict` de todo junto: `not_met` si alguna semana no cumple o `doctor` tiene errores; si no, `no_data` si alguna semana no tiene datos o `doctor` es `unknown`; y `met` si no pasa nada de eso.
 
@@ -419,7 +419,7 @@ El reporte trae `doctor` tal como se le da: `{ "errors": N }` o `{ "unknown": mo
 - WHEN se calcula el reporte de una semana con `doctor` en 0 errores
 - THEN `whole_summary` es 19 de 20 (95 %) y cumple, la semana es `met` y el reporte también
 
-**Tests:** `nineteen_of_twenty_whole_meets`, `eighteen_of_twenty_whole_does_not_meet`, `a_cut_of_a_query_is_not_a_cut_of_a_start`, `half_of_the_saving_sessions_does_not_meet`, `only_saving_sessions_count_once_each`, `a_failed_save_fails_the_week`, `an_outbox_failure_fails_the_week`, `two_good_weeks_are_met`, `one_bad_week_is_not_met`, `a_week_without_starts_has_no_data`, `a_doctor_error_is_not_met`, `doctor_unknown_is_not_met`, `starts_without_context_are_listed_with_their_reason`, `the_edge_belongs_to_the_newer_week` y `the_report_says_where_the_hook_record_starts` en `health.rs`; `health_reads_the_data_dir`, `health_without_metrics_db_says_so` y `the_health_action_asks_doctor_once` en `crates/clawg-cli/src/metrics.rs`; `metrics_health_parses_weeks` en `cli.rs`; `metrics_health_prints_the_weeks` en `crates/clawg-cli/tests/binary.rs`.
+**Tests:** `nineteen_of_twenty_whole_meets`, `eighteen_of_twenty_whole_does_not_meet`, `a_cut_of_a_query_is_not_a_cut_of_a_start`, `half_of_the_saving_sessions_does_not_meet`, `only_saving_sessions_count_once_each`, `a_failed_save_fails_the_week`, `an_outbox_failure_fails_the_week`, `two_good_weeks_are_met`, `one_bad_week_is_not_met`, `a_week_without_starts_has_no_data`, `a_cut_fails_a_week_without_saves`, `a_failed_save_fails_a_week_without_saves`, `a_week_without_saves_and_nothing_failed_has_no_data`, `a_doctor_error_is_not_met`, `doctor_unknown_is_not_met`, `starts_without_context_are_listed_with_their_reason`, `the_edge_belongs_to_the_newer_week` y `the_report_says_where_the_hook_record_starts` en `health.rs`; `health_reads_the_data_dir`, `health_without_metrics_db_says_so` y `the_health_action_asks_doctor_once` en `crates/clawg-cli/src/metrics.rs`; `metrics_health_parses_weeks` en `cli.rs`; `metrics_health_prints_the_weeks` en `crates/clawg-cli/tests/binary.rs`.
 
 ## Invariantes
 

@@ -213,12 +213,15 @@ pub fn report(inputs: Inputs<'_>, weeks: u32, now_ms: i64) -> HealthReport {
             };
             let with_summary = saving[k].values().filter(|summary| **summary).count() as u64;
             let summaries = share(with_summary, saving[k].len() as u64, |pct| pct > SUMMARIES_ABOVE_PCT);
-            let verdict = if whole_summary.of == 0 || summaries.of == 0 {
-                Verdict::NoData
-            } else if whole_summary.met && failed_saves.met && summaries.met {
-                Verdict::Met
-            } else {
+            // A criterion with something to judge that fails decides the week;
+            // only then does one with nothing to judge leave it without data.
+            let failed = (whole_summary.of > 0 && !whole_summary.met) || !failed_saves.met || (summaries.of > 0 && !summaries.met);
+            let verdict = if failed {
                 Verdict::NotMet
+            } else if whole_summary.of == 0 || summaries.of == 0 {
+                Verdict::NoData
+            } else {
+                Verdict::Met
             };
             let mut starts_without_context = std::mem::take(&mut missed[k]);
             starts_without_context.sort_by_key(|m| m.at_ms);
@@ -461,6 +464,39 @@ mod tests {
         let report = Seed::good_weeks(1).report(2);
         assert_eq!(report.weeks[1].whole_summary, Share { part: 0, of: 0, pct: None, met: false });
         assert_eq!(report.weeks[1].verdict, Verdict::NoData);
+        assert_eq!(report.verdict, Verdict::NoData);
+    }
+
+    /// A week with 20 starts and no session that saved anything.
+    fn starts_without_saves() -> Seed {
+        let mut seed = Seed::good_weeks(1);
+        seed.sessions.clear();
+        seed
+    }
+
+    #[test]
+    fn a_cut_fails_a_week_without_saves() {
+        let mut seed = starts_without_saves();
+        seed.cuts.push(cut_at(NOW - HOUR, 2));
+        let report = seed.report(1);
+        assert_eq!(report.weeks[0].verdict, Verdict::NotMet);
+        assert_eq!(report.verdict, Verdict::NotMet);
+    }
+
+    #[test]
+    fn a_failed_save_fails_a_week_without_saves() {
+        let mut seed = starts_without_saves();
+        seed.ingest.push(gauges("ingest.outcome", &[("outcome", "failed")], NOW - HOUR, 1));
+        let report = seed.report(1);
+        assert_eq!(report.weeks[0].verdict, Verdict::NotMet);
+        assert_eq!(report.verdict, Verdict::NotMet);
+    }
+
+    #[test]
+    fn a_week_without_saves_and_nothing_failed_has_no_data() {
+        let report = starts_without_saves().report(1);
+        assert_eq!(report.weeks[0].summaries, Share { part: 0, of: 0, pct: None, met: false });
+        assert_eq!(report.weeks[0].verdict, Verdict::NoData);
         assert_eq!(report.verdict, Verdict::NoData);
     }
 
