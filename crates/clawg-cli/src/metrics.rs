@@ -536,6 +536,18 @@ mod tests {
         assert_eq!(week["starts_without_context"], serde_json::json!([{ "at_ms": NOW - 80_000, "outcome": "timed_out", "folder": "/repo" }]));
         assert_eq!((&json["verdict"], &json["doctor"]), (&serde_json::json!("met"), &serde_json::json!({ "errors": 0 })));
         assert_eq!(json["hook_record_from_ms"], NOW - 90_000);
+
+        let mut db = MetricsDb::open(&dir.path().join(METRICS_FILE), NOW).unwrap();
+        let gave_up = clawg_core::metrics::Event {
+            at_ms: NOW - 50_000,
+            kind: EventKind::OutboxFailed,
+            detail: std::collections::BTreeMap::from([("cause", "gave_up".into())]),
+        };
+        db.write_events(1, &[gave_up]).unwrap();
+        drop(db);
+        let json: Value = serde_json::from_str(&health(Lang::En, dir.path(), 1, &Doctor::Errors(0), NOW).unwrap()).unwrap();
+        assert_eq!(json["weeks"][0]["failed_saves"], serde_json::json!({ "ingest_failed": 0, "outbox_failed": 1, "met": false }), "{json}");
+        assert_eq!(json["verdict"], "not_met");
     }
 
     #[test]
