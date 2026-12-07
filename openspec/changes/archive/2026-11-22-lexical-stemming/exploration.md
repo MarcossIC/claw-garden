@@ -10,6 +10,12 @@
 
 ---
 
+## Medición con búsquedas reales (2026-12-07)
+
+**Veredicto: pasa a su puerta con código.** [search-real-queries](../2026-12-07-search-real-queries/plan.md) (157) lo midió el 2026-12-07 con las 343 búsquedas distintas que los agentes hicieron con `search_memory` entre el 2026-10-25 y el 2026-12-07, sobre una copia de prod y con el modelo real. Un juez (Sonnet) calificó cada memoria que trajo alguno de los canales; la calibración dio 23 de 30 contra un segundo modelo, con todas las diferencias de un punto y el juez más estricto, así que los márgenes de abajo no pueden achicarse por eso. La regla, fijada antes de medir, pedía un margen de al menos 10 consultas y el 5 %. El margen es una cota superior: dice que hay algo que ganar, no que el cambio lo gane sin romper otra cosa; eso lo decide la puerta del cambio, con `rag-eval --real --diff` y el mismo juez sobre las consultas cuyo resultado cambie.
+
+Simulado fuera del producto, con las raíces en español y en inglés (`snowballstemmer`) de los primeros 16 tokens buscadas como prefijo (`bm25_raiz`), trae una memoria útil que no tienen ni la búsqueda de hoy ni el canal léxico ordenado por `bm25` en **88 consultas (25,7 %)**. En las 36 consultas donde hoy no sale ninguna memoria útil entre los 10 primeros, rescata 19, pero sólo 5 que no rescate ya memory-score-fusion (136). La migración sigue sin escribirse: la decide la puerta.
+
 ## El problema, verificado contra el código
 
 | Qué | Dónde | Efecto |

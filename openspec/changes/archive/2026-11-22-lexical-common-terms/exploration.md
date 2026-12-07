@@ -8,6 +8,12 @@
 
 **Qué se verificó y qué no.** El código y las migraciones se leyeron en `develop` (0.90.0). Se hizo **una lectura exploratoria** con un SQLite de línea de comandos distinto del empaquetado (rusqlite con `bundled`, `Cargo.toml:35`), sobre una tabla FTS5 de prueba armada con las filas de `docs/eval/golden-expanded.json` (sha256 `855c64b9…`, el de `openspec/config.yaml:35`) y sobre un corpus sintético de 100.000 filas. Es un script descartable que no entra al repo. **No se corrió `clawg`, el daemon, `rag-eval`, cargo ni ningún build, y no se leyó ningún perfil de datos.** Los números de esa lectura son direcciones, no mediciones: la puerta de abajo las repite con la regla fijada antes.
 
+## Medición con búsquedas reales (2026-12-07)
+
+**Veredicto: pasa a su puerta con código.** [search-real-queries](../2026-12-07-search-real-queries/plan.md) (157) lo midió el 2026-12-07 con las 343 búsquedas distintas que los agentes hicieron con `search_memory` entre el 2026-10-25 y el 2026-12-07, sobre una copia de prod y con el modelo real. Un juez (Sonnet) calificó cada memoria que trajo alguno de los canales; la calibración dio 23 de 30 contra un segundo modelo, con todas las diferencias de un punto y el juez más estricto, así que los márgenes de abajo no pueden achicarse por eso. La regla, fijada antes de medir, pedía un margen de al menos 10 consultas y el 5 %. El margen es una cota superior: dice que hay algo que ganar, no que el cambio lo gane sin romper otra cosa; eso lo decide la puerta del cambio, con `rag-eval --real --diff` y el mismo juez sobre las consultas cuyo resultado cambie.
+
+Simulado como el OR de sólo los términos que están en menos del 10 % de las filas, de toda la consulta (`bm25_raros`), trae una memoria útil que no tienen ni la búsqueda de hoy ni el canal léxico ordenado por `bm25` en **84 consultas (24,5 %)**. En las 36 consultas donde hoy no sale ninguna memoria útil entre los 10 primeros, rescata 15, pero sólo 2 que no rescate ya memory-score-fusion (136). Velocidad: el `MATCH` de sólo los raros ahorra una mediana de 24,0 ms (p95 41,3) contra el de hoy, contando la lectura del df. Es el 5,4 % de una búsqueda completa en un build de debug (unos 444 ms); llegaría al 20 % sólo si una búsqueda en release tardara 120 ms o menos, y eso no se midió. Pasa por calidad, no por velocidad.
+
 ## Premisas que se verificaron y cuáles no eran del todo ciertas
 
 | Premisa | Resultado |

@@ -128,7 +128,7 @@ Nadie los relee hasta que pase lo que los despierta.
 
 Sus exploraciones quedan en `changes/archive/2026-11-22-<nombre>/`, con su fila en el [índice del archivo](changes/archive/README.md) y el motivo en su `state.yaml`. Se reabre uno desde ahí si su problema aparece.
 
-- **Mejorar el orden de la búsqueda:** lexical-common-terms (137), lexical-stemming (139), memory-score-fusion (136) y docs-query-language (135). Se reabren si el piloto muestra búsquedas que no encuentran lo guardado.
+- **Mejorar el orden de la búsqueda:** lexical-common-terms (137), lexical-stemming (139), memory-score-fusion (136) y docs-query-language (135). Se reabren si el piloto muestra búsquedas que no encuentran lo guardado. [search-real-queries](changes/archive/2026-12-07-search-real-queries/plan.md) (157) lo midió el 2026-12-07 con las búsquedas reales: 136, 137 y 139 pasan a su puerta con código, y conviene empezar por 136, que es el que más rescata. Abrir cada uno es una decisión aparte, bajo el tope de dos abiertos. 135, la parte de docs, no se midió.
 - **Reorganizar el código sin cambiar lo que hace clawg:** storage-read-side (108), storage-write-side (109), search-index-ports (110) y storage-ports (111). La cadena de arquitectura ya hecha (store-boundary, memory-module-layout, core-use-cases y domain-types) queda como está.
 - **Funciones o mediciones que la meta no pide:** memory-anchors (98), memory-links (134), project-groups (123), project-concept-map (125), project-architecture-map (126), synthesis-groups (138), stale-conclusions (140), session-tokens (122) y claude-code-plugin (120).
 
