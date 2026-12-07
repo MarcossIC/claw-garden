@@ -161,5 +161,19 @@ Lo que se pierde: no se puede leer el texto desde el FTS ni reconstruirlo con `'
 | H7 y la decisión 1 prometían que ningún resultado cambia, y entre empates exactos puede cambiar el orden, cuál entra en el corte de `k` y, por la posición, el puntaje de `fuse` | Se dice la excepción, la misma que SC2, y la medición del paso 8 anota los empates |
 | «El espacio» prometía la conversión en el mismo arranque | Depende del espacio libre y de que la reescritura termine; si no, el próximo arranque |
 
-**Pendiente en local** (paso 8): el primer arranque sobre una copia de `prod` dentro de 60 s, `memory.db` al menos 100 MiB más chica después de la primera pasada y las 10 búsquedas de docs iguales.
+**Los cierres en Windows** sobre `50d31cc0`, con `target-test`: `cargo test --workspace` y `cargo clippy --workspace --all-targets -- -D warnings` dieron 0.
+
+**La medición del paso 8,** el 2026-12-06, sobre una copia de `prod` (0.98.1, V32, `auto_vacuum = NONE`, 1.020,0 MB) hecha con `sqlite3 ... ".backup"` desde `?mode=ro`. Dos brazos, cada uno sobre su propia copia, con el binario de debug y `CLAWG_TEST_HOME` (se comprobó que los dos leen esa variable) y el modelo real: la línea base es el binario de `0d0f6984` (0.104.1, antes de este cambio), compilado desde un worktree, y el nuevo el de `50d31cc0`. Las 10 búsquedas se fijaron antes de migrar, sobre `rsc-brain` (6) y `txtai` (4), las dos raíces cuya carpeta no existe, con `limit = 10`.
+
+| Qué | Umbral | Resultado |
+|---|---|---|
+| El primer arranque | dentro de 60 s | **114 s, no lo cumple.** El snapshot tardó 3 s, V33 y V34 juntas unos 103 s y la conversión 8 s. La línea base escuchó a los 14 s (sólo la conversión). V33 sola, con `sqlite3` 3.51 sobre otra copia, tardó 3,4 s, así que casi todo es V34. El perfil `dev` compila también el C de SQLite y sqlite-vec sin optimizar |
+| `memory.db` después de la primera pasada | baja al menos 100 MiB respecto de la línea base | de 680.566.784 a 537.325.568 bytes: −136,6 MiB |
+| Las 10 búsquedas de docs | los mismos pasajes en el mismo orden, puntajes hasta 6 decimales | iguales las 10, sin empates que cambiaran |
+
+Las dos copias terminaron con 62.030 memorias, 107.699 pasajes, 10.782 archivos y el mismo largo de texto. `project_doc_vectors` pasó de 117 bloques de 1.024 (después de compactar) a 850 de 128. La primera pasada movió 55.420 filas de 236 bloques en la línea base y 2.168 de 27 en la nueva.
+
+Lo que pasa si el primer arranque tarda más de 60 s: `clawg update` espera hasta `PREPARE_WAIT` (600 s, `crates/clawg-cli/src/update/plan.rs:184`) a un daemon que migra, así que la actualización termina. El bridge que arranca un daemon por su cuenta deja de esperarlo a los 60 s (`AUTOSTART_TIMEOUT`, `crates/clawg-cli/src/client.rs:52`): esa sesión arranca sin memoria y el daemon sigue migrando.
+
+**Pendiente:** el plan pide parar y presentar el arranque de 114 s antes de seguir.
 
