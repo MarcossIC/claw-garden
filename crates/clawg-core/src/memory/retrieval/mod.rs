@@ -2,7 +2,6 @@
 //! save, the listings, and the prompt and the workspace built from them.
 
 pub(crate) mod access;
-pub(crate) mod bm25_anchor;
 #[cfg(test)]
 mod crowding;
 pub mod language;

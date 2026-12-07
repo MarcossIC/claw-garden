@@ -7,7 +7,7 @@ use tokio_rusqlite::Connection;
 use crate::memory::store::error::{failed_migration};
 use crate::memory::store::backup::{self, SchemaPlan};
 use crate::memory::store::error::MemoryError;
-use crate::memory::retrieval::bm25_anchor::Bm25Anchor;
+use crate::memory::store::bm25_anchor::Bm25Anchor;
 use crate::memory::store::latency::KnnLatency;
 use crate::memory::store::store_lock::{StoreHolder, StoreLock};
 use crate::metrics::{EventKind, Recorder};

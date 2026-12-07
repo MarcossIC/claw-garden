@@ -2,6 +2,7 @@
 //! errors and the SQL functions it registers on the connection.
 
 pub mod backup;
+pub(crate) mod bm25_anchor;
 pub(crate) mod conn_probe;
 pub mod db;
 pub(crate) mod dedup;
