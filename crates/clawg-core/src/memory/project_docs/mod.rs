@@ -2006,6 +2006,35 @@ a
         assert_eq!(lexical_hits(&store, "wombats").await, Vec::<i64>::new());
     }
 
+    #[tokio::test]
+    async fn a_word_only_a_breadcrumb_holds_finds_that_passage() {
+        let doc = "# Handbook\n## Kangaroo\nrun the installer\n## Wallaby\nrun it daily\n";
+        let dir = crate::test_dir::test_dir();
+        write(dir.path(), "a.md", doc);
+        let store = store_with_project("p", dir.path()).await;
+        let index = Arc::new(DocIndex::default());
+        let embedder = Recording::new("rec");
+        refreshed(&index, &store, &embedder, "p").await;
+        write(dir.path(), "a.md", &doc.replace("run it daily", "run it hourly"));
+        let report = refreshed(&index, &store, &embedder, "p").await;
+        assert_eq!((report.passages, report.reused), (2, 1));
+
+        let ids: Vec<(i64, String)> = store
+            .conn
+            .call(|c| -> rusqlite::Result<_> {
+                let mut stmt = c.prepare("SELECT id, breadcrumb FROM project_doc_chunk ORDER BY id")?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
+                rows
+            })
+            .await
+            .unwrap();
+        let under = |heading: &str| -> Vec<i64> { ids.iter().filter(|(_, b)| b.ends_with(heading)).map(|(id, _)| *id).collect() };
+        assert_eq!(under("Kangaroo").len(), 1);
+        assert_eq!(lexical_hits(&store, "kangaroo").await, under("Kangaroo"));
+        assert_eq!(lexical_hits(&store, "wallaby").await, under("Wallaby"));
+        assert_eq!(lexical_hits(&store, "handbook").await, ids.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+    }
+
     /// The passages the docs text index finds for an FTS5 `expression`.
     async fn lexical_hits(store: &MemoryStore, expression: &str) -> Vec<i64> {
         let expression = expression.to_string();
