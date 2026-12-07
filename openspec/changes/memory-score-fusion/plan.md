@@ -64,13 +64,13 @@ Decisiones de detalle, propuestas en la exploración y tomadas así:
 - H4. Dado `top1 = avg`, cuando se normaliza el `top1`, entonces `bm25' = 0,5` → `score.rs::bm25_norm_is_half_when_the_best_match_is_typical`.
 - H5. Dado un BM25 por encima de `6·avg`, cuando se normaliza, entonces `bm25' = 1` → `score.rs::bm25_norm_is_capped_at_one`.
 - H6. Dado un store con filas, cuando se busca, entonces la consulta de candidatos devuelve `(rowid, bm25)` en el mismo orden que hoy → `search.rs::lexical_candidates_carry_their_bm25_in_bm25_order`.
-- H7. La consulta de candidatos usa el mismo plan que hoy → `search.rs::the_lexical_candidate_plan_is_unchanged` (`EXPLAIN QUERY PLAN`).
+- H7. La consulta de candidatos usa el mismo plan que hoy: `memory_fts` afuera y `memory` por rowid → `search.rs::the_lexical_candidate_query_is_driven_by_the_match`, que ya existe y sigue sin cambios.
 - H8. Dada una fila que sólo trajo el KNN, cuando se puntúa, entonces su `bm25'` es 0 → `search.rs::a_dense_only_row_has_no_bm25_term`.
 - H9. Dada una fila que sólo trajo el canal léxico, cuando se puntúa, entonces conserva su coseno real y suma su `bm25'` → `search.rs::a_lexical_only_row_keeps_its_cosine_and_adds_its_bm25`.
-- H10. Dada una fila densa con BM25 alto y otra más cercana sin él, fuera de la ventana inicial, cuando `knn_one` recorta, entonces el BM25 ya entró en el orden → `search.rs::the_bm25_term_counts_before_the_knn_window_is_cut`.
-- H11. Dada una búsqueda sin texto, o con el canal léxico apagado, cuando se busca con `w > 0`, entonces los scores son los de `w = 0` → `search.rs::no_bm25_term_without_query_text_or_lexical_channel`.
-- H12. Dadas dos consultas sobre el mismo store, cuando se calcula el ancla, entonces es la misma, y coincide con el idf medio por apariciones calculado a mano → `search.rs::the_bm25_anchor_is_the_occurrence_weighted_mean_idf`.
-- H13. Dado un ancla en caché, cuando el índice crece más del 10 %, entonces la siguiente búsqueda la recalcula → `search.rs::the_bm25_anchor_refreshes_when_the_index_grows`.
+- H10. Dada una fila densa con BM25 alto y otra más cercana sin él, cuando `knn_one` ordena su ventana, entonces el BM25 ya entró en el orden → `search.rs::knn_one_orders_its_window_with_the_bm25_term`.
+- H11. Dada una búsqueda sin texto, o con el canal léxico apagado, cuando se busca con `w > 0`, entonces el orden es el de `w = 0` y cada score es `(1 − w)` veces el de `w = 0` → `search.rs::no_bm25_term_without_query_text_or_lexical_channel`.
+- H12. Dadas dos consultas sobre el mismo store, cuando se calcula el ancla, entonces es la misma, y coincide con el idf medio por apariciones calculado a mano → `bm25_anchor.rs::the_bm25_anchor_is_the_occurrence_weighted_mean_idf`.
+- H13. Dado un ancla en caché, cuando el índice crece más del 10 %, entonces la siguiente búsqueda la recalcula → `bm25_anchor.rs::the_bm25_anchor_refreshes_when_the_index_grows`.
 - H14. Dado `--sweep-bm25-weight 0.2`, cuando se parsea, entonces el punto lleva ese peso en `EvalScoringConfig` y en su slug → `rag-eval/cli.rs` y `main.rs`, `a_bm25_weight_sweep_builds_one_point_per_weight`.
 - H15. El valor por defecto de `bm25_weight` es el `w` elegido por la Medición, o 0 si ninguno pasa → `score.rs::scoring_config_default_literals`.
 - H16. El detector de contradicciones y `search_project` quedan iguales → sus tests existentes, sin tocar.
@@ -134,6 +134,12 @@ No toca datos guardados: ni el esquema, ni los identificadores, ni el contrato d
   - `--diff` no corta por subconjunto, así que U4 se lee de `by_subset`.
   - La latencia es la de pared alrededor de la búsqueda, no `search.duration` del daemon.
 - 2026-12-07: la persona aprobó el plan.
+- 2026-12-07: paso 1 en `fcccf26f`.
+- 2026-12-07: los pasos 2, 3 y 4 van en un solo commit. La normalización y el ancla no tienen otro uso hasta que la búsqueda las llama, y un build sin tests da `dead_code`, que en este repositorio es un error.
+- 2026-12-07: el ancla vive en su propio módulo, `retrieval/bm25_anchor.rs`, y sus tests usan una conexión de SQLite con una tabla FTS5 del mismo nombre, sin abrir el store. H12 y H13 quedaron ahí, no en `search.rs`.
+- 2026-12-07: H11 decía «los scores son los de `w = 0`». Eso es falso por la fórmula: sin `bm25'` la relevancia es `(1 − w)·cos'`. El orden y el corte relativo no cambian, porque escalan todo por igual. H11 se corrigió para decir eso.
+- 2026-12-07: los tests de los pasos 3 y 4 se escribieron antes del código, pero se corrieron recién con el código puesto. Para comprobar que detectan el error, se rompió el código a propósito en una corrida y fallaron: los dos del ancla sin el piso del idf y sin el refresco, y H9 y H10 sin la asignación del `bm25'`.
+- 2026-12-07: `lexical_candidates` devuelve los ids y, con peso mayor que 0, el `bm25'` de cada uno ya normalizado. Con peso 0 no lee el ancla, así que la búsqueda hace el mismo trabajo que antes. Si el ancla no se puede leer, el término no suma y los candidatos llegan igual.
 
 ## Verificación
 

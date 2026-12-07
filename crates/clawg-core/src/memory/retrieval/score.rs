@@ -219,6 +219,19 @@ fn rescale_cosine(cosine: f64, floor: f64) -> f64 {
     ((cosine - floor) / (1.0 - floor)).clamp(0.0, 1.0)
 }
 
+/// A row's bm25 magnitude in `[0, 1]`, against the best candidate of its
+/// query and the corpus anchor (the score of a typical term). Dividing by
+/// the best alone would rank a weak best match like a strong one; adding the
+/// anchor puts a best match that is only typical at 0.5, and the `6·anchor`
+/// ceiling keeps a query of many rare terms from flattening the rest.
+pub(crate) fn bm25_norm(magnitude: f64, best: f64, anchor: f64) -> f64 {
+    let max_score = (best + anchor).min(6.0 * anchor);
+    if max_score <= 0.0 {
+        return 0.0;
+    }
+    (magnitude / max_score).clamp(0.0, 1.0)
+}
+
 /// Resolves the decay rate of a row by its `memory_type`.
 pub(crate) fn lambda_for(cfg: &ScoringConfig, memory_type: &StoredType) -> f64 {
     match memory_type.known() {
@@ -869,6 +882,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bm25_norm_is_half_when_the_best_match_is_typical() {
+        for anchor in [0.5, 3.9, 9.5] {
+            let v = bm25_norm(anchor, anchor, anchor);
+            assert!((v - 0.5).abs() < 1e-12, "anchor={anchor}: {v}");
+        }
+    }
+
+    #[test]
+    fn bm25_norm_is_capped_at_one() {
+        let anchor = 3.9;
+        assert_eq!(bm25_norm(7.0 * anchor, 7.0 * anchor, anchor), 1.0);
+        assert!(bm25_norm(5.0 * anchor, 7.0 * anchor, anchor) < 1.0);
+    }
+
+    #[test]
+    fn bm25_norm_is_zero_without_an_anchor() {
+        assert_eq!(bm25_norm(4.0, 4.0, 0.0), 0.0);
     }
 
     #[test]

@@ -7,6 +7,7 @@ use tokio_rusqlite::Connection;
 use crate::memory::store::error::{failed_migration};
 use crate::memory::store::backup::{self, SchemaPlan};
 use crate::memory::store::error::MemoryError;
+use crate::memory::retrieval::bm25_anchor::Bm25Anchor;
 use crate::memory::store::latency::KnnLatency;
 use crate::memory::store::store_lock::{StoreHolder, StoreLock};
 use crate::metrics::{EventKind, Recorder};
@@ -158,6 +159,9 @@ pub struct MemoryStore {
     /// database, so they belong to one latency series instead of each
     /// keeping a private slice too short to mean anything.
     knn_latency: Arc<KnnLatency>,
+    /// The bm25 anchor of this database's text index, read once and shared
+    /// with every clone for the same reason as `knn_latency`.
+    bm25_anchor: Arc<Bm25Anchor>,
     /// Where what the store does is measured, shared with every clone and
     /// with the runtime that opened it.
     metrics: Arc<Recorder>,
@@ -273,6 +277,7 @@ impl MemoryStore {
         Ok(Self {
             conn,
             knn_latency: Arc::new(KnnLatency::new()),
+            bm25_anchor: Arc::default(),
             metrics: Arc::default(),
             _lock: Some(Arc::new(lock)),
             dir: Some(base_dir.to_path_buf()),
@@ -295,6 +300,7 @@ impl MemoryStore {
         Ok(Self {
             conn,
             knn_latency: Arc::new(KnnLatency::new()),
+            bm25_anchor: Arc::default(),
             metrics: Arc::default(),
             _lock: None,
             dir: None,
@@ -349,6 +355,11 @@ impl MemoryStore {
     /// field doc comment for why that sharing is intended, not accidental.
     pub(crate) fn knn_latency(&self) -> &KnnLatency {
         &self.knn_latency
+    }
+
+    /// The bm25 anchor every clone of this store shares.
+    pub(crate) fn bm25_anchor(&self) -> &Arc<Bm25Anchor> {
+        &self.bm25_anchor
     }
 
     /// The recorder every clone of this store measures into.
