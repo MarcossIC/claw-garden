@@ -25,6 +25,10 @@ pub(crate) struct RawHit {
     /// The row holds every identifier the query names, and that identifier
     /// is rare enough to single it out (`search::identifier_matches`).
     pub lexical_match: bool,
+    /// The row's bm25 among this query's lexical candidates, normalized to
+    /// `[0, 1]` against the corpus anchor; 0 for a row the lexical channel
+    /// did not bring.
+    pub bm25_norm: f64,
     /// Who saved the row: the reader, or an agent it was granted.
     pub agent_id: Option<String>,
     /// The key a save revises the row under, if it has one.
@@ -107,6 +111,10 @@ pub(crate) struct ScoringConfig {
     /// embedder reads `resolveLedger4182` and `resolveLedger4812` as nearly
     /// the same text; this is the term that tells them apart.
     pub lexical_bonus: f64,
+    /// The share of relevance the normalized bm25 takes from the re-scaled
+    /// cosine: `(1 - w)·cos' + w·bm25'`. A convex sum keeps relevance in
+    /// `[0, 1]`, the scale the relative cut and the floor were calibrated on.
+    pub bm25_weight: f64,
 }
 
 impl ScoringConfig {
@@ -179,6 +187,7 @@ impl ScoringConfig {
         // exact identifier always ranks above a row that only reads alike,
         // while decay and importance keep multiplying both.
         lexical_bonus: 1.0,
+        bm25_weight: 0.0,
     };
 }
 
@@ -254,6 +263,9 @@ pub(crate) fn score(cfg: &ScoringConfig, hit: &RawHit, now: TimestampMs) -> f64 
         Some(floor) => rescale_cosine(cosine, floor),
         None => cosine,
     };
+    // With a zero weight `1.0·cos' + 0.0·bm25'` is exact in IEEE 754, so the
+    // score stays bit-equal to the one before the term existed.
+    let cosine = (1.0 - cfg.bm25_weight) * cosine + cfg.bm25_weight * hit.bm25_norm;
     // Added after the re-scale so a match below the floor still scores. A
     // row without a match runs no arithmetic and keeps its exact score.
     let relevance = if hit.lexical_match { cosine + cfg.lexical_bonus } else { cosine };
@@ -311,6 +323,7 @@ mod tests {
             last_accessed_at,
             importance,
             lexical_match: false,
+            bm25_norm: 0.0,
             topic_key: None,
             agent_id: None,
             project_id: None,
@@ -396,6 +409,10 @@ mod tests {
         assert_eq!(
             ScoringConfig::DEFAULT.lexical_bonus, 1.0,
             "ScoringConfig::DEFAULT.lexical_bonus changed from its shipped value: {REEVAL_NOTE}"
+        );
+        assert_eq!(
+            ScoringConfig::DEFAULT.bm25_weight, 0.0,
+            "ScoringConfig::DEFAULT.bm25_weight changed from its shipped value: {REEVAL_NOTE}"
         );
     }
 
@@ -813,5 +830,62 @@ mod tests {
         matched.lexical_match = true;
         let cfg = ScoringConfig::DEFAULT;
         assert!(score(&cfg, &matched, now) > score(&cfg, &closer, now));
+    }
+
+    // ── bm25 term ──
+
+    fn with_bm25_weight(w: f64) -> ScoringConfig {
+        ScoringConfig { bm25_weight: w, ..ScoringConfig::DEFAULT }
+    }
+
+    #[test]
+    fn the_bm25_term_raises_the_score() {
+        let now = epoch();
+        let mut matched = make_raw_hit("semantic_fact", 1, "active", 0.3, now, 5.0);
+        matched.bm25_norm = 0.8;
+        let unmatched = make_raw_hit("semantic_fact", 1, "active", 0.3, now, 5.0);
+        let cfg = with_bm25_weight(0.3);
+        assert!(score(&cfg, &matched, now) > score(&cfg, &unmatched, now));
+    }
+
+    #[test]
+    fn a_zero_bm25_weight_scores_exactly_as_before() {
+        let now = TimestampMs::from_unix_millis(1_700_000_000_000);
+        let at = TimestampMs::from_unix_millis(now.as_millis_i64() - 86_400_000);
+        let cfg = with_bm25_weight(0.0);
+        for distance in [0.0, 0.3, 0.6, 1.0] {
+            for exact in [false, true] {
+                let mut plain = make_raw_hit("semantic_fact", 2, "active", distance, at, 5.0);
+                plain.lexical_match = exact;
+                let reference = score(&cfg, &plain, now);
+                for norm in [0.25, 0.5, 1.0] {
+                    let mut hit = plain.clone();
+                    hit.bm25_norm = norm;
+                    assert_eq!(
+                        score(&cfg, &hit, now).to_bits(),
+                        reference.to_bits(),
+                        "distance={distance} exact={exact} norm={norm}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn relevance_without_an_identifier_stays_within_one() {
+        // Importance at its clamp ceiling, tier 1 and zero age make every
+        // factor but relevance exactly 1.0, so the score is the relevance.
+        let now = epoch();
+        for step in 0..=10 {
+            let cfg = with_bm25_weight(step as f64 / 10.0);
+            for distance in [0.0, 0.3, 1.0] {
+                for norm_step in 0..=10 {
+                    let mut hit = make_raw_hit("semantic_fact", 1, "active", distance, now, 10.0);
+                    hit.bm25_norm = norm_step as f64 / 10.0;
+                    let s = score(&cfg, &hit, now);
+                    assert!(s <= 1.0 + 1e-12, "w={} distance={distance} norm={}: {s}", cfg.bm25_weight, hit.bm25_norm);
+                }
+            }
+        }
     }
 }
