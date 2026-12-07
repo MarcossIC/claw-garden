@@ -1,0 +1,14 @@
+change: docs-index-footprint
+objective: "3"
+depends_on: []
+phase: archive
+artifacts:
+  exploration: done  # H2, H3 y H5 verificados contra develop (664ee1e); A recomendada, B con puerta
+  plan: done  # parte A: V33 (FTS sin contenido) y V34 (bloques de 128 vectores)
+  apply: done  # pasos 1 a 6, más los arreglos de la ronda 1 y de la revisión externa
+  verify: done  # cierres en Linux y en Windows; la copia de prod: -136,6 MiB y búsquedas iguales; el primer arranque, 114 s, aceptado por la persona
+  archive: done  # 2026-12-06
+gates:
+  "0": passed  # 2026-12-06: 19 raíces y 126 MiB de texto copiado en project_doc_fts_content
+  B: pending  # se mide después de publicar A; en la copia de prod del 2026-12-06, 2 raíces sin carpeta con el 9,2 % de los pasajes. Queda en ideas.md
+updated: 2026-12-06

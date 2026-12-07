@@ -2,7 +2,7 @@
 
 | Objetivo | Tamaño | Depende de | Estado |
 |---|---|---|---|
-| transversal (el directorio del perfil acotado) | L: un formato nuevo de snapshot que leen `restore`, `update`, `purge` y `doctor`, y una dependencia nueva | 147 y [docs-index-footprint](../docs-index-footprint/exploration.md) (148) aplicados; es la etapa 3 del [ROADMAP](../../ROADMAP.md#almacenamiento-2-gb-a-fines-de-2029) | en cola, con la puerta de la meta |
+| transversal (el directorio del perfil acotado) | L: un formato nuevo de snapshot que leen `restore`, `update`, `purge` y `doctor`, y una dependencia nueva | 147 y [docs-index-footprint](../archive/2026-12-06-docs-index-footprint/exploration.md) (148) aplicados; es la etapa 3 del [ROADMAP](../../ROADMAP.md#almacenamiento-2-gb-a-fines-de-2029) | en cola, con la puerta de la meta |
 
 **Tesis:** cada snapshot es una copia entera de `memory.db`, así que `backups/` pesa varias veces la base y crece con ella: cada MB que se agrega a la base se paga una vez más por cada copia que se conserva. 147 y 148 achican cada copia nueva sin tocar el formato, pero no cambian el multiplicador. Comprimir lo baja de 1,5 a 2,5 veces según la investigación, y es la etapa que más acerca la proyección a la meta de 2 GB a fines de 2029 después de las dos primeras.
 

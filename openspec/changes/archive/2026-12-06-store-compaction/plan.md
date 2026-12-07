@@ -18,7 +18,7 @@ Sirve a los objetivos 1 y 3 y a la meta de almacenamiento del [ROADMAP](../../..
 Fuera de alcance:
 
 - **Cambiar cómo indexa `replace_doc`** (el enfoque B de la exploración). Baja los huecos pero no los elimina, y no toca `memory_vectors`.
-- **Lo de [docs-index-footprint](../../docs-index-footprint/exploration.md)** (148): la copia del texto en `project_doc_fts_content` y las raíces cuya carpeta falta.
+- **Lo de [docs-index-footprint](../2026-12-06-docs-index-footprint/exploration.md)** (148): la copia del texto en `project_doc_fts_content` y las raíces cuya carpeta falta.
 - **`auto_vacuum`**, el tamaño de bloque de `vec0` y los vectores int8.
 - **Los snapshots:** no se escribe ninguno nuevo y no cambia su poda.
 - Ningún resultado de búsqueda, ranking ni contrato MCP.
