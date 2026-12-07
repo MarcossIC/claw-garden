@@ -36,7 +36,6 @@ La tabla tiene sólo lo que todavía no está en `changes/archive/`. Las filas d
 | 149 | [snapshot-footprint](changes/snapshot-footprint/exploration.md) | transversal | L (B, comprimir) – sin código (D, el sistema de archivos) | 147 y 148 aplicados | en cola, etapa 3 del [ROADMAP](ROADMAP.md#almacenamiento-2-gb-a-fines-de-2029); cada snapshot es una copia entera de `memory.db`. Comprime si la proyección a fines de 2029 sigue pasando 2 GB; D se puede aplicar ya |
 | 150 | [vector-int8](changes/vector-int8/exploration.md) | 1 y 3 | L, con puerta de `rag-eval` | las etapas 1 a 3; se mide con 97 | en cola, etapa 4; el vector float32 es la mitad de cada memoria. int8 con una escala global propia (la de `vec_quantize_int8` es demasiado gruesa), primero los de docs; abre si la proyección sigue pasando 2 GB y `rag-eval --diff` pasa |
 | 151 | [storage-extras](changes/storage-extras/exploration.md) | transversal | S (C) – M (A) – L (B) | —; etapa 5 | en cola, con puerta por parte; la alternativa planificable de H7, H8 y H9: sin vector en las revisiones viejas con re-embebido diferido al revivir, el hash en binario, el log truncado en caliente |
-| 156 | [daily-health](changes/daily-health/plan.md) | 1 | M: un cálculo y un comando nuevos que leen lo que ya se graba; no toca `memory.db` | — | plan; los tres criterios de la meta de uso diario calculados por semana en `clawg-core` (`metrics::health`), con `clawg metrics health` como primer consumidor |
 
 Objetivos del producto:
 

@@ -4,7 +4,7 @@ Corre en: local (la medición final lee `prod` en sólo lectura) · Necesita a l
 
 ## Problema
 
-La meta de uso diario se cerró el 2026-12-06 con tres criterios: el resumen de la sesión anterior entero en al menos 95 de cada 100 contextos de arranque, `clawg doctor` sin errores y ningún guardado fallido, y más de la mitad de las sesiones que guardan algo con su `session_summary` ([ROADMAP](../../ROADMAP.md)). Medirlos hoy pide juntar a mano cinco fuentes, y dos de ellas no dicen lo que el criterio pide:
+La meta de uso diario se cerró el 2026-12-06 con tres criterios: el resumen de la sesión anterior entero en al menos 95 de cada 100 contextos de arranque, `clawg doctor` sin errores y ningún guardado fallido, y más de la mitad de las sesiones que guardan algo con su `session_summary` ([ROADMAP](../../../ROADMAP.md)). Medirlos hoy pide juntar a mano cinco fuentes, y dos de ellas no dicen lo que el criterio pide:
 
 - Los contextos de arranque y sus recortes son gauges de 1 por contexto: `context.retrieval_state` por `state` y `context.cut` por `block` y `state` (`crates/clawg-cli/src/daemon/api/memories.rs:1136-1143`). Un arranque pide el contexto sin consulta, y eso es `state=recent` (`memories.rs:513`, `:525`). `clawg metrics report` da cada métrica por separado (`crates/clawg-cli/src/metrics.rs:70-111`): la proporción hay que calcularla a mano.
 - `clawg metrics sessions` da `with_summary_pct` sobre **todas** las sesiones (`crates/clawg-core/src/metrics/session_report.rs:228-230`, `:237`), no sobre las que guardaron algo, que es lo que pide el criterio. La medición del 2026-12-06 tuvo que tomar el 73 % como un piso.
@@ -87,4 +87,21 @@ Una «semana» es la ventana `[now − 7·(k+1) días, now − 7·k días)`, con
 
 ## Verificación
 
-Pendiente en local, con el binario de debug de `target-test` y la autorización de la persona para leer `~/.clawg`: copiar `metrics.db` y los `hook-runs*.jsonl` de `prod` a un home de prueba (`CLAWG_TEST_HOME`), correr `clawg metrics health --profile dev` y comparar la semana del 2026-11-30 al 2026-12-06 con lo medido a mano (72 de 72 arranques con el resumen entero, 0 guardados fallidos y los 3 arranques sin contexto). La proporción de resúmenes tiene que dar 73 % o más, porque ahora cuenta sólo las sesiones que guardaron.
+**Cierre** sobre `6a1fce6a`, en Windows y en `target-test`: `cargo clippy --workspace --all-targets -- -D warnings` y `cargo clippy -p clawg-cli -- -D warnings` sin hallazgos, y `cargo test --workspace` pasa.
+
+**Revisión,** con `clawg review` y `grok-4.7-high`, porque el modelo elegido había llegado al límite de uso de Cursor:
+
+- Ronda 1, BLOCKED. Un CRITICAL: una semana con arranques recortados o con un guardado fallido, y sin sesiones que guardaron, salía `no_data`. Arreglado en `ad3c6bb6`, con tres tests. Una SUGGESTION: el test del comando no sembraba ningún `outbox_failed`. Hecha en `e6c8be90`. Un WARNING: el tope de 57 en `--weeks`, que H18 no pedía. Queda, y H18 lo dice ahora.
+- Ronda 2, WARNINGS. El tope de `--weeks` otra vez, cerrado al escribirlo en H18. Una SUGGESTION: una semana sin arranques cuyas sesiones que guardaron no llegan a la mitad no tenía test. Lo agrega `6a1fce6a` (`too_few_summaries_fail_a_week_without_starts`).
+
+**Sobre una copia de `prod`,** el 2026-12-07, con la autorización de la persona. Se copió `metrics.db` con `sqlite3 ".backup"` desde `?mode=ro` y los `hook-runs*.jsonl` a un home de prueba. Se comprobó antes que el binario lee `CLAWG_TEST_HOME` y se corrió `clawg metrics health --profile dev --weeks 2`. La copia se borró al terminar.
+
+| Semana | `whole_summary` | `failed_saves` | `summaries` | arranques | sin contexto | veredicto |
+|---|---|---|---|---|---|---|
+| 2026-11-30 00:13 a 2026-12-07 00:13 | 73 de 73 | 0 y 0 | 53 de 53 | 76 | 3: `timed_out` 12-04 15:40 (dfsm-dashboard), `no_daemon` 12-05 10:39 (equinox), `no_daemon` 12-06 23:07 (claw-garden) | `met` |
+| 2026-11-23 00:13 a 2026-11-30 00:13 | 86 de 95 (90,5 %) | 0 y 0 | 41 de 46 | 100 | 1: `timed_out` 11-27 15:50 (dfsm-dashboard) | `not_met` |
+
+- Un SQL propio sobre la misma copia y las mismas ventanas da los mismos números en las dos semanas: 73 contextos y 0 recortes; 95 y 9; 53 de 53 y 41 de 46 sesiones que guardaron con su resumen.
+- Los 3 arranques sin contexto son los de la medición a mano, y los 76 arranques son los 73 contextos más esos 3.
+- La medición a mano había sumado 75 contextos del 11-30 al 12-06, cuando sus días suman 72. El ROADMAP se corrigió en `2851f1e4`.
+- El veredicto total da `not_met`, como tiene que dar: la semana anterior al arreglo no cumple. Además `doctor` da 1 error en el home de prueba (`path shadowed`, porque corre el binario de debug y no el instalado); el `doctor` de `prod` da 0.
