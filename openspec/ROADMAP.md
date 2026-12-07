@@ -2,15 +2,18 @@
 
 Qué sigue y en qué orden. Es el único lugar que ordena lo pendiente: [README.md](README.md) es el mapa de lo que existe y cada cambio guarda su detalle en su carpeta. Lo terminado sale de acá.
 
-**La etapa anterior está cumplida:** clawg es la única memoria de Claude Code desde el corte de Engram del 2026-11-20 (abajo), y Cursor tuvo 0 sesiones en el piloto.
+**Las dos etapas anteriores están cumplidas:**
 
-**La meta de esta etapa:** clawg funciona bien todos los días, en todos los proyectos, sin funciones nuevas. Se cumple con dos semanas seguidas de uso normal en las que:
+- **clawg es la única memoria de Claude Code** desde el corte de Engram del 2026-11-20 (abajo), y Cursor tuvo 0 sesiones en el piloto.
+- **clawg funciona bien todos los días, en todos los proyectos, sin funciones nuevas**, cerrada el 2026-12-06. La meta pedía dos semanas seguidas de uso normal con tres criterios: el resumen de la sesión anterior entero en al menos 95 de cada 100 contextos de arranque (`context.cut`), `clawg doctor` sin errores con `ingest.failed` en 0, y más de la mitad de las sesiones que guardan algo con su `session_summary`. La primera semana (2026-11-22 a 2026-11-29, con 0.96.0) no la cumplió: el resumen llegó entero en 45 de 59 contextos, y lo arregló daily-use-fixes (145). La segunda (2026-11-30 a 2026-12-06, con 0.98.1) cumplió los tres: 75 de 75 contextos de arranque con el resumen entero, `doctor` sin errores y 250 guardados sin ninguna falla, y 52 de 71 sesiones con su `session_summary`. Se dio por cumplida con esa semana sola, porque la causa de la primera ya estaba arreglada, y queda vigilada con daily-health (156). Tres de los 60 arranques de esa semana no recibieron contexto: uno con el daemon reiniciándose a propósito, uno con el daemon caído (anotado en [ideas.md](ideas.md#mejoras-propuestas)) y uno con la conexión del store ocupada, que despierta read-connections.
 
-- el resumen de la sesión anterior llega entero en al menos 95 de cada 100 contextos de arranque (en el piloto, 116 de 250, por `context.cut`);
-- `clawg doctor` no da errores y `ingest.failed` queda en 0;
-- más de la mitad de las sesiones que guardan algo dejan su `session_summary` (hoy, 27 de 122, por `clawg metrics sessions`).
+**Lo que sigue, en este orden:**
 
-Lo que no acerca esa meta no se abre, aunque sea buena idea: va a [ideas.md](ideas.md). **Como mucho dos cambios abiertos a la vez**, sin contar los dormidos. Los cambios que no servían a esta meta se cerraron sin código el 2026-11-22 (abajo).
+1. [daily-health](changes/daily-health/plan.md) (156): los tres criterios de la meta cerrada, calculados por semana en una función que primero usa `clawg metrics health` y que otro consumidor puede usar sin pasar por el comando.
+2. [read-connections](changes/read-connections/exploration.md): despierta. Su condición se cumplió dos veces, el 2026-11-27 y el 2026-12-04: un `session-start` venció sus 3 s con la conexión del store ocupada (3,55 s de `db.probe_wait` el 2026-12-04), y el arranque quedó sin contexto. Empieza por medir y puede cerrar sin código.
+3. [Almacenamiento](#almacenamiento-2-gb-a-fines-de-2029): proyectar otra vez después de las etapas 1 y 2 (`memory.db` de prod quedó en 512 MiB con 0.105.1) y decidir la meta antes de que abra la etapa 3.
+
+Lo que no sirve a lo de arriba no se abre, aunque sea buena idea: va a [ideas.md](ideas.md). **Como mucho dos cambios abiertos a la vez**, sin contar los dormidos. Los cambios que no servían a la etapa anterior se cerraron sin código el 2026-11-22 (abajo).
 
 ## Cómo se ordena
 
@@ -47,7 +50,7 @@ Se publica lo anterior y se instalan los hooks de Claude Code en un repositorio 
 
 **Hecho:** [summary-on-stop](changes/archive/2026-11-23-summary-on-stop/plan.md) (142), archivado el 2026-11-23: cuando el agente de Claude Code termina un turno de una sesión que guardó algo sin `session_summary`, clawg se lo pide una sola vez y lo deja terminar. Queda en local, después de publicar, correr `clawg setup claude-code` otra vez y leer en `clawg metrics sessions` cuántas sesiones dejan resumen.
 
-**Hecho:** [daily-use-fixes](changes/archive/2026-11-29-daily-use-fixes/plan.md) (145), archivado el 2026-11-29, que sale en 0.97.0. Arregla lo que mostró la primera semana de la meta: el resumen de la sesión anterior llegaba recortado en 14 de 59 arranques, y ahora el contexto se pide con lo que el hook deja de los 10.000 bytes y el resumen de 2.500 caracteres. Cursor con varias carpetas cuenta su sesión, los otros hooks dejan su renglón, `metrics sessions` cuenta los pedidos de resumen y deja afuera las revisiones, y `doctor` deja de avisar versiones vivas falsas. Queda en local, después de publicar, correr `clawg setup claude-code` y `clawg setup cursor` otra vez y medir a los tres días cuántos arranques traen el resumen entero ([pendiente](changes/archive/2026-11-29-daily-use-fixes/plan.md#verificación)).
+**Hecho:** [daily-use-fixes](changes/archive/2026-11-29-daily-use-fixes/plan.md) (145), archivado el 2026-11-29, que sale en 0.97.0. Arregla lo que mostró la primera semana de la meta: el resumen de la sesión anterior llegaba recortado en 14 de 59 arranques, y ahora el contexto se pide con lo que el hook deja de los 10.000 bytes y el resumen de 2.500 caracteres. Cursor con varias carpetas cuenta su sesión, los otros hooks dejan su renglón, `metrics sessions` cuenta los pedidos de resumen y deja afuera las revisiones, y `doctor` deja de avisar versiones vivas falsas. Medido en prod del 2026-11-30 al 2026-12-06: 75 de 75 contextos de arranque trajeron el resumen entero.
 
 **Hecho:** [review-memory](changes/archive/2026-11-30-review-memory/plan.md) (146), archivado el 2026-11-30, que sale en 0.98.0. `clawg review` revisa a ciegas, sin el servidor de clawg, porque la memoria guarda el razonamiento de las sesiones que escribieron el cambio. El informe queda guardado en el proyecto revisado como hallazgos sin verificar, con el veredicto, el modelo y la sesión. El modelo y los tokens ya se registraban, y con ellos se calcula el precio. Queda en local, después de publicar, mirar en `clawg metrics sessions --with-reviews` un save y ninguna llamada por revisión.
 
@@ -118,7 +121,6 @@ Nadie los relee hasta que pase lo que los despierta.
 | [embedder-bakeoff](changes/embedder-bakeoff/exploration.md) | Aparece un modelo de embeddings candidato a reemplazar el actual |
 | [model-reembed](changes/model-reembed/exploration.md) | Un modelo candidato pasa el umbral de embedder-bakeoff |
 | [knn-prefilter](changes/knn-prefilter/proposal.md) | Las búsquedas en un proyecto chico traen poco o nada que sí está guardado. La fracción de filas ajenas es lo que decide la pérdida |
-| [read-connections](changes/read-connections/exploration.md) | Un hook vence sus 3 s detrás de una operación larga y el arranque queda sin contexto |
 | [session-lifecycle](changes/session-lifecycle/exploration.md) | Dos sesiones en paralelo del mismo proyecto reciben el traspaso de la otra |
 | [topic-key-warning](changes/topic-key-warning/proposal.md) | No sube: se cierra cuando aparezcan casos reales que verifiquen su criterio |
 
