@@ -652,9 +652,12 @@ async fn measure(
     // the pre-channel numbers is what `--sweep-lexical 0` is for, and every
     // results file records the `k_pool.lexical` that produced it, so the two
     // are never confusable after the fact.
-    let grid = build_grid(&cli.sweep_imp, &cli.sweep_cos_floor, &cli.sweep_lexical);
+    let grid = build_grid(&cli.sweep_imp, &cli.sweep_cos_floor, &cli.sweep_lexical, &cli.sweep_bm25_weight);
     let is_sweep =
-        !cli.sweep_imp.is_empty() || !cli.sweep_cos_floor.is_empty() || !cli.sweep_lexical.is_empty();
+        !cli.sweep_imp.is_empty()
+            || !cli.sweep_cos_floor.is_empty()
+            || !cli.sweep_lexical.is_empty()
+            || !cli.sweep_bm25_weight.is_empty();
 
     let mut sweep_points: Vec<report::SweepPoint> = Vec::new();
     let mut any_unusable = false;
@@ -1290,10 +1293,13 @@ struct GridPoint {
     /// asked for explicitly and gets its own `lexoff` slug so its results
     /// file is distinguishable from a run that never touched this axis.
     lexical: Option<usize>,
+    /// The raw `--sweep-bm25-weight` value, or `None` when the axis was never
+    /// swept.
+    bm25_weight: Option<f64>,
 }
 
 /// Builds the cartesian product of `sweep_imp` x `sweep_cos_floor` x
-/// `sweep_lexical`. Each empty axis contributes exactly one `None` cell
+/// `sweep_lexical` x `sweep_bm25_weight`. Each empty axis contributes exactly one `None` cell
 /// rather than being dropped from the product — that is what makes zero
 /// flags on every axis degenerate to exactly one point built from
 /// `EvalScoringConfig::default()` (never `with_importance_span`/
@@ -1301,7 +1307,12 @@ struct GridPoint {
 /// with the lexical channel left at `K_POOL`'s own value, and what lets
 /// sweeping only one axis leave the others at their default instead of
 /// requiring all three to be specified together.
-fn build_grid(sweep_imp: &[(f64, f64)], sweep_cos_floor: &[f64], sweep_lexical: &[usize]) -> Vec<GridPoint> {
+fn build_grid(
+    sweep_imp: &[(f64, f64)],
+    sweep_cos_floor: &[f64],
+    sweep_lexical: &[usize],
+    sweep_bm25_weight: &[f64],
+) -> Vec<GridPoint> {
     let imp_axis: Vec<Option<(f64, f64)>> =
         if sweep_imp.is_empty() { vec![None] } else { sweep_imp.iter().copied().map(Some).collect() };
     let cos_axis: Vec<Option<f64>> = if sweep_cos_floor.is_empty() {
@@ -1314,19 +1325,29 @@ fn build_grid(sweep_imp: &[(f64, f64)], sweep_cos_floor: &[f64], sweep_lexical: 
     } else {
         sweep_lexical.iter().copied().map(Some).collect()
     };
+    let bm25_axis: Vec<Option<f64>> = if sweep_bm25_weight.is_empty() {
+        vec![None]
+    } else {
+        sweep_bm25_weight.iter().copied().map(Some).collect()
+    };
 
-    let mut grid = Vec::with_capacity(imp_axis.len() * cos_axis.len() * lex_axis.len());
+    let mut grid = Vec::with_capacity(imp_axis.len() * cos_axis.len() * lex_axis.len() * bm25_axis.len());
     for imp in &imp_axis {
         for cos in &cos_axis {
             for lex in &lex_axis {
-                let mut scoring = EvalScoringConfig::default();
-                if let Some((min, max)) = imp {
-                    scoring = scoring.with_importance_span(*min, *max);
+                for bm25 in &bm25_axis {
+                    let mut scoring = EvalScoringConfig::default();
+                    if let Some((min, max)) = imp {
+                        scoring = scoring.with_importance_span(*min, *max);
+                    }
+                    if let Some(floor) = cos {
+                        scoring = scoring.with_cosine_floor(*floor);
+                    }
+                    if let Some(weight) = bm25 {
+                        scoring = scoring.with_bm25_weight(*weight);
+                    }
+                    grid.push(GridPoint { scoring, imp_range: *imp, cos_floor: *cos, lexical: *lex, bm25_weight: *bm25 });
                 }
-                if let Some(floor) = cos {
-                    scoring = scoring.with_cosine_floor(*floor);
-                }
-                grid.push(GridPoint { scoring, imp_range: *imp, cos_floor: *cos, lexical: *lex });
             }
         }
     }
@@ -1350,10 +1371,10 @@ fn resolve_lexical_scope(point_lexical: Option<usize>, default: Option<usize>) -
 /// implicit default point (no sweep flags typed at all) — `None` is what
 /// keeps that point's filename identical to a pre-sweep run's, satisfying the
 /// "zero flags reproduces today's filename" regression guard. Fragments are
-/// joined in a fixed axis order (imp, cos, lexical) so two runs of the same
+/// joined in a fixed axis order (imp, cos, lexical, bm25) so two runs of the same
 /// grid always name their points identically.
 fn point_slug(point: &GridPoint) -> Option<String> {
-    let mut parts = Vec::with_capacity(3);
+    let mut parts = Vec::with_capacity(4);
     if let Some((min, max)) = point.imp_range {
         parts.push(format!("imp{min:.2}-{max:.2}"));
     }
@@ -1362,6 +1383,9 @@ fn point_slug(point: &GridPoint) -> Option<String> {
     }
     if let Some(n) = point.lexical {
         parts.push(if n == 0 { "lexoff".to_string() } else { format!("lex{n}") });
+    }
+    if let Some(weight) = point.bm25_weight {
+        parts.push(format!("bm25w{weight:.2}"));
     }
     if parts.is_empty() {
         None
@@ -3443,40 +3467,48 @@ mod tests {
         // must degenerate to exactly one `None` cell, not be dropped from
         // the product — that is what lets "leave K_POOL's value" hold and
         // what keeps a plain run's grid at exactly one point.
-        let grid = build_grid(&[], &[], &[]);
+        let grid = build_grid(&[], &[], &[], &[]);
         assert_eq!(grid.len(), 1);
         assert_eq!(grid[0].lexical, None);
     }
 
     #[test]
     fn sweep_lexical_flags_populate_the_third_axis() {
-        let grid = build_grid(&[], &[], &[0, 20]);
+        let grid = build_grid(&[], &[], &[0, 20], &[]);
         assert_eq!(grid.len(), 2);
         assert_eq!(grid.iter().map(|p| p.lexical).collect::<Vec<_>>(), vec![Some(0), Some(20)]);
     }
 
     #[test]
     fn all_three_axes_cross_multiply() {
-        let grid = build_grid(&[(0.55, 1.0), (0.7, 1.0)], &[0.86], &[0, 20]);
+        let grid = build_grid(&[(0.55, 1.0), (0.7, 1.0)], &[0.86], &[0, 20], &[]);
         assert_eq!(grid.len(), 4, "2 imp x 1 cos x 2 lexical = 4 points");
     }
 
     #[test]
     fn point_slug_renders_lexoff_for_zero_and_lex_n_for_nonzero() {
-        let grid = build_grid(&[], &[], &[0, 20]);
+        let grid = build_grid(&[], &[], &[0, 20], &[]);
         let slugs: Vec<Option<String>> = grid.iter().map(point_slug).collect();
         assert_eq!(slugs, vec![Some("lexoff".to_string()), Some("lex20".to_string())]);
     }
 
     #[test]
+    fn a_bm25_weight_sweep_builds_one_point_per_weight() {
+        let grid = build_grid(&[], &[], &[], &[0.1, 0.3]);
+        assert_eq!(grid.iter().map(|p| p.scoring.bm25_weight).collect::<Vec<_>>(), vec![0.1, 0.3]);
+        let slugs: Vec<Option<String>> = grid.iter().map(point_slug).collect();
+        assert_eq!(slugs, vec![Some("bm25w0.10".to_string()), Some("bm25w0.30".to_string())]);
+    }
+
+    #[test]
     fn point_slug_is_none_when_no_axis_was_swept() {
-        let grid = build_grid(&[], &[], &[]);
+        let grid = build_grid(&[], &[], &[], &[]);
         assert_eq!(point_slug(&grid[0]), None);
     }
 
     #[test]
     fn point_slug_combines_all_three_fragments_in_order() {
-        let grid = build_grid(&[(0.55, 1.0)], &[0.86], &[20]);
+        let grid = build_grid(&[(0.55, 1.0)], &[0.86], &[20], &[]);
         assert_eq!(point_slug(&grid[0]), Some("imp0.55-1.00_cos0.8600_lex20".to_string()));
     }
 

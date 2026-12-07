@@ -140,6 +140,7 @@ pub struct EvalScoringConfig {
     pub importance_clamp_lo: f64,
     pub importance_clamp_hi: f64,
     pub cosine_floor: Option<f64>,
+    pub bm25_weight: f64,
 }
 
 impl EvalScoringConfig {
@@ -152,6 +153,7 @@ impl EvalScoringConfig {
                 clamp_hi: self.importance_clamp_hi,
             },
             cosine_floor: self.cosine_floor,
+            bm25_weight: self.bm25_weight,
             ..ScoringConfig::DEFAULT
         }
     }
@@ -178,6 +180,12 @@ impl EvalScoringConfig {
         self.cosine_floor = Some(floor);
         self
     }
+
+    /// Sets the share of relevance the normalized bm25 takes, for a sweep point.
+    pub fn with_bm25_weight(mut self, weight: f64) -> Self {
+        self.bm25_weight = weight;
+        self
+    }
 }
 
 impl Default for EvalScoringConfig {
@@ -189,6 +197,7 @@ impl Default for EvalScoringConfig {
             importance_clamp_lo: imp.clamp_lo,
             importance_clamp_hi: imp.clamp_hi,
             cosine_floor: ScoringConfig::DEFAULT.cosine_floor,
+            bm25_weight: ScoringConfig::DEFAULT.bm25_weight,
         }
     }
 }
@@ -2228,6 +2237,16 @@ mod tests {
         assert_eq!(spanned.importance_clamp_lo, base.importance_clamp_lo);
         assert_eq!(spanned.importance_clamp_hi, base.importance_clamp_hi);
         assert_eq!(spanned.cosine_floor, base.cosine_floor, "must not touch the unrelated axis");
+    }
+
+    #[test]
+    fn with_bm25_weight_overrides_only_the_bm25_weight() {
+        let base = EvalScoringConfig::default();
+        let weighted = base.with_bm25_weight(0.3);
+        assert_eq!(weighted.bm25_weight, 0.3);
+        assert_eq!(weighted.cosine_floor, base.cosine_floor, "must not touch the unrelated axis");
+        assert_eq!(weighted.into_scoring_config().bm25_weight, 0.3);
+        assert_eq!(base.into_scoring_config(), ScoringConfig::DEFAULT);
     }
 
     #[test]

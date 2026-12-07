@@ -52,6 +52,10 @@ pub struct Cli {
     /// building the "empty axis leaves the value untouched" cartesian product
     /// is `main.rs`'s job, this parser only reports what was actually typed.
     pub sweep_lexical: Vec<usize>,
+    /// Each repetition of `--sweep-bm25-weight <w>`, one candidate share of
+    /// relevance for the normalized bm25, in `[0, 1]`. Empty by default, same
+    /// reasoning as `sweep_imp`.
+    pub sweep_bm25_weight: Vec<f64>,
     /// `--fts-tokenizer <name>` — swaps `memory_fts`'s tokenizer for this run
     /// only, via `EvalStore::recreate_fts_with_tokenizer`. `None` by default,
     /// same shape as `--tag`: a single optional value, not a sweep axis of
@@ -131,17 +135,19 @@ pub enum CliError {
     InvalidSweepCosFloor(String),
     #[error("invalid --sweep-lexical value '{0}', expected a non-negative integer")]
     InvalidSweepLexical(String),
-    #[error("--follow-up is mutually exclusive with the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --fts-tokenizer)")]
+    #[error("invalid --sweep-bm25-weight value '{0}', expected a number from 0 to 1")]
+    InvalidSweepBm25Weight(String),
+    #[error("--follow-up is mutually exclusive with the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --fts-tokenizer)")]
     FollowUpWithSweep,
-    #[error("--agent-view is mutually exclusive with --follow-up and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --fts-tokenizer)")]
+    #[error("--agent-view is mutually exclusive with --follow-up and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --fts-tokenizer)")]
     AgentViewWithOtherMode,
-    #[error("--docs is mutually exclusive with --audit, --follow-up, --agent-view and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --fts-tokenizer)")]
+    #[error("--docs is mutually exclusive with --audit, --follow-up, --agent-view and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --fts-tokenizer)")]
     DocsWithOtherMode,
     #[error("--root is only meaningful with --docs")]
     RootWithoutDocs,
     #[error("--no-cache is only meaningful with --docs")]
     NoCacheWithoutDocs,
-    #[error("--lexical-only is mutually exclusive with --agent-view, --follow-up, --docs and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --fts-tokenizer)")]
+    #[error("--lexical-only is mutually exclusive with --agent-view, --follow-up, --docs and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --fts-tokenizer)")]
     LexicalOnlyWithOtherMode,
     #[error("--fail-on-regression is only meaningful with --diff")]
     FailOnRegressionWithoutDiff,
@@ -181,6 +187,10 @@ OPTIONS:
                          Repeatable. Adds one candidate lexical-channel budget to the
                          sweep grid; 0 means the channel is off for that point.
                          Zero repetitions leaves the lexical channel at its default.
+    --sweep-bm25-weight <w>
+                         Repeatable. Adds one candidate weight, from 0 to 1, for the
+                         normalized bm25 in the memory score. Zero repetitions leaves
+                         the weight at its default.
     --fts-tokenizer <name>
                          Swaps memory_fts's tokenizer for this run only (allowed:
                          'unicode61 remove_diacritics 2', 'trigram'). Absent by default,
@@ -347,6 +357,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
     let mut sweep_imp: Vec<(f64, f64)> = Vec::new();
     let mut sweep_cos_floor: Vec<f64> = Vec::new();
     let mut sweep_lexical: Vec<usize> = Vec::new();
+    let mut sweep_bm25_weight: Vec<f64> = Vec::new();
     let mut fts_tokenizer: Option<String> = None;
     let mut follow_up = false;
     let mut agent_view = false;
@@ -446,6 +457,17 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
                     value.parse().map_err(|_| CliError::InvalidSweepLexical(value.clone()))?;
                 sweep_lexical.push(budget);
             }
+            "--sweep-bm25-weight" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| CliError::MissingValue("--sweep-bm25-weight".to_string()))?;
+                let weight: f64 = value
+                    .parse()
+                    .ok()
+                    .filter(|w: &f64| (0.0..=1.0).contains(w))
+                    .ok_or_else(|| CliError::InvalidSweepBm25Weight(value.clone()))?;
+                sweep_bm25_weight.push(weight);
+            }
             "--fts-tokenizer" => {
                 let value = args
                     .next()
@@ -481,6 +503,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
         && (!sweep_imp.is_empty()
             || !sweep_cos_floor.is_empty()
             || !sweep_lexical.is_empty()
+            || !sweep_bm25_weight.is_empty()
             || fts_tokenizer.is_some())
     {
         return Err(CliError::FollowUpWithSweep);
@@ -491,6 +514,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
             || !sweep_imp.is_empty()
             || !sweep_cos_floor.is_empty()
             || !sweep_lexical.is_empty()
+            || !sweep_bm25_weight.is_empty()
             || fts_tokenizer.is_some())
     {
         return Err(CliError::AgentViewWithOtherMode);
@@ -503,6 +527,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
             || !sweep_imp.is_empty()
             || !sweep_cos_floor.is_empty()
             || !sweep_lexical.is_empty()
+            || !sweep_bm25_weight.is_empty()
             || fts_tokenizer.is_some())
     {
         return Err(CliError::DocsWithOtherMode);
@@ -514,6 +539,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
             || !sweep_imp.is_empty()
             || !sweep_cos_floor.is_empty()
             || !sweep_lexical.is_empty()
+            || !sweep_bm25_weight.is_empty()
             || fts_tokenizer.is_some())
     {
         return Err(CliError::LexicalOnlyWithOtherMode);
@@ -540,6 +566,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
         sweep_imp,
         sweep_cos_floor,
         sweep_lexical,
+        sweep_bm25_weight,
         fts_tokenizer,
         follow_up,
         agent_view,
@@ -787,6 +814,7 @@ mod tests {
             &["--sweep-imp", "0.5:1.0"],
             &["--sweep-cos-floor", "0.8"],
             &["--sweep-lexical", "0"],
+            &["--sweep-bm25-weight", "0.2"],
             &["--fts-tokenizer", "trigram"],
         ] {
             let args: Vec<&str> = ["--fake", "--lexical-only"].iter().chain(other).copied().collect();
@@ -819,6 +847,32 @@ mod tests {
     #[test]
     fn sweep_imp_is_empty_by_default() {
         assert!(run_cli(&["--fake"]).sweep_imp.is_empty());
+    }
+
+    #[test]
+    fn sweep_bm25_weight_is_empty_by_default() {
+        assert!(run_cli(&["--fake"]).sweep_bm25_weight.is_empty());
+    }
+
+    #[test]
+    fn sweep_bm25_weight_is_repeatable_and_parses_each_value() {
+        let cli = run_cli(&["--fake", "--sweep-bm25-weight", "0.1", "--sweep-bm25-weight", "0.3"]);
+        assert_eq!(cli.sweep_bm25_weight, vec![0.1, 0.3]);
+    }
+
+    #[test]
+    fn sweep_bm25_weight_outside_zero_to_one_is_an_error() {
+        for value in ["abc", "-0.1", "1.5"] {
+            let err = parse(argv(&["--fake", "--sweep-bm25-weight", value])).expect_err("must error");
+            assert_eq!(err, CliError::InvalidSweepBm25Weight(value.to_string()));
+        }
+    }
+
+    #[test]
+    fn follow_up_with_sweep_bm25_weight_is_an_error() {
+        let err = parse(argv(&["--fake", "--follow-up", "--sweep-bm25-weight", "0.2"]))
+            .expect_err("--follow-up + --sweep-bm25-weight must be rejected");
+        assert_eq!(err, CliError::FollowUpWithSweep);
     }
 
     #[test]
@@ -1002,6 +1056,7 @@ mod tests {
             ["--sweep-imp", "0.55:1.0"],
             ["--sweep-cos-floor", "0.86"],
             ["--sweep-lexical", "20"],
+            ["--sweep-bm25-weight", "0.2"],
             ["--fts-tokenizer", "trigram"],
         ] {
             let err = parse(argv(&["--fake", "--agent-view", extra[0], extra[1]]))
@@ -1083,6 +1138,7 @@ mod tests {
             &["--sweep-lexical", "0"],
             &["--sweep-imp", "0.5:1.0"],
             &["--sweep-cos-floor", "0.1"],
+            &["--sweep-bm25-weight", "0.2"],
             &["--fts-tokenizer", "trigram"],
         ] {
             let mut args = vec!["--fake", "--docs"];

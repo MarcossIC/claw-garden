@@ -1963,6 +1963,7 @@ mod tests {
             importance_clamp_lo: 1.0,
             importance_clamp_hi: 10.0,
             cosine_floor: Some(0.8625),
+            bm25_weight: 0.3,
         };
         let path = write_json(&results, &out_dir, false).expect("write must succeed");
         let written = std::fs::read_to_string(&path).expect("must read back");
@@ -1975,6 +1976,7 @@ mod tests {
         assert_eq!(json["scoring_config"]["importance_clamp_lo"], 1.0);
         assert_eq!(json["scoring_config"]["importance_clamp_hi"], 10.0);
         assert_eq!(json["scoring_config"]["cosine_floor"], 0.8625);
+        assert_eq!(json["scoring_config"]["bm25_weight"], 0.3);
         std::fs::remove_dir_all(&out_dir).ok();
     }
 

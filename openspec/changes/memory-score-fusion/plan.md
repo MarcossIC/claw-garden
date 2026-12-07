@@ -71,7 +71,7 @@ Decisiones de detalle, propuestas en la exploración y tomadas así:
 - H11. Dada una búsqueda sin texto, o con el canal léxico apagado, cuando se busca con `w > 0`, entonces el orden es el de `w = 0` y cada score es `(1 − w)` veces el de `w = 0` → `search.rs::no_bm25_term_without_query_text_or_lexical_channel`.
 - H12. Dadas dos consultas sobre el mismo store, cuando se calcula el ancla, entonces es la misma, y coincide con el idf medio por apariciones calculado a mano → `bm25_anchor.rs::the_bm25_anchor_is_the_occurrence_weighted_mean_idf`.
 - H13. Dado un ancla en caché, cuando el índice crece más del 10 %, entonces la siguiente búsqueda la recalcula → `bm25_anchor.rs::the_bm25_anchor_refreshes_when_the_index_grows`.
-- H14. Dado `--sweep-bm25-weight 0.2`, cuando se parsea, entonces el punto lleva ese peso en `EvalScoringConfig` y en su slug → `rag-eval/cli.rs` y `main.rs`, `a_bm25_weight_sweep_builds_one_point_per_weight`.
+- H14. Dado `--sweep-bm25-weight 0.1 --sweep-bm25-weight 0.3`, cuando se arma la grilla, entonces cada punto lleva su peso en `EvalScoringConfig` y en su slug → `rag-eval/main.rs::a_bm25_weight_sweep_builds_one_point_per_weight`; el parseo, el rango [0, 1] y las exclusiones, en `rag-eval/cli.rs` (`sweep_bm25_weight_*` y las listas de exclusión de `--agent-view`, `--docs`, `--lexical-only` y `--follow-up`); el traslado a `ScoringConfig`, en `eval_api.rs::with_bm25_weight_overrides_only_the_bm25_weight`.
 - H15. El valor por defecto de `bm25_weight` es el `w` elegido por la Medición, o 0 si ninguno pasa → `score.rs::scoring_config_default_literals`.
 - H16. El detector de contradicciones y `search_project` quedan iguales → sus tests existentes, sin tocar.
 - No cambia nada fuera de `crates/clawg-core/src/memory/retrieval/` (`score.rs`, `search.rs`), `crates/clawg-core/src/memory/store/` (la caché del ancla), `crates/clawg-core/src/eval_api.rs`, `crates/clawg-eval/src/bin/rag-eval/`, `openspec/specs/retrieval/spec.md`, `openspec/specs/eval/spec.md` y esta carpeta.
@@ -139,6 +139,8 @@ No toca datos guardados: ni el esquema, ni los identificadores, ni el contrato d
 - 2026-12-07: el ancla vive en su propio módulo, `retrieval/bm25_anchor.rs`, y sus tests usan una conexión de SQLite con una tabla FTS5 del mismo nombre, sin abrir el store. H12 y H13 quedaron ahí, no en `search.rs`.
 - 2026-12-07: H11 decía «los scores son los de `w = 0`». Eso es falso por la fórmula: sin `bm25'` la relevancia es `(1 − w)·cos'`. El orden y el corte relativo no cambian, porque escalan todo por igual. H11 se corrigió para decir eso.
 - 2026-12-07: los tests de los pasos 3 y 4 se escribieron antes del código, pero se corrieron recién con el código puesto. Para comprobar que detectan el error, se rompió el código a propósito en una corrida y fallaron: los dos del ancla sin el piso del idf y sin el refresco, y H9 y H10 sin la asignación del `bm25'`.
+- 2026-12-07: pasos 2 a 4 en `e5b3e980`.
+- 2026-12-07: `--agent-view` excluye los barridos porque el daemon puntúa con el valor por defecto. Por eso U1, U6 y U7 a cada `w` se miden con los mismos builds del paso 7, con el valor por defecto cambiado sin commitear, y no con `--sweep-bm25-weight`.
 - 2026-12-07: `lexical_candidates` devuelve los ids y, con peso mayor que 0, el `bm25'` de cada uno ya normalizado. Con peso 0 no lee el ancla, así que la búsqueda hace el mismo trabajo que antes. Si el ancla no se puede leer, el término no suma y los candidatos llegan igual.
 
 ## Verificación
