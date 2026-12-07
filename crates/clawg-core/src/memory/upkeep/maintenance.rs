@@ -196,13 +196,15 @@ async fn merge_docs_text_index(store: &MemoryStore) {
 const PAGES_PER_CALL: i64 = 2048;
 
 /// Gives the free pages of an `auto_vacuum = INCREMENTAL` store back to the
-/// disk, a batch per call, and returns by how many pages the file shrank
-/// (a page of SQLite's own pointer map can go with them) and how long the
-/// longest batch took, in milliseconds. A store in another mode is
+/// disk, a batch per call, then folds the WAL into the file, and returns by
+/// how many pages the file shrank (a page of SQLite's own pointer map can go
+/// with them) and how long the longest batch took, in milliseconds. In WAL
+/// mode the file only shrinks at a checkpoint. A store in another mode is
 /// left to its next open, which converts it. A failure is logged and ends
 /// the pass: the pages stay free inside the file, where writes reuse them.
 async fn give_pages_back(store: &MemoryStore) -> (u64, u64) {
-    let mut returned = 0u64;
+    let size_before = store.conn.call(|c| Ok::<_, rusqlite::Error>(file_size(c))).await.ok().flatten();
+    let mut gave_back = false;
     let mut longest_ms = 0u64;
     loop {
         let started = std::time::Instant::now();
@@ -216,13 +218,17 @@ async fn give_pages_back(store: &MemoryStore) -> (u64, u64) {
                 }
                 let pages = |c: &rusqlite::Connection| c.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0));
                 let before = pages(c)?;
-                c.execute_batch(&format!("PRAGMA incremental_vacuum({PAGES_PER_CALL})"))?;
+                // Every step gives one page back and yields a row, so the
+                // statement runs until it has no more rows.
+                let mut stmt = c.prepare(&format!("PRAGMA incremental_vacuum({PAGES_PER_CALL})"))?;
+                let mut rows = stmt.query([])?;
+                while rows.next()?.is_some() {}
                 Ok(before - pages(c)?)
             })
             .await;
         match batch {
             Ok(n) if n > 0 => {
-                returned += u64::try_from(n).unwrap_or(0);
+                gave_back = true;
                 longest_ms = longest_ms.max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
             }
             Ok(_) => break,
@@ -232,7 +238,35 @@ async fn give_pages_back(store: &MemoryStore) -> (u64, u64) {
             }
         }
     }
+    if !gave_back {
+        return (0, longest_ms);
+    }
+    let after = store
+        .conn
+        .call(|c| -> rusqlite::Result<(Option<u64>, i64)> {
+            let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            if busy != 0 {
+                log::warn!("maintenance: a reader kept the WAL from being folded into memory.db; a later checkpoint shrinks the file");
+            }
+            Ok((file_size(c), c.query_row("PRAGMA page_size", [], |r| r.get(0))?))
+        })
+        .await;
+    let returned = match (size_before, after) {
+        (Some(before), Ok((Some(after), page_size))) => before.saturating_sub(after) / u64::try_from(page_size).unwrap_or(1).max(1),
+        (_, Err(e)) => {
+            log::warn!("maintenance: folding the WAL into memory.db after giving its free pages back failed: {e}");
+            0
+        }
+        _ => 0,
+    };
     (returned, longest_ms)
+}
+
+/// The size of the file behind `c`, in bytes, or `None` for a store in
+/// memory or a file that cannot be read.
+fn file_size(c: &rusqlite::Connection) -> Option<u64> {
+    let path = c.path().filter(|p| !p.is_empty())?;
+    std::fs::metadata(path).ok().map(|m| m.len())
 }
 
 /// Rows [`classify_languages`] reads and writes per transaction, so a save
@@ -889,12 +923,19 @@ mod tests {
             })
             .await
             .unwrap();
-        let pages = "SELECT page_count FROM pragma_page_count()";
-        let before = count(&store, pages).await;
+        let page_size = count(&store, "SELECT page_size FROM pragma_page_size()").await;
+        // Before the pass the file holds every page the WAL had: a closing
+        // checkpoint can then not pass for a shrink the pass left undone.
+        assert_eq!(count(&store, "PRAGMA wal_checkpoint(TRUNCATE)").await, 0);
+        let file_pages = || {
+            let len = std::fs::metadata(dir.path().join("memory.db")).unwrap().len();
+            i64::try_from(len).unwrap() / page_size
+        };
+        let before = file_pages();
 
         super::run_maintenance_once(&store).await;
 
-        let after = count(&store, pages).await;
+        let after = file_pages();
         let free = count(&store, "SELECT freelist_count FROM pragma_freelist_count()").await;
         let events = store.metrics().take_events();
         store.conn.clone().close().await.unwrap();
