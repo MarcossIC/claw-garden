@@ -2,6 +2,7 @@
 //! keeps of it in `metrics.db`, beside the memory store and never in it.
 
 pub mod event;
+pub mod health;
 pub mod histogram;
 pub mod recorder;
 pub mod report;
