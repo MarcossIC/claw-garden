@@ -175,5 +175,7 @@ Las dos copias terminaron con 62.030 memorias, 107.699 pasajes, 10.782 archivos 
 
 Lo que pasa si el primer arranque tarda más de 60 s: `clawg update` espera hasta `PREPARE_WAIT` (600 s, `crates/clawg-cli/src/update/plan.rs:184`) a un daemon que migra, así que la actualización termina. El bridge que arranca un daemon por su cuenta deja de esperarlo a los 60 s (`AUTOSTART_TIMEOUT`, `crates/clawg-cli/src/client.rs:52`): esa sesión arranca sin memoria y el daemon sigue migrando.
 
-**Pendiente:** el plan pide parar y presentar el arranque de 114 s antes de seguir.
+**El arranque con un binario optimizado.** Con el permiso de la persona, el mismo commit se compiló con `cargo build --release -p clawg-cli --features clawg-core/testing` en `target-test` (sin instalarlo, sin publicar nada y borrado después), se comprobó que lee `CLAWG_TEST_HOME` y se corrió con `--profile dev` sobre dos copias nuevas: 106 s y 112 s hasta que `/health` respondió. El tamaño de los archivos, tomado cada 4 s, muestra que la WAL crece parejo, unos 2,6 MiB/s, durante unos 95 s; después vienen el commit y la conversión, de 8 s. Optimizar el C no cambia el tiempo, así que la migración no está limitada por la CPU sino por las lecturas y escrituras de páginas. La caché de páginas es la de SQLite por defecto (2 MiB): `db.rs` no fija `cache_size`.
+
+**Pendiente:** el arranque sigue en más de 60 s también con el binario optimizado, y la persona decide cómo seguir.
 
