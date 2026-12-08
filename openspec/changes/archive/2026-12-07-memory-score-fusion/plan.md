@@ -6,7 +6,7 @@ Corre en: local · Necesita a la persona: para aprobar este plan. La copia del s
 
 En la búsqueda de memorias el canal léxico sólo propone candidatos: `LEXICAL_CANDIDATE_SQL` selecciona `memory_fts.rowid` y usa `bm25(memory_fts)` sólo para ordenar y recortar a 20 (`crates/clawg-core/src/memory/retrieval/search.rs:696-712`), y `lexical_candidates` devuelve los ids sin puntaje (`search.rs:779-806`). El puntaje de cada fila sale del coseno reescalado contra el piso de 0,79 y de un bono de 1,0 que se enciende sólo por un identificador (`crates/clawg-core/src/memory/retrieval/score.rs:246-287`, la suma en `:259`). La magnitud del BM25 nunca entra.
 
-[search-real-queries](../archive/2026-12-07-search-real-queries/plan.md) (157) midió el costo con las 343 búsquedas que los agentes hicieron con `search_memory` entre el 2026-10-25 y el 2026-12-07, sobre una copia de prod y con un juez (notas 0, 1 y 2):
+[search-real-queries](../2026-12-07-search-real-queries/plan.md) (157) midió el costo con las 343 búsquedas que los agentes hicieron con `search_memory` entre el 2026-10-25 y el 2026-12-07, sobre una copia de prod y con un juez (notas 0, 1 y 2):
 
 - Los 10 primeros del canal léxico ordenados por `bm25` traen una memoria útil (nota 2) que la búsqueda de hoy no tiene entre sus 10 en 212 consultas (61,8 %).
 - En 36 consultas la búsqueda de hoy no trae ninguna memoria útil entre los 10 primeros; ese canal encuentra una en 14.
@@ -158,6 +158,8 @@ No toca datos guardados: ni el esquema, ni los identificadores, ni el contrato d
   - H8 comparaba dos llamadas sin la fila en el mapa (`clawg review`). Ahora exige que el score con `w = 0,5` sea la mitad del de `w = 0`.
   - Menores: el nombre del test de H15; la redacción de U3 y la latencia de contexto de U7 en la Verificación; el `try_join!` que la spec citaba y ya no existe.
   - Quedan fuera, por ser anteriores al cambio: las líneas de código que citan otras secciones de la spec `retrieval` (`score.rs:28-30`, `search.rs:743` y otras), que ya estaban corridas en `22a4181a`.
+- 2026-12-07: segunda ronda sobre `c7fd336e..4d9b4570`, sólo lo que cambió: `change-reviewer` y `clawg review` (`grok-4.7-high`, sesión `2052a460`) dieron CLEAN los dos. La suite y los dos clippy pasaron antes en `4d9b4570`. Lo que quedó abierto: las líneas viejas de otras secciones de la spec `retrieval`, anteriores al cambio.
+- 2026-12-07: archivado. El enlace de la spec `retrieval` a este plan se reescribió hacia la carpeta del archivo.
 
 ## Verificación
 

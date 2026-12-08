@@ -1,0 +1,11 @@
+change: memory-score-fusion
+objective: "1"
+depends_on: []
+phase: archive  # reabierto el 2026-12-07 por search-real-queries (157); antes cerrado sin código el 2026-11-22
+artifacts:
+  exploration: done
+  plan: done  # aprobado por la persona el 2026-12-07
+  apply: done  # el término BM25 queda en el código con peso 0: ningún peso cumplió la medición
+  verify: done  # dos rondas de revisión, WARNINGS y después CLEAN en las dos; suite y dos clippy en 4d9b4570
+  archive: done  # 2026-12-07
+updated: 2026-12-07
