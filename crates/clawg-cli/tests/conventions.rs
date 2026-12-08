@@ -472,9 +472,10 @@ const MEMORY_CYCLES: [(&[&str], &str); 5] = [
          store registers its SQL functions from; the store keeps the latency of its vector search, which is measured on the store",
     ),
     (
-        &["retrieval/listing", "retrieval/pieces", "retrieval/search", "retrieval/search_log"],
-        "a hit carries the place of its piece in a save, a save is read back whole from the row of its head, and the log lines of a \
-         search count its hits",
+        &["retrieval/language", "retrieval/listing", "retrieval/pieces", "retrieval/search", "retrieval/search_log"],
+        "a hit carries the place of its piece in a save, a save is read back whole from the row of its head, the log lines of a \
+         search count its hits, and the lexical channel weighs a common term against the saves in the query's language, which \
+         are counted with the search's own scope predicates",
     ),
     (&["retrieval/prompt_builder", "retrieval/workspace"], "workspace.md is written with the prompt's indentation, and the prompt reads it"),
     (
