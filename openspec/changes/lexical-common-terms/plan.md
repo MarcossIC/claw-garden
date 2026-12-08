@@ -51,7 +51,7 @@ La lectura del df y el canal:
 - H9. Dado un término con tildes y mayúsculas en la pregunta, cuando se lee su df, entonces MUST encontrar el término que el tokenizer de `memory_fts` indexó. → `search::tests::the_df_of_an_accented_query_term_is_found`
 - H10. Dada una fila que comparte con la pregunta sólo palabras comunes y otra que comparte una rara, cuando el canal busca con el ratio puesto, entonces MUST proponer la segunda y no la primera. → `search::tests::a_row_sharing_only_common_terms_is_not_proposed`
 - H11. Dado `ratio = 1`, entonces el canal MUST NOT leer el vocabulario del índice. → `search::tests::a_ratio_of_one_never_reads_the_vocabulary`
-- H12. Si el df no se puede leer, el canal MUST buscar con la expresión de hoy. → `search::tests::an_unreadable_df_keeps_todays_expression` (la función de E/S devuelve `Result`, y el test le pasa el error a la que decide)
+- H12. Si el df no se puede leer, el canal MUST buscar con la expresión de hoy. → `search::tests::an_unreadable_df_keeps_todays_expression` (la función pura, sin df) y `search::tests::an_unreadable_vocabulary_keeps_todays_candidates` (el canal, con la lectura rota)
 
 La configuración y la evaluación:
 
@@ -120,6 +120,10 @@ Un umbral que falla se anota tal cual y no se mueve.
 - H20. Lo mismo con un nombre con punto. → `search::tests::the_pieces_of_a_dotted_name_are_never_common`
 - H21. La misma palabra fuera de un nombre MUST seguir pudiendo ser común. → `search::tests::a_word_out_of_a_name_can_still_be_common`
 
+**Añadido el 2026-12-08, en el cierre: el término BM25 no suma bajo el piso de coseno.** Con el peso encendido, una fila que el embedder pone bajo el piso (`cos' = 0`) sumaba `w × bm25'` y salía con score mayor que 0. En un store chico, donde ningún término es común, o con una consulta de sólo términos comunes, que vuelve a la expresión de siempre, una fila que comparte con la pregunta sólo `the` se mostraba en vez de decir que no hay nada relevante (`search_memory_tells_nothing_relevant_from_nothing_stored`). Elegido: el término sólo suma cuando `cos' > 0`, así reordena lo que el embedder ya encuentra relacionado y la abstención es la de antes del término. Descartado: aceptar el comportamiento y cambiar el test, porque muestra memorias que no sirven justo cuando no hay nada que mostrar; y no dar `bm25'` cuando todos los términos son comunes, porque no arregla el store chico. Lo que cuesta: una fila que sólo trae el canal léxico y queda bajo el piso ya no sube por sus palabras.
+
+- H22. Dada una fila con `cos' = 0` y `bm25' = 1`, entonces su score MUST ser 0 con cualquier peso. → `score::tests::a_row_below_the_cosine_floor_gets_no_bm25_term`
+
 ## Pasos
 
 1. Tests H1 a H8 → la función pura que elige los tokens. Commit.
@@ -179,5 +183,15 @@ Un umbral que falla se anota tal cual y no se mueve.
   - Vista del agente, golden de 46: tokens de `search_memory` −7,4 % y de `recall_context` +0,9 %; latencia p99 −8 % y −19 %; `search.found` 1 mejor y 2 peores. Ampliado: `lexical_related` todas a la vista de 0,70 a 0,93.
   - Búsquedas reales: 10 mejores y 3 peores, p = 0,092 (R1 no en esta corrida; las dos anteriores dieron 0,035 y 0,039 con 12/3 y 10/2); nDCG@10 de 0,582 a 0,670; filas y caracteres sin cambio; de 36 consultas sin nada útil en el top 10 rescata 11. Ninguna consulta queda sin nada visible, ni en la base ni con el cambio.
   - Siguen sin cumplirse U3, A3 (recall@1 de `golden-cross` y uno `es>en` en recall@1 del golden de 46) y A4; R1 queda en el borde según la corrida.
+- 2026-12-08: la persona vio la medición con el arreglo del piso, con R1 sin cumplir en esa corrida (p = 0,092), y dijo: «Si, ya con esta version podemos hacer el cierre». Los valores por defecto quedan en `bm25_weight = 0,1` y `common_term_ratio = 0,10` con esa medición. Sin cumplir en ella: U3 (`search.found` 1 mejor y 2 peores en el golden de 46), A3 (recall@1 de `golden-cross` pierde 3 casos y recall@1 del golden de 46 uno `es>en`), A4 (`--lexical-only` 10 y 14) y R1. U2 se cumple: `lexical` 30 de 30 con recall@5 y MRR en 1.
+- 2026-12-08: primera ronda de revisión sobre `f5af911c..7e1e8d60`. `change-reviewer` y `clawg review` (Cursor; `gemini-4-carbon-high` llegó al límite de uso y la corrió `grok-4.7-high`, sesión `40a82526`) dieron WARNINGS los dos, con todos los criterios cumplidos. Cada hallazgo se comprobó en el código:
+  - Los dos: el Registro no anotaba que la persona aceptara la medición final, con R1 sin cumplir. Línea de arriba.
+  - Los dos: la rama de error del canal (H12) no tenía test, sólo la función pura. Test nuevo `an_unreadable_vocabulary_keeps_todays_candidates`: una tabla temporal con el nombre del vocabulario y sin sus columnas hace fallar la lectura del df, y el canal con 0,10 propone lo mismo que con 1. Falla si la rama de error devuelve otra cosa.
+  - Los dos: el motivo del círculo en `tests/conventions.rs` mezclaba dos cuentas (las filas del idioma no se cuentan con los predicados de alcance). Reescrito: el canal usa `language::detect`, y `count_saves_in` usa los predicados de `search.rs`.
+  - Los dos: la spec `eval` citaba `search.rs:785` para `lexical_candidates`. Sin número de línea ahora.
+  - `change-reviewer`: el arreglo del piso no estaba en «Decisión» ni tenía H. Entrada nueva y H22.
+  - `change-reviewer`: `full_score_expression_in_sql_integration` reconstruía el puntaje sin la condición del piso. Ahora la repite.
+  - `change-reviewer`: el enlace de la spec `retrieval` al plan se rompe al archivar. Se reescribe al archivar.
+  - Sin cambio: `clawg review` señala que `e32b75b8` y `7e1e8d60` nombran el cambio en el mensaje. Corregirlo reescribe el historial, que no se hace sin pedido, y los commits de openspec nombran su cambio en todo el historial (por ejemplo `5858e633`). `change-reviewer` señala que entre `73e8d6bb` y `6b924132` hay commits con un test de la suite en rojo; la regla pide los tests de los archivos de cada commit, y se cumplió.
 
 ## Verificación
