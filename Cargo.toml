@@ -25,9 +25,6 @@ log = "0.4"
 dirs = "6"
 sha2 = "0.10"
 unicode-normalization = "0.1"
-# Snowball stemmers in Rust, no C build step: the Spanish and English stems of a
-# query term that the lexical channel searches as prefixes.
-rust-stemmers = "1.2"
 rand = "0.9"
 once_cell = "1"
 

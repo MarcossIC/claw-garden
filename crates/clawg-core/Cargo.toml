@@ -47,7 +47,6 @@ dirs.workspace = true
 sha2.workspace = true
 memmap2.workspace = true
 unicode-normalization.workspace = true
-rust-stemmers.workspace = true
 once_cell.workspace = true
 
 # Storage and vector search

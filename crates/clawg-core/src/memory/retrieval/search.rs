@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use rust_stemmers::{Algorithm, Stemmer};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::memory::store::error::{ClosedAs, failed_call};
@@ -16,7 +15,7 @@ use crate::memory::retrieval::score::{bm25_norm as normalize_bm25, score as comp
 use crate::memory::domain::sharing::{Reach, Reader};
 use crate::memory::domain::vector::to_unit;
 use crate::memory::retrieval::language;
-use crate::memory::store::fts_vocabulary::{document_frequencies, indexed_rows, prefix_frequencies, rows_written_in};
+use crate::memory::store::fts_vocabulary::{document_frequencies, indexed_rows, rows_written_in};
 use crate::memory::{store::error::MemoryError, store::db::MemoryStore};
 use crate::metrics::{Recorder, Unit};
 
@@ -681,153 +680,34 @@ pub(crate) fn fts_match_expression(query_text: &str, max_tokens: usize) -> Optio
 /// when many rows share it; a piece of a name written with a hyphen or a
 /// dot ([`name_pieces`]); a term in a single row, so that a small index
 /// keeps its words; and a term `df` lacks. With no `df` (it could not be
-/// read), a `ratio` of 1 or a query of only common terms, the terms are
+/// read), a `ratio` of 1 or a query of only common terms, the expression is
 /// [`fts_match_expression`]'s.
-///
-/// With stems, each term is searched by one phrase: the shortest of its
-/// stems ([`term_stems`]) that `stems` lets in and that the folded term
-/// starts with, as a prefix (`deployed` gives `"deploy"*`), or the term
-/// itself when it has none. One phrase per word keeps each word's weight in
-/// bm25 what it was: searched as the term and its stems too, a common word
-/// would add the bm25 of two or three phrases, and outweigh the identifier,
-/// the name or the date that has no stem. Two words with one stem enter
-/// once. A query of only common terms brings no stems, and with
-/// [`Stems::Off`] the expression is the one without them, byte for byte.
 pub(crate) fn lexical_match_expression(
     query_text: &str,
     df: Option<&HashMap<String, i64>>,
     rows: i64,
     ratio: f64,
-    stems: Stems<'_>,
 ) -> Option<String> {
-    let ceiling = ratio * rows as f64;
-    let terms = match rare_terms(query_text, df, ceiling, ratio) {
-        Some(rare) if rare.is_empty() => return fts_match_expression(query_text, MAX_LEXICAL_TOKENS),
-        Some(rare) => rare,
-        None => fts_tokens(query_text).take(MAX_LEXICAL_TOKENS).collect(),
+    let todays = || fts_match_expression(query_text, MAX_LEXICAL_TOKENS);
+    let Some(df) = df.filter(|_| ratio < 1.0) else {
+        return todays();
     };
-    if terms.is_empty() {
-        return None;
-    }
-    let pieces = name_pieces(query_text);
-    let mut stems_in: HashSet<String> = HashSet::new();
-    let mut parts: Vec<String> = Vec::new();
-    for term in terms {
-        let enters = |stem: &String| match stems {
-            Stems::Off => false,
-            Stems::Unchecked => true,
-            Stems::Checked(prefix_rows) => prefix_rows.get(stem).is_none_or(|&held| !is_common(held, ceiling)),
-        };
-        let candidates: Vec<String> = stems_of(term, &pieces).into_iter().filter(enters).collect();
-        match prefix_stem(term, candidates) {
-            Some(stem) => {
-                if stems_in.insert(stem.clone()) {
-                    parts.push(format!("\"{stem}\"*"));
-                }
-            }
-            None => parts.push(format!("\"{term}\"")),
-        }
-    }
-    Some(parts.join(" OR "))
-}
-
-/// The shortest of `stems` that the folded `term` starts with, which as a
-/// prefix also finds the term itself. A stem that is not a prefix of the
-/// term (English turns a final `y` into `i`) would miss the exact form.
-fn prefix_stem(term: &str, stems: Vec<String>) -> Option<String> {
-    let folded = fold_term(term);
-    stems.into_iter().filter(|stem| folded.starts_with(stem.as_str())).min_by_key(|stem| stem.chars().count())
-}
-
-/// What the stems of the query's terms may add to the lexical MATCH.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Stems<'a> {
-    /// No stem enters.
-    Off,
-    /// Every stem enters, its prefix unchecked: the common-term rule is off.
-    Unchecked,
-    /// A stem enters unless its prefix is common, by the rows each prefix
-    /// holds ([`prefix_frequencies`]) against the common-term ceiling.
-    Checked(&'a HashMap<String, i64>),
-}
-
-/// The query's terms minus the common ones, each once and at most
-/// [`MAX_LEXICAL_TOKENS`]; `None` when the rule is off, with no `df` or a
-/// `ratio` of 1.
-fn rare_terms<'q>(
-    query_text: &'q str,
-    df: Option<&HashMap<String, i64>>,
-    ceiling: f64,
-    ratio: f64,
-) -> Option<Vec<&'q str>> {
-    let df = df.filter(|_| ratio < 1.0)?;
+    let ceiling = ratio * rows as f64;
     let pieces = name_pieces(query_text);
     let mut seen: HashSet<String> = HashSet::new();
-    Some(
-        fts_tokens(query_text)
-            .filter(|token| {
-                is_identifier(token)
-                    || pieces.contains(token)
-                    || df.get(&fold_term(token)).is_none_or(|&rows_with| !is_common(rows_with, ceiling))
-            })
-            .filter(|token| seen.insert(fold_term(token)))
-            .take(MAX_LEXICAL_TOKENS)
-            .collect(),
-    )
-}
-
-/// A term, or a stem's prefix, held by more rows than `ceiling`. One held by
-/// a single row never is, so that a small index keeps its words.
-fn is_common(rows_with: i64, ceiling: f64) -> bool {
-    rows_with > 1 && rows_with as f64 > ceiling
-}
-
-/// The stems whose prefix rows [`lexical_match_expression`] needs to check:
-/// those of the query's rare terms, each once.
-pub(crate) fn stem_prefixes(query_text: &str, df: &HashMap<String, i64>, rows: i64, ratio: f64) -> Vec<String> {
-    let pieces = name_pieces(query_text);
-    let mut prefixes: Vec<String> = Vec::new();
-    for term in rare_terms(query_text, Some(df), ratio * rows as f64, ratio).unwrap_or_default() {
-        for stem in stems_of(term, &pieces) {
-            if !prefixes.contains(&stem) {
-                prefixes.push(stem);
-            }
-        }
+    let rare: Vec<&str> = fts_tokens(query_text)
+        .filter(|token| {
+            is_identifier(token)
+                || pieces.contains(token)
+                || df.get(&fold_term(token)).is_none_or(|&rows_with| rows_with <= 1 || rows_with as f64 <= ceiling)
+        })
+        .filter(|token| seen.insert(fold_term(token)))
+        .take(MAX_LEXICAL_TOKENS)
+        .collect();
+    if rare.is_empty() {
+        return todays();
     }
-    prefixes
-}
-
-/// The stems of `term`, or none for an identifier or a piece of a name:
-/// both name one thing, and a stem would search for others.
-fn stems_of(term: &str, pieces: &HashSet<&str>) -> Vec<String> {
-    if is_identifier(term) || pieces.contains(term) {
-        return Vec::new();
-    }
-    term_stems(term)
-}
-
-/// A stem shorter than this expands to too many terms to say anything.
-const MIN_STEM_CHARS: usize = 3;
-
-/// The Spanish and English Snowball stems of `term`, folded as the index
-/// stores its terms, each once and of [`MIN_STEM_CHARS`] or more. The
-/// stemmers read the word with its accents: the Spanish one removes accented
-/// suffixes (`-ió`, `-ión`), so `decidió` gives `decid` where its folded
-/// form would give `decidi`. A stem with a character a token cannot hold is
-/// left out, so that nothing it brings can be an FTS5 operator.
-fn term_stems(term: &str) -> Vec<String> {
-    let word = term.to_lowercase();
-    let mut stems: Vec<String> = Vec::new();
-    for algorithm in [Algorithm::Spanish, Algorithm::English] {
-        let stem = fold_term(&Stemmer::create(algorithm).stem(&word));
-        if stem.chars().count() >= MIN_STEM_CHARS
-            && stem.chars().all(|c| c.is_alphanumeric() || c == '_')
-            && !stems.contains(&stem)
-        {
-            stems.push(stem);
-        }
-    }
-    stems
+    Some(rare.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" OR "))
 }
 
 /// The terms of `query_text` whose document frequency
@@ -1006,14 +886,11 @@ struct LexicalCandidates {
 /// no weight costs what it did before the term existed. A `common_term_ratio`
 /// under 1 leaves the query's common terms out of the MATCH
 /// ([`lexical_match_expression`]); at 1 the index's vocabulary is never
-/// read. With `stem_terms` each term brings its stems as prefixes: under a
-/// ratio of 1 a stem whose prefix is common stays out, and none enters when
-/// the vocabulary could not be read. Never fails by contract — the return type carries
+/// read. Never fails by contract — the return type carries
 /// no `Result` — because a missing table, a MATCH the parser rejects, or a
 /// dead connection all mean "this channel contributed nothing", which is
 /// strictly weaker than what the dense channel already produced, not a
 /// reason to fail a search that would otherwise succeed.
-#[expect(clippy::too_many_arguments, reason = "the parameters have no type that groups them; adding one is a refactor of its own")]
 async fn lexical_candidates(
     store: &MemoryStore,
     query_text: &str,
@@ -1022,7 +899,6 @@ async fn lexical_candidates(
     k: usize,
     with_bm25: bool,
     common_term_ratio: f64,
-    stem_terms: bool,
 ) -> (LexicalCandidates, Duration) {
     if fts_match_expression(query_text, MAX_LEXICAL_TOKENS).is_none() {
         return (LexicalCandidates::default(), Duration::ZERO);
@@ -1042,29 +918,15 @@ async fn lexical_candidates(
                 };
                 Ok(reference_rows(in_language, indexed_rows(c)?))
             };
-            let read = |c: &rusqlite::Connection| -> rusqlite::Result<_> {
-                let rows = rows(c)?;
-                let df = document_frequencies(c, &df_terms(&query))?;
-                let prefix_rows = if stem_terms {
-                    Some(prefix_frequencies(c, &stem_prefixes(&query, &df, rows, common_term_ratio))?)
-                } else {
-                    None
-                };
-                Ok((rows, df, prefix_rows))
-            };
-            match read(c) {
-                Ok((rows, df, prefix_rows)) => {
-                    let stems = prefix_rows.as_ref().map_or(Stems::Off, Stems::Checked);
-                    lexical_match_expression(&query, Some(&df), rows, common_term_ratio, stems)
-                }
+            match rows(c).and_then(|rows| Ok((rows, document_frequencies(c, &df_terms(&query))?))) {
+                Ok((rows, df)) => lexical_match_expression(&query, Some(&df), rows, common_term_ratio),
                 Err(e) => {
-                    log::warn!("lexical_candidates: the document frequencies could not be read, every term stays and none brings its stems: {e}");
-                    lexical_match_expression(&query, None, 0, common_term_ratio, Stems::Off)
+                    log::warn!("lexical_candidates: the document frequencies could not be read, every term stays: {e}");
+                    lexical_match_expression(&query, None, 0, common_term_ratio)
                 }
             }
         } else {
-            let stems = if stem_terms { Stems::Unchecked } else { Stems::Off };
-            lexical_match_expression(&query, None, 0, common_term_ratio, stems)
+            fts_match_expression(&query, MAX_LEXICAL_TOKENS)
         };
         let mut stmt = c.prepare(LEXICAL_CANDIDATE_SQL)?;
         let rows = stmt.query_map(
@@ -1524,19 +1386,7 @@ async fn search_all_memories_inner(
     // yielded zero tokens.
     let lexical = match (scope.lexical, query_text) {
         (Some(k), Some(q)) => {
-            Some(
-                lexical_candidates(
-                    store,
-                    q,
-                    agents,
-                    projects,
-                    k,
-                    scoring.bm25_weight > 0.0,
-                    scoring.common_term_ratio,
-                    scoring.stem_terms,
-                )
-                .await,
-            )
+            Some(lexical_candidates(store, q, agents, projects, k, scoring.bm25_weight > 0.0, scoring.common_term_ratio).await)
         }
         _ => None,
     };
@@ -1670,7 +1520,7 @@ pub async fn search_all_memories(
 /// The lexical channel on its own: `agent_id`'s rowids best-first by bm25,
 /// with no vector read and nothing scored. A floor to compare the full
 /// ranking against, so it uses the same `MATCH` expression and order, with
-/// the same `common_term_ratio` and `stem_terms`.
+/// the same `common_term_ratio`.
 #[cfg(feature = "eval")]
 pub(crate) async fn lexical_channel_only(
     store: &MemoryStore,
@@ -1678,10 +1528,8 @@ pub(crate) async fn lexical_channel_only(
     agent_id: &str,
     k: usize,
     common_term_ratio: f64,
-    stem_terms: bool,
 ) -> Vec<i64> {
-    let agents = reach_bind(agent_id, &Reach::Own);
-    lexical_candidates(store, query_text, &agents, None, k, false, common_term_ratio, stem_terms).await.0.ids
+    lexical_candidates(store, query_text, &reach_bind(agent_id, &Reach::Own), None, k, false, common_term_ratio).await.0.ids
 }
 
 /// Same orchestration as [`search_all_memories`], with the scoring config
@@ -2495,7 +2343,7 @@ mod tests {
             .iter()
             .map(|h| h.id)
             .collect();
-        let lexical = lexical_candidates(&store, "grouptok", &only("agent-group"), projects_bind(Some(&["P", "Q"])).as_deref(), 20, false, 1.0, false).await.0.ids;
+        let lexical = lexical_candidates(&store, "grouptok", &only("agent-group"), projects_bind(Some(&["P", "Q"])).as_deref(), 20, false, 1.0).await.0.ids;
 
         assert_eq!(memories, HashSet::from([in_p, in_q, unscoped, preference]), "not {in_r} of R");
         assert_eq!(lexical.into_iter().collect::<HashSet<i64>>(), HashSet::from([in_p, in_q, unscoped, preference]));
@@ -3234,26 +3082,26 @@ mod tests {
     #[test]
     fn a_term_in_more_rows_than_the_ratio_is_left_out() {
         let df = df_of(&[("de", 31), ("framework", 2)]);
-        assert_eq!(lexical_match_expression("de framework", Some(&df), 100, 0.10, Stems::Off), Some("\"framework\"".to_string()));
+        assert_eq!(lexical_match_expression("de framework", Some(&df), 100, 0.10), Some("\"framework\"".to_string()));
     }
 
     #[test]
     fn a_term_at_the_ratio_stays() {
         let df = df_of(&[("de", 31), ("portal", 10)]);
-        assert_eq!(lexical_match_expression("de portal", Some(&df), 100, 0.10, Stems::Off), Some("\"portal\"".to_string()));
+        assert_eq!(lexical_match_expression("de portal", Some(&df), 100, 0.10), Some("\"portal\"".to_string()));
     }
 
     #[test]
     fn a_term_in_one_row_is_never_common() {
         let df = df_of(&[("de", 3), ("solo", 1)]);
-        assert_eq!(lexical_match_expression("de solo", Some(&df), 4, 0.10, Stems::Off), Some("\"solo\"".to_string()));
+        assert_eq!(lexical_match_expression("de solo", Some(&df), 4, 0.10), Some("\"solo\"".to_string()));
     }
 
     #[test]
     fn an_identifier_is_never_common() {
         let df = df_of(&[("de", 31), ("user_id", 90), ("getuser4821", 90)]);
         assert_eq!(
-            lexical_match_expression("de user_id getUser4821", Some(&df), 100, 0.10, Stems::Off),
+            lexical_match_expression("de user_id getUser4821", Some(&df), 100, 0.10),
             Some("\"user_id\" OR \"getUser4821\"".to_string())
         );
     }
@@ -3262,7 +3110,7 @@ mod tests {
     fn the_pieces_of_a_hyphenated_name_are_never_common() {
         let df = df_of(&[("who", 50), ("runs", 50), ("scarlet", 50), ("heron", 50), ("claw", 50), ("garden", 50)]);
         assert_eq!(
-            lexical_match_expression("who runs scarlet-heron in claw-garden", Some(&df), 100, 0.10, Stems::Off),
+            lexical_match_expression("who runs scarlet-heron in claw-garden", Some(&df), 100, 0.10),
             Some("\"scarlet\" OR \"heron\" OR \"in\" OR \"claw\" OR \"garden\"".to_string())
         );
     }
@@ -3270,26 +3118,26 @@ mod tests {
     #[test]
     fn the_pieces_of_a_dotted_name_are_never_common() {
         let df = df_of(&[("de", 50), ("main", 50), ("rs", 50)]);
-        assert_eq!(lexical_match_expression("de main.rs", Some(&df), 100, 0.10, Stems::Off), Some("\"main\" OR \"rs\"".to_string()));
+        assert_eq!(lexical_match_expression("de main.rs", Some(&df), 100, 0.10), Some("\"main\" OR \"rs\"".to_string()));
     }
 
     #[test]
     fn a_word_out_of_a_name_can_still_be_common() {
         let df = df_of(&[("garden", 50), ("raro", 1)]);
-        assert_eq!(lexical_match_expression("garden raro", Some(&df), 100, 0.10, Stems::Off), Some("\"raro\"".to_string()));
+        assert_eq!(lexical_match_expression("garden raro", Some(&df), 100, 0.10), Some("\"raro\"".to_string()));
     }
 
     #[test]
     fn a_term_the_index_lacks_stays() {
         let df = df_of(&[("de", 31)]);
-        assert_eq!(lexical_match_expression("de nuevo", Some(&df), 100, 0.10, Stems::Off), Some("\"nuevo\"".to_string()));
+        assert_eq!(lexical_match_expression("de nuevo", Some(&df), 100, 0.10), Some("\"nuevo\"".to_string()));
     }
 
     #[test]
     fn a_query_of_only_common_terms_keeps_todays_expression() {
         let df = df_of(&[("de", 31), ("el", 40)]);
         assert_eq!(
-            lexical_match_expression("de el", Some(&df), 100, 0.10, Stems::Off),
+            lexical_match_expression("de el", Some(&df), 100, 0.10),
             fts_match_expression("de el", MAX_LEXICAL_TOKENS)
         );
     }
@@ -3300,13 +3148,13 @@ mod tests {
         let pairs: Vec<(&str, i64)> = common.iter().map(|t| (t.as_str(), 50)).collect();
         let df = df_of(&pairs);
         let query = format!("{} raro", common.join(" "));
-        assert_eq!(lexical_match_expression(&query, Some(&df), 100, 0.10, Stems::Off), Some("\"raro\"".to_string()));
+        assert_eq!(lexical_match_expression(&query, Some(&df), 100, 0.10), Some("\"raro\"".to_string()));
     }
 
     #[test]
     fn at_most_sixteen_rare_terms_enter() {
         let query = (1..=20).map(|i| format!("raro{i}")).collect::<Vec<_>>().join(" ");
-        let expr = lexical_match_expression(&query, Some(&HashMap::new()), 100, 0.10, Stems::Off).unwrap();
+        let expr = lexical_match_expression(&query, Some(&HashMap::new()), 100, 0.10).unwrap();
         assert_eq!(expr, fts_match_expression(&query, MAX_LEXICAL_TOKENS).unwrap());
     }
 
@@ -3314,7 +3162,7 @@ mod tests {
     fn a_repeated_rare_term_enters_once() {
         let df = df_of(&[("de", 31)]);
         assert_eq!(
-            lexical_match_expression("raro de Raro rARO", Some(&df), 100, 0.10, Stems::Off),
+            lexical_match_expression("raro de Raro rARO", Some(&df), 100, 0.10),
             Some("\"raro\"".to_string())
         );
     }
@@ -3323,7 +3171,7 @@ mod tests {
     fn a_common_term_is_found_with_accents_and_capitals() {
         let df = df_of(&[("configuracion", 50), ("nandu", 50)]);
         assert_eq!(
-            lexical_match_expression("Configuración ÑANDÚ núcleo", Some(&df), 100, 0.10, Stems::Off),
+            lexical_match_expression("Configuración ÑANDÚ núcleo", Some(&df), 100, 0.10),
             Some("\"núcleo\"".to_string())
         );
     }
@@ -3332,136 +3180,19 @@ mod tests {
     fn a_ratio_of_one_keeps_todays_expression() {
         let df = df_of(&[("de", 99), ("framework", 2)]);
         let query = "de framework de";
-        assert_eq!(lexical_match_expression(query, Some(&df), 100, 1.0, Stems::Off), fts_match_expression(query, MAX_LEXICAL_TOKENS));
+        assert_eq!(lexical_match_expression(query, Some(&df), 100, 1.0), fts_match_expression(query, MAX_LEXICAL_TOKENS));
     }
 
     #[test]
     fn an_unreadable_df_keeps_todays_expression() {
         let query = "de framework";
-        assert_eq!(lexical_match_expression(query, None, 100, 0.10, Stems::Off), fts_match_expression(query, MAX_LEXICAL_TOKENS));
+        assert_eq!(lexical_match_expression(query, None, 100, 0.10), fts_match_expression(query, MAX_LEXICAL_TOKENS));
     }
 
     #[test]
     fn the_terms_whose_df_is_read_are_the_folded_non_identifiers_once_each() {
         assert_eq!(df_terms("Configuración de user_id DE núcleo"), vec!["configuracion", "de", "nucleo"]);
         assert_eq!(df_terms("de claw-garden y main.rs"), vec!["de", "y"]);
-    }
-
-    // ── stems ──
-
-    #[test]
-    fn without_stems_the_expression_is_todays() {
-        let df = df_of(&[("de", 31), ("el", 40), ("decisiones", 2)]);
-        let cases = [
-            ("de decisiones", Some(&df), 0.10, "\"decisiones\""),
-            ("de el", Some(&df), 0.10, "\"de\" OR \"el\""),
-            ("de decisiones", None, 0.10, "\"de\" OR \"decisiones\""),
-            ("de decisiones de", Some(&df), 1.0, "\"de\" OR \"decisiones\" OR \"de\""),
-        ];
-        for (query, df, ratio, todays) in cases {
-            assert_eq!(lexical_match_expression(query, df, 100, ratio, Stems::Off), Some(todays.to_string()), "{query} at {ratio}");
-        }
-    }
-
-    #[test]
-    fn a_rare_term_is_searched_by_its_stem_as_a_prefix() {
-        let none = HashMap::new();
-        assert_eq!(
-            lexical_match_expression("deployed", Some(&none), 100, 0.10, Stems::Checked(&none)),
-            Some("\"deploy\"*".to_string())
-        );
-    }
-
-    #[test]
-    fn a_spanish_stem_is_taken_before_folding() {
-        let none = HashMap::new();
-        assert_eq!(
-            lexical_match_expression("decidió", Some(&none), 100, 0.10, Stems::Checked(&none)),
-            Some("\"decid\"*".to_string())
-        );
-    }
-
-    #[test]
-    fn two_inflections_of_one_word_enter_once() {
-        let none = HashMap::new();
-        assert_eq!(
-            lexical_match_expression("decisión decisiones", Some(&none), 100, 0.10, Stems::Checked(&none)),
-            Some("\"decision\"*".to_string())
-        );
-    }
-
-    #[test]
-    fn a_common_shortest_stem_gives_way_to_a_longer_one() {
-        let none = HashMap::new();
-        let prefixes = df_of(&[("pas", 50), ("paso", 5)]);
-        assert_eq!(term_stems("pasos"), vec!["pas", "paso"]);
-        assert_eq!(
-            lexical_match_expression("pasos", Some(&none), 100, 0.10, Stems::Checked(&prefixes)),
-            Some("\"paso\"*".to_string())
-        );
-    }
-
-    #[test]
-    fn a_stem_that_is_no_prefix_of_the_term_is_not_chosen() {
-        assert_eq!(prefix_stem("Studies", vec!["studi".into(), "stud".into(), "estud".into()]), Some("stud".to_string()));
-        assert_eq!(prefix_stem("happy", vec!["happi".into()]), None);
-    }
-
-    #[test]
-    fn a_stem_shared_by_both_languages_enters_once() {
-        let none = HashMap::new();
-        let expr = lexical_match_expression("deployed", Some(&none), 100, 0.10, Stems::Checked(&none)).unwrap();
-        assert_eq!(expr.matches("\"deploy\"*").count(), 1, "{expr}");
-    }
-
-    #[test]
-    fn an_identifier_brings_no_stem() {
-        let none = HashMap::new();
-        assert_eq!(
-            lexical_match_expression("deployed_items getDeployed", Some(&none), 100, 0.10, Stems::Checked(&none)),
-            Some("\"deployed_items\" OR \"getDeployed\"".to_string())
-        );
-    }
-
-    #[test]
-    fn a_name_piece_brings_no_stem() {
-        let none = HashMap::new();
-        assert_eq!(
-            lexical_match_expression("deployed-items", Some(&none), 100, 0.10, Stems::Checked(&none)),
-            Some("\"deployed\" OR \"items\"".to_string())
-        );
-    }
-
-    #[test]
-    fn a_stem_under_three_characters_stays_out() {
-        let none = HashMap::new();
-        assert_eq!(lexical_match_expression("is", Some(&none), 100, 0.10, Stems::Checked(&none)), Some("\"is\"".to_string()));
-    }
-
-    #[test]
-    fn a_common_stem_prefix_stays_out_and_its_term_stays() {
-        let df = df_of(&[("deployed", 2)]);
-        let prefixes = df_of(&[("deploy", 11)]);
-        assert_eq!(
-            lexical_match_expression("deployed", Some(&df), 100, 0.10, Stems::Checked(&prefixes)),
-            Some("\"deployed\"".to_string())
-        );
-    }
-
-    #[test]
-    fn a_query_of_only_common_terms_brings_no_stems() {
-        let df = df_of(&[("deployed", 50), ("deployment", 50)]);
-        let none = HashMap::new();
-        assert_eq!(
-            lexical_match_expression("deployed deployment", Some(&df), 100, 0.10, Stems::Checked(&none)),
-            fts_match_expression("deployed deployment", MAX_LEXICAL_TOKENS)
-        );
-    }
-
-    #[test]
-    fn the_stems_whose_prefix_is_read_are_those_of_the_rare_terms() {
-        let df = df_of(&[("deployment", 50)]);
-        assert_eq!(stem_prefixes("deployed deployment getDeployed claw-garden", &df, 100, 0.10), vec!["deploy"]);
     }
 
     // `LEXICAL_SCORE_SQL_PREFIX` claims ?1-?3, so the generated list must
@@ -3508,7 +3239,7 @@ mod tests {
         let count = MAX_LEXICAL_CANDIDATES + 88;
         insert_rows_at_increasing_distance(&store, agent, "ceiling_shared_token row", count).await;
 
-        let ids = lexical_candidates(&store, "ceiling_shared_token", &only(agent), None, usize::MAX, false, 1.0, false).await.0.ids;
+        let ids = lexical_candidates(&store, "ceiling_shared_token", &only(agent), None, usize::MAX, false, 1.0).await.0.ids;
         assert_eq!(
             ids.len(),
             MAX_LEXICAL_CANDIDATES,
@@ -3568,7 +3299,7 @@ mod tests {
             );
         }
 
-        let ids = lexical_candidates(&store, "shared_tok", &only("agent-a"), None, 20, false, 1.0, false).await.0.ids;
+        let ids = lexical_candidates(&store, "shared_tok", &only("agent-a"), None, 20, false, 1.0).await.0.ids;
 
         assert_eq!(
             ids.len(),
@@ -3608,7 +3339,7 @@ mod tests {
             &store, agent, "unique_tok", "chat_message", 3, 5.0, "active", emb.clone(),
         ).await;
 
-        let ids = lexical_candidates(&store, "unique_tok", &only(agent), None, 20, false, 1.0, false).await.0.ids;
+        let ids = lexical_candidates(&store, "unique_tok", &only(agent), None, 20, false, 1.0).await.0.ids;
 
         assert!(
             ids.contains(&best_id),
@@ -3638,7 +3369,7 @@ mod tests {
         )
         .await;
 
-        let ids = lexical_candidates(&store, "revtok", &only(agent), None, 2, false, 1.0, false).await.0.ids;
+        let ids = lexical_candidates(&store, "revtok", &only(agent), None, 2, false, 1.0).await.0.ids;
 
         assert_eq!(ids, vec![current]);
     }
@@ -3685,7 +3416,7 @@ mod tests {
             emb,
         ).await;
 
-        let ids = lexical_candidates(&store, "configuracion", &only("agent-accent"), None, 20, false, 1.0, false).await.0.ids;
+        let ids = lexical_candidates(&store, "configuracion", &only("agent-accent"), None, 20, false, 1.0).await.0.ids;
 
         assert!(
             ids.contains(&id),
@@ -3702,7 +3433,7 @@ mod tests {
             &store, "agent-pref-lex", Some("P2"), "user_preference", "pref_tok content", emb,
         ).await;
 
-        let ids = lexical_candidates(&store, "pref_tok", &only("agent-pref-lex"), Some(bound("P1").as_str()), 20, false, 1.0, false).await.0.ids;
+        let ids = lexical_candidates(&store, "pref_tok", &only("agent-pref-lex"), Some(bound("P1").as_str()), 20, false, 1.0).await.0.ids;
 
         assert!(
             ids.contains(&id),
@@ -3716,7 +3447,7 @@ mod tests {
         let store = MemoryStore::new_for_test().await.unwrap();
         store.conn.call(|c| c.execute("DROP TABLE memory_fts", [])).await.unwrap();
 
-        let ids = lexical_candidates(&store, "anything", &only("agent-x"), None, 20, false, 1.0, false).await.0.ids;
+        let ids = lexical_candidates(&store, "anything", &only("agent-x"), None, 20, false, 1.0).await.0.ids;
 
         assert!(
             ids.is_empty(),
@@ -4332,7 +4063,7 @@ mod tests {
 
         // Asserted, not assumed: if the token ever stopped matching both rows
         // the test below would still pass while measuring nothing.
-        let proposed = lexical_candidates(&store, "dedupattr_tok", &only(agent), None, 20, false, 1.0, false).await.0.ids;
+        let proposed = lexical_candidates(&store, "dedupattr_tok", &only(agent), None, 20, false, 1.0).await.0.ids;
         assert_eq!(
             proposed.len(),
             2,
@@ -4632,7 +4363,7 @@ mod tests {
         )
         .await;
 
-        let ids_before = lexical_candidates(&store, "unique_trigger_removal_token", &only(agent), None, 20, false, 1.0, false).await.0.ids;
+        let ids_before = lexical_candidates(&store, "unique_trigger_removal_token", &only(agent), None, 20, false, 1.0).await.0.ids;
         assert_eq!(ids_before.len(), 1, "test setup: the row must be lexically reachable before deletion");
         let id = ids_before[0];
 
@@ -4693,7 +4424,7 @@ mod tests {
             .await
             .unwrap();
 
-        let ids = lexical_candidates(&store, "survivor_token", &only(agent), None, 20, false, 1.0, false).await.0.ids;
+        let ids = lexical_candidates(&store, "survivor_token", &only(agent), None, 20, false, 1.0).await.0.ids;
         assert!(
             ids.contains(&survivor),
             "the index must remain intact for an unrelated row after a soft-then-hard delete sequence"
@@ -5753,8 +5484,8 @@ mod tests {
                 .await;
         }
 
-        let (with, _) = lexical_candidates(&store, "bmtok", &only(agent), None, 20, true, 1.0, false).await;
-        let (without, _) = lexical_candidates(&store, "bmtok", &only(agent), None, 20, false, 1.0, false).await;
+        let (with, _) = lexical_candidates(&store, "bmtok", &only(agent), None, 20, true, 1.0).await;
+        let (without, _) = lexical_candidates(&store, "bmtok", &only(agent), None, 20, false, 1.0).await;
 
         assert_eq!(with.ids.len(), 3);
         assert_eq!(with.ids, without.ids, "the bm25 never changes which rows come or in what order");
@@ -5836,8 +5567,8 @@ mod tests {
         let agent = "agent-common-terms";
         let (common, rare) = seed_common_and_rare(&store, agent).await;
 
-        let (all_terms, _) = lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 1.0, false).await;
-        let (rare_terms, _) = lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 0.10, false).await;
+        let (all_terms, _) = lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 1.0).await;
+        let (rare_terms, _) = lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 0.10).await;
 
         assert_eq!(all_terms.ids.len(), common.len() + 1, "with every term each row is proposed");
         assert_eq!(rare_terms.ids, vec![rare]);
@@ -5878,7 +5609,7 @@ mod tests {
 
         // `se` is in 3 of 40 rows, under a tenth of the index, but in 3 of
         // the 3 Spanish ones.
-        let (ids, _) = lexical_candidates(&store, "¿Qué se rompió en raroword?", &only(agent), None, 20, false, 0.10, false).await;
+        let (ids, _) = lexical_candidates(&store, "¿Qué se rompió en raroword?", &only(agent), None, 20, false, 0.10).await;
 
         assert_eq!(ids.ids, vec![raro]);
     }
@@ -5916,8 +5647,8 @@ mod tests {
         // ... IF NOT EXISTS` keeps it, and reading a term's `doc` fails.
         store.conn.call(|c| c.execute_batch("CREATE TEMP TABLE memory_fts_terms (unrelated)")).await.unwrap();
 
-        let (every_term, _) = lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 1.0, false).await;
-        let (unreadable, _) = lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 0.10, false).await;
+        let (every_term, _) = lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 1.0).await;
+        let (unreadable, _) = lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 0.10).await;
 
         assert_eq!(unreadable.ids.len(), 12);
         assert_eq!(unreadable.ids, every_term.ids);
@@ -5936,89 +5667,10 @@ mod tests {
             })
         };
 
-        lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 1.0, false).await;
+        lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 1.0).await;
         assert_eq!(vocabulary_open().await.unwrap(), 0);
-        lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 0.10, false).await;
+        lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 0.10).await;
         assert_eq!(vocabulary_open().await.unwrap(), 1);
-    }
-
-    // ── stems in the channel ──
-
-    /// A row with `decisión`, one with `decisiones` and twenty that hold
-    /// neither: the prefix `decision`, in 2 of 22 rows, stays under a ratio
-    /// of 0.10, and FTS5's idf of each form stays above its floor.
-    async fn seed_inflections(store: &MemoryStore, agent: &str) -> (i64, i64) {
-        let emb = unit_basis_embedding();
-        let inflected = insert_memory_row(store, agent, "la decisión de hoy", "semantic_fact", 3, 5.0, "active", emb.clone()).await;
-        let exact = insert_memory_row(store, agent, "las decisiones de hoy", "semantic_fact", 3, 5.0, "active", emb.clone()).await;
-        for i in 0..20 {
-            insert_memory_row(store, agent, &format!("nada sobre el tema {i}"), "semantic_fact", 3, 5.0, "active", emb.clone()).await;
-        }
-        (inflected, exact)
-    }
-
-    #[tokio::test]
-    async fn a_row_with_another_inflection_is_proposed_with_stems() {
-        let store = MemoryStore::new_for_test().await.unwrap();
-        let agent = "agent-stems-inflection";
-        let emb = unit_basis_embedding();
-        let row = insert_memory_row(&store, agent, "la decisión del equipo", "semantic_fact", 3, 5.0, "active", emb.clone()).await;
-        for filler in ["otra cosa", "nada que ver"] {
-            insert_memory_row(&store, agent, filler, "semantic_fact", 3, 5.0, "active", emb.clone()).await;
-        }
-
-        let (with_stems, _) = lexical_candidates(&store, "decisiones", &only(agent), None, 20, false, 0.10, true).await;
-        let (without_stems, _) = lexical_candidates(&store, "decisiones", &only(agent), None, 20, false, 0.10, false).await;
-
-        assert_eq!(with_stems.ids, vec![row]);
-        assert!(without_stems.ids.is_empty(), "{:?}", without_stems.ids);
-    }
-
-    #[tokio::test]
-    async fn the_exact_form_and_an_inflection_are_both_proposed() {
-        let store = MemoryStore::new_for_test().await.unwrap();
-        let agent = "agent-stems-exact";
-        let (inflected, exact) = seed_inflections(&store, agent).await;
-
-        let (ids, _) = lexical_candidates(&store, "decisiones", &only(agent), None, 20, false, 0.10, true).await;
-
-        assert_eq!(sorted(ids.ids), sorted(vec![exact, inflected]));
-    }
-
-    fn sorted(mut ids: Vec<i64>) -> Vec<i64> {
-        ids.sort_unstable();
-        ids
-    }
-
-    #[tokio::test]
-    async fn stems_without_a_common_ratio_never_read_the_vocabulary() {
-        let store = MemoryStore::new_for_test().await.unwrap();
-        let agent = "agent-stems-unread";
-        let (inflected, exact) = seed_inflections(&store, agent).await;
-
-        let (ids, _) = lexical_candidates(&store, "decisiones", &only(agent), None, 20, false, 1.0, true).await;
-        let vocabulary_open = store
-            .conn
-            .call(|c| -> Result<i64, rusqlite::Error> {
-                c.query_row("SELECT count(*) FROM sqlite_temp_master WHERE name = 'memory_fts_terms'", [], |r| r.get(0))
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(sorted(ids.ids), sorted(vec![exact, inflected]));
-        assert_eq!(vocabulary_open, 0);
-    }
-
-    #[tokio::test]
-    async fn an_unreadable_vocabulary_brings_no_stems() {
-        let store = MemoryStore::new_for_test().await.unwrap();
-        let agent = "agent-stems-unreadable";
-        let (_, exact) = seed_inflections(&store, agent).await;
-        store.conn.call(|c| c.execute_batch("CREATE TEMP TABLE memory_fts_terms (unrelated)")).await.unwrap();
-
-        let (ids, _) = lexical_candidates(&store, "decisiones", &only(agent), None, 20, false, 0.10, true).await;
-
-        assert_eq!(ids.ids, vec![exact]);
     }
 
     #[tokio::test]

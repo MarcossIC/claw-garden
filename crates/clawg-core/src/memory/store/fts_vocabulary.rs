@@ -35,25 +35,6 @@ pub(crate) fn document_frequencies(c: &rusqlite::Connection, terms: &[String]) -
     Ok(df)
 }
 
-/// How many indexed rows hold a term that starts with each of `prefixes`,
-/// given as the index stores them: the sum of those terms' rows, so a row
-/// holding two of them counts twice. An upper bound, which can only call a
-/// prefix common too early. A prefix no term starts with is absent.
-pub(crate) fn prefix_frequencies(c: &rusqlite::Connection, prefixes: &[String]) -> rusqlite::Result<HashMap<String, i64>> {
-    open_vocabulary(c)?;
-    let mut stmt =
-        c.prepare_cached("SELECT coalesce(sum(doc), 0) FROM temp.memory_fts_terms WHERE term >= ?1 AND term < ?2")?;
-    let mut rows = HashMap::new();
-    for prefix in prefixes {
-        let past_the_prefix = format!("{prefix}{}", char::MAX);
-        let held: i64 = stmt.query_row([prefix, &past_the_prefix], |r| r.get(0))?;
-        if held > 0 {
-            rows.insert(prefix.clone(), held);
-        }
-    }
-    Ok(rows)
-}
-
 fn none_when_absent<T>(e: rusqlite::Error) -> rusqlite::Result<Option<T>> {
     match e {
         rusqlite::Error::QueryReturnedNoRows => Ok(None),
@@ -81,13 +62,6 @@ mod tests {
         let df = document_frequencies(&c, &["alpha".into(), "beta".into(), "omega".into()]).unwrap();
         assert_eq!(df, HashMap::from([("alpha".to_string(), 2), ("beta".to_string(), 1)]));
         assert_eq!(indexed_rows(&c).unwrap(), 3);
-    }
-
-    #[test]
-    fn the_rows_of_a_prefix_add_up_its_terms() {
-        let c = index(&["deploy deployed", "deployment", "deplete", "other"]);
-        let rows = prefix_frequencies(&c, &["deploy".into(), "zzz".into()]).unwrap();
-        assert_eq!(rows, HashMap::from([("deploy".to_string(), 3)]));
     }
 
     #[test]

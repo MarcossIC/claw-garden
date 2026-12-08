@@ -142,7 +142,6 @@ pub struct EvalScoringConfig {
     pub cosine_floor: Option<f64>,
     pub bm25_weight: f64,
     pub common_term_ratio: f64,
-    pub stem_terms: bool,
 }
 
 impl EvalScoringConfig {
@@ -157,7 +156,6 @@ impl EvalScoringConfig {
             cosine_floor: self.cosine_floor,
             bm25_weight: self.bm25_weight,
             common_term_ratio: self.common_term_ratio,
-            stem_terms: self.stem_terms,
             ..ScoringConfig::DEFAULT
         }
     }
@@ -197,13 +195,6 @@ impl EvalScoringConfig {
         self.common_term_ratio = ratio;
         self
     }
-
-    /// Sets whether each rare query term also brings its stems to the
-    /// lexical channel, for a sweep point.
-    pub fn with_stem_terms(mut self, stem_terms: bool) -> Self {
-        self.stem_terms = stem_terms;
-        self
-    }
 }
 
 impl Default for EvalScoringConfig {
@@ -217,7 +208,6 @@ impl Default for EvalScoringConfig {
             cosine_floor: ScoringConfig::DEFAULT.cosine_floor,
             bm25_weight: ScoringConfig::DEFAULT.bm25_weight,
             common_term_ratio: ScoringConfig::DEFAULT.common_term_ratio,
-            stem_terms: ScoringConfig::DEFAULT.stem_terms,
         }
     }
 }
@@ -491,17 +481,9 @@ impl EvalStore {
 
     /// Row ids for `query_text` ranked by the lexical channel alone (bm25 over
     /// `memory_fts`), never consulting a vector, with the query's common terms
-    /// left out past `common_term_ratio` and, with `stem_terms`, each rare
-    /// term's stems searched as prefixes. Empty when no row matches.
-    pub async fn lexical_search(
-        &self,
-        query_text: &str,
-        agent_id: &str,
-        k: usize,
-        common_term_ratio: f64,
-        stem_terms: bool,
-    ) -> Vec<i64> {
-        lexical_channel_only(&self.0, query_text, agent_id, k, common_term_ratio, stem_terms).await
+    /// left out past `common_term_ratio`. Empty when no row matches.
+    pub async fn lexical_search(&self, query_text: &str, agent_id: &str, k: usize, common_term_ratio: f64) -> Vec<i64> {
+        lexical_channel_only(&self.0, query_text, agent_id, k, common_term_ratio).await
     }
 
     /// Drops and recreates `memory_fts` with a different tokenizer. Eval-only
@@ -2278,15 +2260,6 @@ mod tests {
     }
 
     #[test]
-    fn with_stem_terms_overrides_only_stem_terms() {
-        let base = EvalScoringConfig::default();
-        let stemmed = base.with_stem_terms(true);
-        assert!(stemmed.stem_terms);
-        assert_eq!(EvalScoringConfig { stem_terms: base.stem_terms, ..stemmed }, base);
-        assert!(stemmed.into_scoring_config().stem_terms);
-    }
-
-    #[test]
     fn with_bm25_weight_overrides_only_the_bm25_weight() {
         let base = EvalScoringConfig::default();
         let weighted = base.with_bm25_weight(0.3);
@@ -3712,25 +3685,11 @@ second
         let word = store.insert("a", "the ferry schedule for zanzibar", "chat_message", 3.0, far, 0).await.unwrap();
         let near = store.insert("a", "the ferry schedule for the island", "chat_message", 3.0, query.clone(), 0).await.unwrap();
 
-        assert_eq!(store.lexical_search("zanzibar", "a", 10, 1.0, false).await, vec![word]);
-        let both = store.lexical_search("ferry schedule", "a", 10, 1.0, false).await;
+        assert_eq!(store.lexical_search("zanzibar", "a", 10, 1.0).await, vec![word]);
+        let both = store.lexical_search("ferry schedule", "a", 10, 1.0).await;
         assert_eq!(both.len(), 2, "{both:?}");
         assert!(both.contains(&near));
-        assert!(store.lexical_search("zanzibar", "someone-else", 10, 1.0, false).await.is_empty());
-        store.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn lexical_search_brings_another_inflection_with_stem_terms() {
-        let dir = crate::test_dir::test_dir();
-        let store = EvalStore::open(dir.path()).await.expect("open must succeed");
-        let mut v = vec![0.0_f32; 384];
-        v[0] = 1.0;
-        let row = store.insert("a", "the deployment of the ferry", "chat_message", 3.0, v.clone(), 0).await.unwrap();
-        store.insert("a", "nothing about it", "chat_message", 3.0, v, 0).await.unwrap();
-
-        assert!(store.lexical_search("deployed", "a", 10, 1.0, false).await.is_empty());
-        assert_eq!(store.lexical_search("deployed", "a", 10, 1.0, true).await, vec![row]);
+        assert!(store.lexical_search("zanzibar", "someone-else", 10, 1.0).await.is_empty());
         store.close().await.unwrap();
     }
 }

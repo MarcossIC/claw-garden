@@ -120,11 +120,6 @@ pub(crate) struct ScoringConfig {
     /// term. It decides which rows the lexical channel brings, and so which
     /// rows earn a bm25.
     pub common_term_ratio: f64,
-    /// Whether each rare term of the query also brings its Spanish and
-    /// English stems to the lexical channel, searched as prefixes (see
-    /// `lexical_match_expression`), so that a row with another inflection
-    /// of the word is proposed too.
-    pub stem_terms: bool,
 }
 
 impl ScoringConfig {
@@ -203,7 +198,6 @@ impl ScoringConfig {
         // lexical channel keeps it from lifting rows that only share grammar.
         bm25_weight: 0.1,
         common_term_ratio: 0.1,
-        stem_terms: false,
     };
 }
 
