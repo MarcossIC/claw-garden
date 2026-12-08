@@ -112,5 +112,9 @@ Un umbral que falla se anota tal cual y no se mueve.
 
 - 2026-12-08: reabierto desde el archivo para medirlo sobre 0.109.0, con el peso BM25 y los términos comunes encendidos.
 - 2026-12-08: plan aprobado por la persona, que pidió implementar los pasos de código sin lanzar todavía las revisiones ni las mediciones.
+- 2026-12-08, paso 1: una raíz igual al término plegado también entra como prefijo (`"deploy" OR "deploy"*`), como en la simulación de 157: es lo que hace que «deploy» encuentre «deployment». El plan no lo decía; H2 sólo prueba el caso de una raíz distinta.
+- 2026-12-08, paso 1: sólo se leen las filas del prefijo de las raíces de los términos raros (`stem_prefixes`, con su test `the_stems_whose_prefix_is_read_are_those_of_the_rare_terms`, que el plan no nombraba): leer las de todos los términos haría un recorrido de `fts5vocab` por cada palabra funcional.
+- 2026-12-08, paso 1: `lexical_candidates` pasa a 8 parámetros con `#[expect(clippy::too_many_arguments)]`, como `score_lexical_candidates`. Los tests de H1 a H14 se escribieron antes que el código, pero no compilaban sin la firma nueva, así que se vieron fallar como error de compilación y no uno por uno. El de H12 falló una vez por el corpus de prueba: con 10 filas el prefijo `decision` (2 filas) ya era común a 0,10; ahora siembra 22.
+- 2026-12-08, paso 1: el traslado de la carpeta desde el archivo deja rotos los enlaces a `archive/2026-11-22-lexical-stemming/` en `openspec/ideas.md`, `openspec/changes/archive/README.md` y tres documentos archivados; se corrigen al archivar, cuando la carpeta tenga su ruta final.
 
 ## Verificación

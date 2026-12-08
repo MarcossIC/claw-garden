@@ -12,6 +12,7 @@ Fuente de verdad del comportamiento actual de la recuperación: el corte relativ
 - [memory-rank-fusion](../../changes/archive/2026-10-17-memory-rank-fusion/proposal.md), archivado el 2026-10-17 (sólo "Definiciones", "Corte relativo en `POST /v1/search`" y "Cliente HTTP y herramienta `search_memory`").
 - [memory-score-fusion](../../changes/archive/2026-12-07-memory-score-fusion/plan.md) (sólo "El BM25 del canal léxico entra al score", las definiciones de peso BM25, BM25 normalizado y ancla BM25, y el cambio en «Fila de score 0»).
 - [lexical-common-terms](../../changes/archive/2026-12-08-lexical-common-terms/plan.md), archivado el 2026-12-08 (sólo "El canal léxico de memorias deja fuera los términos comunes", la definición de término común, el valor por defecto del peso BM25 y que el término no sume bajo el piso de coseno).
+- [lexical-stemming](../../changes/lexical-stemming/plan.md), en curso (sólo "El canal léxico de memorias suma las raíces de cada término").
 - [context-budget](../../changes/archive/2026-10-17-context-budget/proposal.md), archivado el 2026-10-17 (desde "El prompt cumple el presupuesto" hasta "Un workspace más grande que el presupuesto se entrega y se dice", hoy «SC5. Lo que escribió la persona no se corta», y lo que esos apartados cambian en "Definiciones", "`recall_context` deja afuera los ceros", los conflictos, "Medición del contexto" e "Invariantes").
 - [memory-protocol](../../changes/archive/2026-10-17-memory-protocol/proposal.md), archivado el 2026-10-17 (sólo el texto en inglés de "Una NOTE por bloque de conflictos" y de la línea de omitidos en "Orden y tope de los conflictos").
 - [conflict-candidates](../../changes/archive/2026-10-18-conflict-candidates/proposal.md), archivado el 2026-10-18 (sólo el texto de "Una NOTE por bloque de conflictos" y qué es un "Par de conflicto").
@@ -274,6 +275,27 @@ Con un umbral `r` menor que 1, `lexical_candidates` (`search.rs`) MUST buscar co
 - THEN el canal busca con los 16 primeros, como con `r = 1`
 
 **Tests:** `a_term_in_more_rows_than_the_ratio_is_left_out`, `a_term_at_the_ratio_stays`, `a_term_in_one_row_is_never_common`, `an_identifier_is_never_common`, `a_term_the_index_lacks_stays`, `an_unreadable_vocabulary_keeps_todays_candidates`, `a_query_of_only_common_terms_keeps_todays_expression`, `a_rare_term_past_the_sixteenth_token_enters`, `at_most_sixteen_rare_terms_enter`, `a_repeated_rare_term_enters_once`, `a_common_term_is_found_with_accents_and_capitals`, `a_ratio_of_one_keeps_todays_expression`, `an_unreadable_df_keeps_todays_expression`, `the_terms_whose_df_is_read_are_the_folded_non_identifiers_once_each`, `a_row_sharing_only_common_terms_is_not_proposed`, `the_df_of_an_accented_query_term_is_found`, `a_ratio_of_one_never_reads_the_vocabulary`, `a_term_is_measured_against_the_rows_in_the_query_language`, `without_a_query_language_a_term_is_measured_against_every_row`, `without_rows_in_the_query_language_a_term_is_measured_against_every_row` y `a_word_common_only_in_the_query_language_proposes_nothing`, `the_pieces_of_a_hyphenated_name_are_never_common`, `the_pieces_of_a_dotted_name_are_never_common` y `a_word_out_of_a_name_can_still_be_common` en `search.rs`; `the_rows_holding_each_term_are_counted_once_per_row`, `the_rows_in_a_language_leave_out_the_deleted_ones` y `the_index_stores_an_accented_capitalized_word_folded` en `fts_vocabulary.rs`; el literal, en `scoring_config_default_pins_the_shipped_ranking_literals`.
+
+## El canal léxico de memorias suma las raíces de cada término
+
+Con `ScoringConfig.stem_terms` (`score.rs`), cada término por el que busca `lexical_candidates` MUST llevar detrás sus raíces de Snowball en español y en inglés (`rust-stemmers`), cada una buscada como prefijo y una sola vez en la expresión: `"deployed" OR "deploy"*` (`lexical_match_expression`, `term_stems`). La raíz MUST salir de la palabra en minúsculas y con sus tildes, y plegarse después como pliega el índice: el stemmer español quita sufijos con tilde, y «decidió» da `decid`, no `decidi`. El término exacto se queda, así que una fila con la forma exacta casa con las dos frases y suma más bm25 que una con sólo otra inflexión. MUST NOT llevar raíz un identificador ni una pieza de un nombre con guiones o puntos, y MUST NOT entrar una raíz de menos de 3 caracteres. Con un umbral `r` menor que 1, MUST NOT entrar una raíz cuyo prefijo es común: sus filas son la suma de las filas de los términos del índice que empiezan con él (`prefix_frequencies`, `fts_vocabulary.rs`), una cota superior que sólo puede sacar de más, contra el mismo `r × N` que un término. Con `r = 1` las raíces entran sin comprobar su prefijo y la búsqueda MUST NOT leer el vocabulario. Una consulta de sólo términos comunes y una búsqueda cuyo vocabulario no se pudo leer MUST buscar sin raíces. Sin `stem_terms` la expresión MUST ser la de antes, byte a byte. El valor por defecto es apagado. La búsqueda de docs, los matches de identificador y el buscador del visor no cambian.
+
+#### Escenario: otra inflexión
+- GIVEN `stem_terms`, `r = 0,10` y una fila con `decisión`
+- WHEN la consulta es `decisiones`
+- THEN el canal propone la fila, y sin `stem_terms` no la propone
+
+#### Escenario: la forma exacta primero
+- GIVEN `stem_terms`, una fila con `decisiones` y otra del mismo largo con `decisión`
+- WHEN la consulta es `decisiones`
+- THEN el canal propone las dos, la de `decisiones` primero
+
+#### Escenario: un prefijo común
+- GIVEN `r = 0,10` y el prefijo `deploy` en 11 de 100 filas
+- WHEN la consulta es `deployed`, un término raro
+- THEN el canal busca por `"deployed"`, sin la raíz
+
+**Tests:** `without_stems_the_expression_is_todays`, `a_rare_term_brings_its_stem_as_a_prefix`, `a_spanish_stem_is_taken_before_folding`, `a_stem_shared_by_both_languages_enters_once`, `an_identifier_brings_no_stem`, `a_name_piece_brings_no_stem`, `a_stem_under_three_characters_stays_out`, `a_common_stem_prefix_stays_out_and_its_term_stays`, `a_query_of_only_common_terms_brings_no_stems`, `the_stems_whose_prefix_is_read_are_those_of_the_rare_terms`, `a_row_with_another_inflection_is_proposed_with_stems`, `the_exact_form_outranks_an_inflection`, `stems_without_a_common_ratio_never_read_the_vocabulary` y `an_unreadable_vocabulary_brings_no_stems` en `search.rs`; `the_rows_of_a_prefix_add_up_its_terms` en `fts_vocabulary.rs`.
 
 ## El piso de coseno
 
