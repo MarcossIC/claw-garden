@@ -1965,6 +1965,7 @@ mod tests {
             cosine_floor: Some(0.8625),
             bm25_weight: 0.3,
             common_term_ratio: 0.1,
+            stem_terms: true,
         };
         let path = write_json(&results, &out_dir, false).expect("write must succeed");
         let written = std::fs::read_to_string(&path).expect("must read back");
@@ -1979,6 +1980,7 @@ mod tests {
         assert_eq!(json["scoring_config"]["cosine_floor"], 0.8625);
         assert_eq!(json["scoring_config"]["bm25_weight"], 0.3);
         assert_eq!(json["scoring_config"]["common_term_ratio"], 0.1);
+        assert_eq!(json["scoring_config"]["stem_terms"], true);
         std::fs::remove_dir_all(&out_dir).ok();
     }
 

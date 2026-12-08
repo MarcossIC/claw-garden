@@ -62,6 +62,11 @@ pub struct Cli {
     /// `sweep_imp`. The one sweep `--lexical-only` takes: it changes the
     /// channel that arm measures.
     pub sweep_common_ratio: Vec<f64>,
+    /// Each repetition of `--sweep-stem-terms <on|off>`, whether each rare
+    /// query term also brings its stems to the lexical channel. Empty by
+    /// default, same reasoning as `sweep_imp`. Taken by `--lexical-only`, like
+    /// `sweep_common_ratio`: it changes the channel that arm measures.
+    pub sweep_stem_terms: Vec<bool>,
     /// `--fts-tokenizer <name>` — swaps `memory_fts`'s tokenizer for this run
     /// only, via `EvalStore::recreate_fts_with_tokenizer`. `None` by default,
     /// same shape as `--tag`: a single optional value, not a sweep axis of
@@ -145,17 +150,19 @@ pub enum CliError {
     InvalidSweepBm25Weight(String),
     #[error("invalid --sweep-common-ratio value '{0}', expected a number above 0 and at most 1")]
     InvalidSweepCommonRatio(String),
-    #[error("--follow-up is mutually exclusive with the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --fts-tokenizer)")]
+    #[error("invalid --sweep-stem-terms value '{0}', expected 'on' or 'off'")]
+    InvalidSweepStemTerms(String),
+    #[error("--follow-up is mutually exclusive with the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --sweep-stem-terms, --fts-tokenizer)")]
     FollowUpWithSweep,
-    #[error("--agent-view is mutually exclusive with --follow-up and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --fts-tokenizer)")]
+    #[error("--agent-view is mutually exclusive with --follow-up and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --sweep-stem-terms, --fts-tokenizer)")]
     AgentViewWithOtherMode,
-    #[error("--docs is mutually exclusive with --audit, --follow-up, --agent-view and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --fts-tokenizer)")]
+    #[error("--docs is mutually exclusive with --audit, --follow-up, --agent-view and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --sweep-stem-terms, --fts-tokenizer)")]
     DocsWithOtherMode,
     #[error("--root is only meaningful with --docs")]
     RootWithoutDocs,
     #[error("--no-cache is only meaningful with --docs")]
     NoCacheWithoutDocs,
-    #[error("--lexical-only is mutually exclusive with --agent-view, --follow-up, --docs and the sweep flags but --sweep-common-ratio (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --fts-tokenizer)")]
+    #[error("--lexical-only is mutually exclusive with --agent-view, --follow-up, --docs and the sweep flags but --sweep-common-ratio and --sweep-stem-terms (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --fts-tokenizer)")]
     LexicalOnlyWithOtherMode,
     #[error("--fail-on-regression is only meaningful with --diff")]
     FailOnRegressionWithoutDiff,
@@ -204,6 +211,11 @@ OPTIONS:
                          and at most 1, past which a query term no longer proposes
                          lexical candidates; 1 keeps every term. Zero repetitions
                          leaves the share at its default. Also taken by --lexical-only.
+    --sweep-stem-terms <on|off>
+                         Repeatable. Adds one point where each rare query term also
+                         brings its Spanish and English stems to the lexical channel,
+                         searched as prefixes (on), or does not (off). Zero repetitions
+                         leaves it at its default. Also taken by --lexical-only.
     --fts-tokenizer <name>
                          Swaps memory_fts's tokenizer for this run only (allowed:
                          'unicode61 remove_diacritics 2', 'trigram'). Absent by default,
@@ -372,6 +384,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
     let mut sweep_lexical: Vec<usize> = Vec::new();
     let mut sweep_bm25_weight: Vec<f64> = Vec::new();
     let mut sweep_common_ratio: Vec<f64> = Vec::new();
+    let mut sweep_stem_terms: Vec<bool> = Vec::new();
     let mut fts_tokenizer: Option<String> = None;
     let mut follow_up = false;
     let mut agent_view = false;
@@ -493,6 +506,17 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
                     .ok_or_else(|| CliError::InvalidSweepCommonRatio(value.clone()))?;
                 sweep_common_ratio.push(ratio);
             }
+            "--sweep-stem-terms" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| CliError::MissingValue("--sweep-stem-terms".to_string()))?;
+                let stem_terms = match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(CliError::InvalidSweepStemTerms(value)),
+                };
+                sweep_stem_terms.push(stem_terms);
+            }
             "--fts-tokenizer" => {
                 let value = args
                     .next()
@@ -530,6 +554,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
             || !sweep_lexical.is_empty()
             || !sweep_bm25_weight.is_empty()
             || !sweep_common_ratio.is_empty()
+            || !sweep_stem_terms.is_empty()
             || fts_tokenizer.is_some())
     {
         return Err(CliError::FollowUpWithSweep);
@@ -542,6 +567,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
             || !sweep_lexical.is_empty()
             || !sweep_bm25_weight.is_empty()
             || !sweep_common_ratio.is_empty()
+            || !sweep_stem_terms.is_empty()
             || fts_tokenizer.is_some())
     {
         return Err(CliError::AgentViewWithOtherMode);
@@ -556,6 +582,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
             || !sweep_lexical.is_empty()
             || !sweep_bm25_weight.is_empty()
             || !sweep_common_ratio.is_empty()
+            || !sweep_stem_terms.is_empty()
             || fts_tokenizer.is_some())
     {
         return Err(CliError::DocsWithOtherMode);
@@ -596,6 +623,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
         sweep_lexical,
         sweep_bm25_weight,
         sweep_common_ratio,
+        sweep_stem_terms,
         fts_tokenizer,
         follow_up,
         agent_view,
@@ -914,6 +942,44 @@ mod tests {
         let cli = run_cli(&["--fake", "--lexical-only", "--sweep-common-ratio", "0.1"]);
         assert!(cli.lexical_only);
         assert_eq!(cli.sweep_common_ratio, vec![0.1]);
+    }
+
+    #[test]
+    fn sweep_stem_terms_is_empty_by_default() {
+        assert!(run_cli(&["--fake"]).sweep_stem_terms.is_empty());
+    }
+
+    #[test]
+    fn sweep_stem_terms_is_repeatable_and_parses_on_and_off() {
+        let cli = run_cli(&["--fake", "--sweep-stem-terms", "on", "--sweep-stem-terms", "off"]);
+        assert_eq!(cli.sweep_stem_terms, vec![true, false]);
+    }
+
+    #[test]
+    fn sweep_stem_terms_other_than_on_or_off_is_an_error() {
+        for value in ["yes", "1", "ON", ""] {
+            let err = parse(argv(&["--fake", "--sweep-stem-terms", value])).expect_err("must error");
+            assert_eq!(err, CliError::InvalidSweepStemTerms(value.to_string()));
+        }
+    }
+
+    #[test]
+    fn sweep_stem_terms_conflicts_with_follow_up_agent_view_and_docs() {
+        for (mode, expected) in [
+            ("--follow-up", CliError::FollowUpWithSweep),
+            ("--agent-view", CliError::AgentViewWithOtherMode),
+            ("--docs", CliError::DocsWithOtherMode),
+        ] {
+            let err = parse(argv(&["--fake", mode, "--sweep-stem-terms", "on"])).expect_err("must conflict");
+            assert_eq!(err, expected, "{mode}");
+        }
+    }
+
+    #[test]
+    fn lexical_only_takes_the_stem_terms_sweep() {
+        let cli = run_cli(&["--fake", "--lexical-only", "--sweep-common-ratio", "0.1", "--sweep-stem-terms", "on"]);
+        assert!(cli.lexical_only);
+        assert_eq!(cli.sweep_stem_terms, vec![true]);
     }
 
     #[test]

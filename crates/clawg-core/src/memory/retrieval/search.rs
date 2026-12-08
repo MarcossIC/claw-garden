@@ -1656,7 +1656,7 @@ pub async fn search_all_memories(
 /// The lexical channel on its own: `agent_id`'s rowids best-first by bm25,
 /// with no vector read and nothing scored. A floor to compare the full
 /// ranking against, so it uses the same `MATCH` expression and order, with
-/// the same `common_term_ratio`.
+/// the same `common_term_ratio` and `stem_terms`.
 #[cfg(feature = "eval")]
 pub(crate) async fn lexical_channel_only(
     store: &MemoryStore,
@@ -1664,8 +1664,10 @@ pub(crate) async fn lexical_channel_only(
     agent_id: &str,
     k: usize,
     common_term_ratio: f64,
+    stem_terms: bool,
 ) -> Vec<i64> {
-    lexical_candidates(store, query_text, &reach_bind(agent_id, &Reach::Own), None, k, false, common_term_ratio, false).await.0.ids
+    let agents = reach_bind(agent_id, &Reach::Own);
+    lexical_candidates(store, query_text, &agents, None, k, false, common_term_ratio, stem_terms).await.0.ids
 }
 
 /// Same orchestration as [`search_all_memories`], with the scoring config
