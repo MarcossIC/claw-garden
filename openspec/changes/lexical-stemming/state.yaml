@@ -1,0 +1,11 @@
+change: lexical-stemming
+objective: "1"
+depends_on: []
+phase: apply  # reabierto el 2026-12-08 para medirlo sobre 0.109.0; antes cerrado sin código el 2026-11-22
+artifacts:
+  exploration: done
+  plan: done
+  apply: pending
+  verify: pending
+  archive: pending
+updated: 2026-12-08

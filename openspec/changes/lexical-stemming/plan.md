@@ -1,0 +1,116 @@
+# lexical-stemming — Plan
+
+Corre en: local · Necesita a la persona: para aprobar el plan y para el juez de las búsquedas reales
+
+## Problema
+
+El canal léxico de memorias busca formas exactas. `lexical_match_expression` (`crates/clawg-core/src/memory/retrieval/search.rs:685-711`) arma un OR de los términos raros de la consulta, cada uno entre comillas, sin raíz ni prefijo; los tokens salen de `fts_tokens` (`:762-766`) y se pliegan como el tokenizer `unicode61 remove_diacritics 2` en `fold_term` (`:755-757`). Una consulta con «decidió» no trae una fila con «decidido», ni «deployed» una con «deployment».
+
+Desde 0.109.0 ese canal pesa en el puntaje: el `bm25` de cada candidato entra con `bm25_weight = 0,1` (`score.rs:199`) cuando el coseno re-escalado es mayor que 0, y los términos comunes quedan fuera con `common_term_ratio = 0,1` (`score.rs:200`). La exploración pedía justo esto antes de medir 139: con el canal sin peso, un mejor recall léxico se mediría como cero (`exploration.md`, «Orden con memory-score-fusion»).
+
+search-real-queries (157) ya simuló la idea sobre las 343 búsquedas reales: las raíces de español y de inglés de los 16 primeros tokens, buscadas como prefijo (`bm25_raiz`, `docs/eval/real-queries/arms.py:80-86`), traen una memoria útil que ni la búsqueda de entonces ni el canal de entonces traían en 88 consultas (25,7 %). Es una cota superior: dice que hay algo que ganar, no que el cambio lo gane sin romper otra cosa.
+
+## Objetivo y fuera de alcance
+
+Sirve al objetivo 1: encontrar mejor lo guardado. A cada término raro de la consulta se le suman sus raíces en español y en inglés, buscadas como prefijo, sin tocar el índice. Es el enfoque C de la exploración, el único que se puede medir y descartar sin migración: si no mejora, se revierte con el código.
+
+Fuera de alcance:
+- Una columna de raíces en `memory_fts` o un tokenizer propio (enfoques A y B): piden migración. Se abren sólo si C mide bien y deja algo claro sin cubrir.
+- La búsqueda de docs (`search_project`): usa `fts_match_expression` (`project_docs/mod.rs`) y sigue igual.
+- `identifier_matches` y el bono de identificador, y el buscador del visor (`viewer_match_expression`, `search.rs:773`).
+- Elegir el stemmer por el idioma de la consulta: se aplican los dos a cada término, como en la simulación. Si la medición muestra falsos amigos entre idiomas, es la primera variante a probar.
+- Cambiar `bm25_weight` o `common_term_ratio`.
+
+## Hecho
+
+La expresión, en una función pura:
+
+- H1. Con `stem_terms` apagado, la expresión MUST ser la de hoy, byte a byte, en las tres ramas (términos raros, todos comunes, df ilegible). → `search::tests::without_stems_the_expression_is_todays`
+- H2. Dado un término raro con una raíz distinta de él y de 3 caracteres o más, la expresión MUST llevar el término exacto y la raíz como prefijo (`"deployed" OR "deploy"*`). → `search::tests::a_rare_term_brings_its_stem_as_a_prefix`
+- H3. La raíz española MUST salir de la palabra con sus tildes y plegarse después: «decidió» da `"decid"*`, no `"decidi"*`. → `search::tests::a_spanish_stem_is_taken_before_folding`
+- H4. Dadas una raíz española y una inglesa iguales, MUST entrar una vez. → `search::tests::a_stem_shared_by_both_languages_enters_once`
+- H5. Un identificador (`is_identifier`, `search.rs:982`) MUST NOT llevar raíz. → `search::tests::an_identifier_brings_no_stem`
+- H6. Una pieza de un nombre con guion o punto (`name_pieces`, `search.rs:734`) MUST NOT llevar raíz. → `search::tests::a_name_piece_brings_no_stem`
+- H7. Una raíz de menos de 3 caracteres MUST NOT entrar. → `search::tests::a_stem_under_three_characters_stays_out`
+- H8. Una raíz cuyo prefijo está en más filas que el umbral de términos comunes MUST quedar fuera, y su término exacto MUST quedar. → `search::tests::a_common_stem_prefix_stays_out_and_its_term_stays`
+- H9. Con una consulta de sólo términos comunes, la expresión MUST ser la de hoy, sin raíces. → `search::tests::a_query_of_only_common_terms_brings_no_stems`
+
+El vocabulario y el canal:
+
+- H10. Las filas de un prefijo MUST salir de `fts5vocab` como la suma de las filas de cada término que empieza con él (una cota superior: una fila con dos formas cuenta dos veces). → `fts_vocabulary::tests::the_rows_of_a_prefix_add_up_its_terms`
+- H11. Dada una fila con «decisión» y la consulta «decisiones», con `stem_terms` el canal MUST proponerla, y sin él MUST NOT. → `search::tests::a_row_with_another_inflection_is_proposed_with_stems`
+- H12. Dadas una fila con la forma exacta y otra sólo con una inflexión, con `stem_terms` la exacta MUST ir primero por bm25. → `search::tests::the_exact_form_outranks_an_inflection`
+- H13. Con `common_term_ratio = 1` y `stem_terms`, el canal MUST NOT leer el vocabulario, y las raíces entran sin comprobar su prefijo. → `search::tests::stems_without_a_common_ratio_never_read_the_vocabulary`
+- H14. Si el vocabulario no se puede leer, el canal MUST buscar con la expresión de hoy, sin raíces. → `search::tests::an_unreadable_vocabulary_brings_no_stems`
+
+La configuración y la evaluación:
+
+- H15. `ScoringConfig::DEFAULT.stem_terms` MUST valer lo que decida la medición, y queda fijado. → `score::tests::scoring_config_default_pins_the_shipped_ranking_literals`
+- H16. `rag-eval --sweep-stem-terms` MUST aceptar `on` y `off`, repetidos, cruzarse con los otros ejes y valer con `--lexical-only`. → tests de `cli.rs` y `build_grid` en `main.rs`
+
+Lo que no cambia:
+- `search_project`, `identifier_matches` y el visor: sus tests pasan sin tocarlos.
+- Nada fuera de `search.rs`, `score.rs`, `store/fts_vocabulary.rs`, `eval_api.rs`, `rag-eval`, los `Cargo.toml` y `Cargo.lock`, y las specs `retrieval` y `eval`.
+- No se afloja ni se borra ningún test existente.
+
+## Medición
+
+Con el modelo real, el build de debug de `target-test`, `CARGO_BUILD_JOBS=4` y una corrida por vez. La base es 0.109.0 con sus valores por defecto (`common_term_ratio = 0,1`, `bm25_weight = 0,1`) y `stem_terms` apagado; la variante, lo mismo con `stem_terms` encendido. Base y variante se corren en el mismo momento: el decaimiento lee el reloj.
+
+**Sintéticos.** Golden de 46, golden ampliado y `golden-cross.json`, en corrida normal y en `--agent-view`.
+
+| # | Métrica | Umbral |
+|---|---|---|
+| S1 | Golden de 46, `--diff` de recall@5 y de `search.found` | más casos mejores o iguales que peores, a lo sumo 2 peores, y `--fail-on-regression` sale con 0 |
+| S2 | Ampliado: R@5 de cada subconjunto | no baja en ninguno |
+| S3 | Filas de par de idioma de `--diff`, golden de 46 y `golden-cross` | recall@5 y recall@10 no pierden ningún caso (recall@1 se informa: 0.109.0 ya pierde ahí) |
+| S4 | `--lexical-only --diff` en el ampliado | al menos 6 mejores y a lo sumo 1 peor |
+| S5 | `lexical` del ampliado y `lexical_related` de `--agent-view` | `lexical` 30/30 con R@5 ≥ 0,90 y MRR ≥ 0,80; `lexical_related` todas a la vista no baja de la base |
+| S6 | Tokens medios de `search_memory` y de `recall_context`, golden de 46 | a lo sumo +5 % |
+| S7 | Latencia p99 de `--agent-view`, golden de 46 | a lo sumo +20 % |
+
+**Búsquedas reales**, con la tubería de 157, 136 y 137 (`docs/eval/real-queries/`, fuera de git): una copia nueva del snapshot `pre-migration` de prod en un home temporal por corrida, el daemon de `target-test`, `--profile dev` y `--port 0`. Prod no se abre. El juez (Sonnet, `judge.md`, a ciegas) califica sólo los pares que todavía no tienen nota.
+
+| # | Métrica | Umbral |
+|---|---|---|
+| R1 | Consultas cuyo resultado visible tiene una memoria con nota 2 | al menos 6 netas más mejores que peores, p < 0,05 |
+| R2 | nDCG@10 medio | no baja |
+| R3 | Filas y caracteres visibles por consulta | a lo sumo +10 % |
+
+**Regla de decisión:**
+1. Si se cumplen S1 a S7 y R1 a R3: `stem_terms` queda encendido por defecto.
+2. Si no: se descarta. Con los números a la vista, la persona elige entre revertir los commits del cambio o dejarlo apagado con su barrido, para medirlo combinado con un cambio futuro.
+
+Un umbral que falla se anota tal cual y no se mueve.
+
+## Decisión
+
+**Raíces por prefijo en la consulta, sin tocar el índice (C).** Es lo que la simulación de 157 midió y lo único que se vuelve atrás sin migración. Lo que cuesta: una raíz no siempre es prefijo de todas sus formas (irregulares), y el prefijo junta palabras que no son de la familia. Las alternativas A (columna de raíces) y B (tokenizer propio) quedan para después, sólo si C mide bien.
+
+**El término exacto se queda y la raíz se suma.** Una fila con la forma exacta casa con las dos frases del OR y suma más bm25 que una con sólo una inflexión (H12): la forma exacta sigue mandando, que es la objeción de V8 a reemplazar el tokenizer. La simulación buscaba sólo la raíz; la alternativa se descarta porque iguala la forma exacta con cualquier palabra del prefijo.
+
+**Las dos raíces, en cada término, sobre la palabra con tildes.** Snowball español quita sufijos con tilde (`-ión`, `-ió`); plegar antes deja «decidió» en `decidi` en vez de `decid` (comprobado con `snowballstemmer`). La simulación plegaba antes: aquí se corrige. Elegir el stemmer por idioma queda fuera (arriba).
+
+**Una raíz común no entra.** Es la regla de 137 aplicada al prefijo: sus filas son la suma de las filas de los términos que empiezan con él, contra el mismo umbral y las mismas filas de referencia. La suma sobrecuenta, así que la regla deja fuera algo de más, nunca de menos. Sin esta regla, `memori*` o `proyect*` volverían a traer filas que sólo comparten una palabra frecuente, que es lo que 137 sacó. Lo que cuesta: una consulta por raíz a `fts5vocab`, con rango sobre `term`.
+
+**Raíces de 3 caracteres o más**, como la simulación. Una de 2 expande a miles de términos y la regla de arriba la sacaría igual.
+
+**El interruptor vive en `ScoringConfig`, como el umbral y el peso**, así se barre con `rag-eval` sin un build por valor. Apagado, nada cambia byte a byte (H1).
+
+**El stemmer: `rust-stemmers` 1.2.0** (MIT/BSD-3, Snowball en Rust, sin código C; lo usa tantivy). La alternativa `stemmer` 0.3.2 enlaza el Snowball de C y agrega un paso de compilación; escribir un recortador de sufijos propio no tiene medición detrás. Es una dependencia nueva: si el cambio se descarta, se va con el revert.
+
+## Pasos
+
+1. Tests H1 a H14 → `rust-stemmers` en `clawg-core`, la expresión con raíces en `lexical_match_expression`, las filas de un prefijo en `fts_vocabulary.rs` y `stem_terms` en `ScoringConfig`, apagado. La spec `retrieval` cambia en el mismo commit. Va en un commit, como los pasos 1 y 2 de 137: la función sin el canal da `dead_code`. Antes de compilar, `cargo clean --target-dir target-test` (cambia `Cargo.lock`).
+2. Test H16 → `EvalScoringConfig.stem_terms`, `lexical_search` con el interruptor y `--sweep-stem-terms` en `rag-eval`, con el molde de `--sweep-common-ratio`. La spec `eval` cambia en el mismo commit. Commit.
+3. Medir base y variante en los sintéticos. Sin commit: va a `Registro`.
+4. Búsquedas reales y juez. La variante es un build de `target-test` con `stem_terms` encendido sin commitear, que se restaura al terminar. Sin commit: va a `Registro`.
+5. Según la regla de decisión: fijar el valor por defecto (test H15, commit), o descartarlo como elija la persona.
+6. Cierre: la suite y los dos clippy. Revisión con `clawg review` y `change-reviewer` en paralelo. Verificación, archivo y versión.
+
+## Registro
+
+- 2026-12-08: reabierto desde el archivo para medirlo sobre 0.109.0, con el peso BM25 y los términos comunes encendidos.
+- 2026-12-08: plan aprobado por la persona, que pidió implementar los pasos de código sin lanzar todavía las revisiones ni las mediciones.
+
+## Verificación
