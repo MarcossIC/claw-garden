@@ -474,8 +474,8 @@ const MEMORY_CYCLES: [(&[&str], &str); 5] = [
     (
         &["retrieval/language", "retrieval/listing", "retrieval/pieces", "retrieval/search", "retrieval/search_log"],
         "a hit carries the place of its piece in a save, a save is read back whole from the row of its head, the log lines of a \
-         search count its hits, and the lexical channel weighs a common term against the saves in the query's language, which \
-         are counted with the search's own scope predicates",
+         search count its hits, the lexical channel detects the query's language to weigh its common terms, and the count of \
+         saves in a language reads the search's scope predicates",
     ),
     (&["retrieval/prompt_builder", "retrieval/workspace"], "workspace.md is written with the prompt's indentation, and the prompt reads it"),
     (

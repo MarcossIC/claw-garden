@@ -529,7 +529,8 @@ mod tests {
             Some(floor) => rescale_cosine(cosine_raw, floor),
             None => cosine_raw,
         };
-        let cosine = (1.0 - cfg.bm25_weight) * cosine + cfg.bm25_weight * raw.bm25_norm;
+        let cosine =
+            if cosine > 0.0 { (1.0 - cfg.bm25_weight) * cosine + cfg.bm25_weight * raw.bm25_norm } else { cosine };
         let tier_floor = cfg.tier_floors.tier2; // raw.tier == 2
         let lambda = lambda_for(&cfg, &raw.memory_type);
         let age_days = age_secs_from(now, raw.last_accessed_at) as f64 / 86_400.0;

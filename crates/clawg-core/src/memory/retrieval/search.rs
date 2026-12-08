@@ -5639,6 +5639,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreadable_vocabulary_keeps_todays_candidates() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-common-unreadable";
+        seed_common_and_rare(&store, agent).await;
+        // A table of the vocabulary's name without its columns: the `CREATE
+        // ... IF NOT EXISTS` keeps it, and reading a term's `doc` fails.
+        store.conn.call(|c| c.execute_batch("CREATE TEMP TABLE memory_fts_terms (unrelated)")).await.unwrap();
+
+        let (every_term, _) = lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 1.0).await;
+        let (unreadable, _) = lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 0.10).await;
+
+        assert_eq!(unreadable.ids.len(), 12);
+        assert_eq!(unreadable.ids, every_term.ids);
+    }
+
+    #[tokio::test]
     async fn a_ratio_of_one_never_reads_the_vocabulary() {
         let store = MemoryStore::new_for_test().await.unwrap();
         let agent = "agent-common-unread";
