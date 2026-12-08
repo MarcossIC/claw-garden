@@ -206,7 +206,7 @@ Un grupo son dos o más proyectos que una búsqueda lee a la vez; el puente lo a
 
 ## El score de un match suma el bono
 
-Para un hit marcado como match de identificador (`RawHit.lexical_match`, `score.rs:30`), `score()` (`score.rs:264`) MUST valer `(cos' + lexical_bonus) × max(piso_tier, decaimiento) × importancia × estado`, donde `cos'` es el coseno ya re-escalado contra el piso (la suma en `score.rs:277`). Para un hit sin match, MUST valer lo mismo que sin el bono.
+Para un hit marcado como match de identificador (`RawHit.lexical_match`), `score()` (`crates/clawg-core/src/memory/retrieval/score.rs`) MUST valer `(r + lexical_bonus) × max(piso_tier, decaimiento) × importancia × estado`, donde `r = (1 − w) × cos' + w × bm25'` es la relevancia de [«El BM25 del canal léxico entra al score»](#el-bm25-del-canal-léxico-entra-al-score) y `cos'` el coseno ya re-escalado contra el piso; con `w = 0`, `r` es `cos'`. Para un hit sin match, MUST valer lo mismo que sin el bono.
 
 #### Escenario: el bono se suma después del piso
 - GIVEN un hit match con coseno bajo el piso (cos' = 0), tier 1, edad 0, importancia 1 y estado `active`
@@ -235,10 +235,10 @@ Para un hit marcado como match de identificador (`RawHit.lexical_match`, `score.
 - THEN conserva su distancia real y su score suma su `bm25'`
 
 #### Escenario: sin texto o sin canal léxico
-- GIVEN `w > 0` y una búsqueda sin texto de consulta, o con el canal léxico apagado
+- GIVEN `0 < w < 1` y una búsqueda sin texto de consulta, o con el canal léxico apagado (con `w = 1` todo hit sin bono vale 0 y el orden queda en el desempate)
 - THEN el orden es el de `w = 0` y cada score es `(1 − w)` veces el de `w = 0`
 
-**Tests:** `the_bm25_term_raises_the_score`, `a_zero_bm25_weight_scores_exactly_as_before`, `relevance_without_an_identifier_stays_within_one`, `bm25_norm_is_half_when_the_best_match_is_typical`, `bm25_norm_is_capped_at_one` y `bm25_norm_is_zero_without_an_anchor` en `score.rs`; `the_bm25_anchor_is_the_occurrence_weighted_mean_idf`, `the_bm25_anchor_refreshes_when_the_index_grows` y `an_empty_index_has_no_anchor` en `bm25_anchor.rs`; `lexical_candidates_carry_their_bm25_in_bm25_order`, `a_dense_only_row_has_no_bm25_term`, `a_lexical_only_row_keeps_its_cosine_and_adds_its_bm25`, `knn_one_orders_its_window_with_the_bm25_term` y `no_bm25_term_without_query_text_or_lexical_channel` en `search.rs`; el literal, en `scoring_config_default_pins_the_shipped_ranking_literals`.
+**Tests:** `the_bm25_term_raises_the_score`, `a_zero_bm25_weight_scores_exactly_as_before`, `relevance_without_an_identifier_stays_within_one`, `bm25_norm_is_half_when_the_best_match_is_typical`, `bm25_norm_is_capped_at_one` y `bm25_norm_is_zero_without_an_anchor` en `score.rs`; `the_bm25_anchor_is_the_occurrence_weighted_mean_idf`, `the_bm25_anchor_refreshes_when_the_index_grows` y `an_empty_index_has_no_anchor` en `bm25_anchor.rs`; `lexical_candidates_carry_their_bm25_in_bm25_order`, `a_dense_only_row_has_no_bm25_term`, `a_lexical_only_row_keeps_its_cosine_and_adds_its_bm25`, `knn_one_orders_its_window_with_the_bm25_term`, `no_bm25_term_without_query_text_or_lexical_channel`, `clones_share_one_bm25_anchor` y `a_zero_bm25_weight_never_reads_the_anchor` en `search.rs`; el literal, en `scoring_config_default_pins_the_shipped_ranking_literals`.
 
 ## El piso de coseno
 
@@ -252,7 +252,7 @@ El valor está atado a la distribución de cosenos del embedder: al pooling mean
 
 ## La búsqueda premia el identificador exacto
 
-Con el canal léxico encendido y texto de consulta, `search_all_memories` MUST marcar como match de identificador cada fila que lo sea, venga del canal denso (`knn_one`, `search.rs:490`) o del léxico (`score_lexical_candidates`, `search.rs:1095`), y MUST sumar los matches a los candidatos léxicos aunque estén fuera del top denso o pasado el token 16. Los matches se calculan antes del `try_join!` de los canales (`search.rs:1229`).
+Con el canal léxico encendido y texto de consulta, `search_all_memories` MUST marcar como match de identificador cada fila que lo sea, venga del canal denso (`knn_one`, `search.rs:490`) o del léxico (`score_lexical_candidates`, `search.rs:1095`), y MUST sumar los matches a los candidatos léxicos aunque estén fuera del top denso o pasado el token 16. Los matches de identificador y los candidatos léxicos se calculan antes del KNN, uno detrás de otro en la conexión (`search_all_memories_inner`).
 
 #### Escenario: el identificador le gana a los hermanos
 - GIVEN 8 filas: 7 hermanos de coseno alto con `resolveLedger4812`, `resolveLedger4821`… y una fila de coseno más bajo que menciona `resolveLedger4182`

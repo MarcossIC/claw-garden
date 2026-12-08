@@ -44,6 +44,14 @@ impl Bm25Anchor {
     }
 }
 
+impl Bm25Anchor {
+    /// Whether any search has read the anchor of this store yet.
+    #[cfg(test)]
+    pub(crate) fn was_read(&self) -> bool {
+        self.cached.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+}
+
 fn moved(read_at: i64, now: i64) -> bool {
     (now - read_at).abs() as f64 > REFRESH_RATIO * read_at as f64
 }

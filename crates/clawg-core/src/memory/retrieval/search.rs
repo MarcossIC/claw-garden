@@ -5231,9 +5231,14 @@ mod tests {
             "bmtok",
             "bmtok bmtok with a few more words",
             "bmtok among a much longer row of words that dilutes how much the one match counts here",
-            "a row without the token",
         ] {
             insert_memory_row(&store, agent, content, "semantic_fact", 3, 5.0, "active", emb.clone()).await;
+        }
+        // Rows without the token keep it rare: in most rows its idf would
+        // floor at 1e-6 and every candidate would normalize alike.
+        for i in 0..12 {
+            insert_memory_row(&store, agent, &format!("a row without the token {i}"), "semantic_fact", 3, 5.0, "active", emb.clone())
+                .await;
         }
 
         let (with, _) = lexical_candidates(&store, "bmtok", &only(agent), None, 20, true).await;
@@ -5245,6 +5250,7 @@ mod tests {
         let norms: Vec<f64> = with.ids.iter().map(|id| with.bm25_norm[id]).collect();
         assert!(norms[0] > 0.0 && norms[0] <= 1.0, "{norms:?}");
         assert!(norms.windows(2).all(|w| w[0] >= w[1]), "best-first by bm25: {norms:?}");
+        assert!(norms[0] > norms[2], "a longer row with one match normalizes lower: {norms:?}");
     }
 
     #[tokio::test]
@@ -5253,11 +5259,10 @@ mod tests {
         let emb = unit_basis_embedding();
         let agent = "agent-bm25-dense";
         let id = insert_memory_row(&store, agent, "dense row", "semantic_fact", 3, 5.0, "active", emb.clone()).await;
-        let cfg = with_bm25_weight(0.5);
         let now = TimestampMs::now();
         let elsewhere: HashMap<i64, f64> = HashMap::from([(id + 1, 1.0)]);
 
-        let scored = |bm25: HashMap<i64, f64>| {
+        let scored = |cfg: ScoringConfig, bm25: HashMap<i64, f64>| {
             let (store, emb, agent) = (store.clone(), emb.clone(), only(agent));
             async move {
                 let outcome = knn_one(&store, &emb, &agent, None, 30, &cfg, now, &HashSet::new(), &bm25).await.unwrap();
@@ -5265,7 +5270,38 @@ mod tests {
             }
         };
 
-        assert_eq!(scored(elsewhere).await.to_bits(), scored(HashMap::new()).await.to_bits());
+        // Relevance (1 − w)·cos' + w·0: half the weight-0 score at w = 0.5.
+        let off = scored(ScoringConfig::DEFAULT, HashMap::new()).await;
+        let on = scored(with_bm25_weight(0.5), elsewhere).await;
+        assert!(off > 0.0);
+        assert!((on - 0.5 * off).abs() < 1e-12, "{on} vs half of {off}");
+    }
+
+    #[tokio::test]
+    async fn clones_share_one_bm25_anchor() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let clone = store.clone();
+        assert!(std::sync::Arc::ptr_eq(store.bm25_anchor(), clone.bm25_anchor()));
+    }
+
+    #[tokio::test]
+    async fn a_zero_bm25_weight_never_reads_the_anchor() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-bm25-unread";
+        insert_memory_row(&store, agent, "anchortok row", "semantic_fact", 3, 5.0, "active", unit_basis_embedding()).await;
+        let search = |cfg: ScoringConfig| {
+            let store = store.clone();
+            async move {
+                search_all_memories_inner(&store, &unit_basis_vec(), Some("anchortok"), agent, SearchScope::all_default(), 10, &cfg)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        search(ScoringConfig::DEFAULT).await;
+        assert!(!store.bm25_anchor().was_read());
+        search(with_bm25_weight(0.5)).await;
+        assert!(store.bm25_anchor().was_read());
     }
 
     #[tokio::test]

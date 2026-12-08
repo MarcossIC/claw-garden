@@ -68,11 +68,11 @@ Decisiones de detalle, propuestas en la exploración y tomadas así:
 - H8. Dada una fila que sólo trajo el KNN, cuando se puntúa, entonces su `bm25'` es 0 → `search.rs::a_dense_only_row_has_no_bm25_term`.
 - H9. Dada una fila que sólo trajo el canal léxico, cuando se puntúa, entonces conserva su coseno real y suma su `bm25'` → `search.rs::a_lexical_only_row_keeps_its_cosine_and_adds_its_bm25`.
 - H10. Dada una fila densa con BM25 alto y otra más cercana sin él, cuando `knn_one` ordena su ventana, entonces el BM25 ya entró en el orden → `search.rs::knn_one_orders_its_window_with_the_bm25_term`.
-- H11. Dada una búsqueda sin texto, o con el canal léxico apagado, cuando se busca con `w > 0`, entonces el orden es el de `w = 0` y cada score es `(1 − w)` veces el de `w = 0` → `search.rs::no_bm25_term_without_query_text_or_lexical_channel`.
+- H11. Dada una búsqueda sin texto, o con el canal léxico apagado, cuando se busca con `0 < w < 1`, entonces el orden es el de `w = 0` y cada score es `(1 − w)` veces el de `w = 0` → `search.rs::no_bm25_term_without_query_text_or_lexical_channel`.
 - H12. Dadas dos consultas sobre el mismo store, cuando se calcula el ancla, entonces es la misma, y coincide con el idf medio por apariciones calculado a mano → `bm25_anchor.rs::the_bm25_anchor_is_the_occurrence_weighted_mean_idf`.
 - H13. Dado un ancla en caché, cuando el índice crece más del 10 %, entonces la siguiente búsqueda la recalcula → `bm25_anchor.rs::the_bm25_anchor_refreshes_when_the_index_grows`.
 - H14. Dado `--sweep-bm25-weight 0.1 --sweep-bm25-weight 0.3`, cuando se arma la grilla, entonces cada punto lleva su peso en `EvalScoringConfig` y en su slug → `rag-eval/main.rs::a_bm25_weight_sweep_builds_one_point_per_weight`; el parseo, el rango [0, 1] y las exclusiones, en `rag-eval/cli.rs` (`sweep_bm25_weight_*` y las listas de exclusión de `--agent-view`, `--docs`, `--lexical-only` y `--follow-up`); el traslado a `ScoringConfig`, en `eval_api.rs::with_bm25_weight_overrides_only_the_bm25_weight`.
-- H15. El valor por defecto de `bm25_weight` es el `w` elegido por la Medición, o 0 si ninguno pasa → `score.rs::scoring_config_default_literals`.
+- H15. El valor por defecto de `bm25_weight` es el `w` elegido por la Medición, o 0 si ninguno pasa → `score.rs::scoring_config_default_pins_the_shipped_ranking_literals`.
 - H16. El detector de contradicciones y `search_project` quedan iguales → sus tests existentes, sin tocar.
 - No cambia nada fuera de `crates/clawg-core/src/memory/retrieval/` (`score.rs`, `search.rs`), `crates/clawg-core/src/memory/store/` (la caché del ancla), `crates/clawg-core/src/eval_api.rs`, `crates/clawg-eval/src/bin/rag-eval/`, `openspec/specs/retrieval/spec.md`, `openspec/specs/eval/spec.md` y esta carpeta.
 - No se afloja ni se borra ningún test existente.
@@ -149,6 +149,15 @@ No toca datos guardados: ni el esquema, ni los identificadores, ni el contrato d
 - 2026-12-07: la base de las búsquedas reales se corrió de nuevo y no se usa la de 157: el decaimiento lee el reloj, y diez horas después lo visible coincide en 151 de las 343 consultas.
 - 2026-12-07: ningún peso cumple los sintéticos, así que el valor por defecto queda en 0. La persona eligió que el juez califique los pares pendientes de la base y de 0,1, el único peso que estuvo cerca, para tener completo el resultado de las búsquedas reales. También eligió dejar el código con el peso en 0, en lugar de revertirlo: con 0 no lee nada extra ni cambia resultados, y deja el barrido listo para medir otra forma del cambio, o 137 y 139.
 - 2026-12-07: la suite completa falló en `conventions::a_memory_folder_names_only_the_folders_its_row_allows`: `store/db.rs` nombraba `retrieval/bm25_anchor`, y el almacenamiento no puede conocer la búsqueda. El ancla pasó a `store/bm25_anchor.rs`, junto a `KnnLatency`: es lo mismo, un estado que comparten los clones del store, y sólo depende de SQLite.
+- 2026-12-07: primera ronda de revisión sobre `22a4181a..c7fd336e`. `clawg review` (Cursor; `gemini-4-carbon-high` llegó al límite de uso y la corrió `grok-4.7-high`, sesión `1fc77956`) y `change-reviewer` dieron WARNINGS los dos, con todos los criterios cumplidos. Cada hallazgo se comprobó en el código, y todos eran ciertos:
+  - Nada probaba que los clones del store comparten el ancla (WARNING de `change-reviewer`). Test nuevo: `clones_share_one_bm25_anchor`.
+  - «El score de un match suma el bono», en la spec `retrieval`, seguía diciendo `(cos' + bono) × …`, falso con `w > 0` (WARNING de `clawg review`). Se reescribió con la relevancia `(1 − w)·cos' + w·bm25'`.
+  - Con `w = 1` todo hit sin bono vale 0 y el orden queda en el desempate, así que H11 vale para `0 < w < 1` (`clawg review`). H11 y el escenario de la spec dicen eso ahora.
+  - Nada probaba que con `w = 0` la búsqueda no lee el ancla (`change-reviewer`). Test nuevo: `a_zero_bm25_weight_never_reads_the_anchor`, que falla si la condición `bm25_weight > 0.0` se cambia por `true`.
+  - En el fixture de H6 el token estaba en 3 de 4 filas, su idf caía al piso y todos los `bm25'` daban casi lo mismo (`change-reviewer`). Doce filas sin el token lo vuelven raro, y el test exige que la fila larga normalice por debajo de la primera.
+  - H8 comparaba dos llamadas sin la fila en el mapa (`clawg review`). Ahora exige que el score con `w = 0,5` sea la mitad del de `w = 0`.
+  - Menores: el nombre del test de H15; la redacción de U3 y la latencia de contexto de U7 en la Verificación; el `try_join!` que la spec citaba y ya no existe.
+  - Quedan fuera, por ser anteriores al cambio: las líneas de código que citan otras secciones de la spec `retrieval` (`score.rs:28-30`, `search.rs:743` y otras), que ya estaban corridas en `22a4181a`.
 
 ## Verificación
 
@@ -161,10 +170,10 @@ Medido el 2026-12-07 en `9c439c08`, con el modelo real y el build de debug. La b
 | U0 | diff vacío con `w = 0` | cumple en la búsqueda (ver Registro: LAST SESSION depende de la carpeta) | | | |
 | U1 | `lexical_related` todas a la vista, no baja de 0,70 | 1,00 | 1,00 | 1,00 | no medido |
 | U2 | `lexical` 30/30, R@5 ≥ 0,90, MRR ≥ 0,80 | cumple | cumple | cumple | cumple |
-| U3 | golden de 46: a lo sumo 2 peores y no más peores que mejores, en recall@5 y en `search.found` | **no**: recall@5 2 mejores y 1 peor, `search.found` 1 mejor y 4 peores | no: 6 y 7 peores | no: 8 y 10 peores | no: 9 peores en recall@5 |
+| U3 | golden de 46, en recall@5 y en `search.found`: más casos mejores o iguales que peores, a lo sumo 2 peores y ninguna primaria `regressed` | **no**: recall@5 2 mejores y 1 peor, `search.found` 1 mejor y 4 peores | no: 6 y 7 peores | no: 8 y 10 peores | no: 9 peores en recall@5 |
 | U4 | R@5 de cada subconjunto del ampliado no baja | cumple | no: `natural` 0,435 → 0,413 | cumple | no: `natural` 0,413 |
 | U6 | tokens a lo sumo +10 % | **no**: `search_memory` 766,6 → 860,6 (+12,3 %); `recall_context` +9,2 % | no: +18,1 % | no: +24,5 % | no medido |
-| U7 | latencia p99 a lo sumo +20 % | cumple: búsqueda +8 % | cumple | no: contexto +40 % | no medido |
+| U7 | latencia p99 a lo sumo +20 % | cumple: búsqueda +8 %, contexto −2 % | cumple | no: contexto +40 % | no medido |
 
 Fuera de los umbrales: con 0,1 recall@10 del golden de 46 pierde 5 casos y no gana ninguno; 4 de los 5 son preguntas en español con la respuesta en inglés (`es>en`), cuya fila esperada estaba entre los puestos 6 y 9 y la desplazan filas que comparten palabras con la pregunta. En el ampliado, `lexical_related` con todas las esperadas en el top 10 pasa de 21 a 29 de 30.
 
