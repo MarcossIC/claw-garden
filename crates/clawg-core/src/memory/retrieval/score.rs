@@ -192,8 +192,12 @@ impl ScoringConfig {
         // exact identifier always ranks above a row that only reads alike,
         // while decay and importance keep multiplying both.
         lexical_bonus: 1.0,
-        bm25_weight: 0.0,
-        common_term_ratio: 1.0,
+        // Both measured together, on synthetic golden sets and on real agent
+        // searches graded blind: the bm25 term lifts rows that share the
+        // query's rarer words, and leaving the common words out of the
+        // lexical channel keeps it from lifting rows that only share grammar.
+        bm25_weight: 0.1,
+        common_term_ratio: 0.1,
     };
 }
 
@@ -357,14 +361,12 @@ mod tests {
     /// factor, the same isolation a standalone `importance_factor()` UDF
     /// used to give for free.
     fn neutral_hit_at_importance(importance: f64, status: &str) -> RawHit {
-        make_raw_hit(
-            "chat_message",
-            1,
-            status,
-            0.0,
-            TimestampMs::from_unix_millis(0),
-            importance,
-        )
+        RawHit {
+            // A perfect lexical match as well, so the bm25 share of
+            // relevance is 1 like the cosine's, whatever its weight.
+            bm25_norm: 1.0,
+            ..make_raw_hit("chat_message", 1, status, 0.0, TimestampMs::from_unix_millis(0), importance)
+        }
     }
 
     fn epoch() -> TimestampMs {
@@ -430,11 +432,11 @@ mod tests {
             "ScoringConfig::DEFAULT.lexical_bonus changed from its shipped value: {REEVAL_NOTE}"
         );
         assert_eq!(
-            ScoringConfig::DEFAULT.bm25_weight, 0.0,
+            ScoringConfig::DEFAULT.bm25_weight, 0.1,
             "ScoringConfig::DEFAULT.bm25_weight changed from its shipped value: {REEVAL_NOTE}"
         );
         assert_eq!(
-            ScoringConfig::DEFAULT.common_term_ratio, 1.0,
+            ScoringConfig::DEFAULT.common_term_ratio, 0.1,
             "ScoringConfig::DEFAULT.common_term_ratio changed from its shipped value: {REEVAL_NOTE}"
         );
     }
@@ -524,6 +526,7 @@ mod tests {
             Some(floor) => rescale_cosine(cosine_raw, floor),
             None => cosine_raw,
         };
+        let cosine = (1.0 - cfg.bm25_weight) * cosine + cfg.bm25_weight * raw.bm25_norm;
         let tier_floor = cfg.tier_floors.tier2; // raw.tier == 2
         let lambda = lambda_for(&cfg, &raw.memory_type);
         let age_days = age_secs_from(now, raw.last_accessed_at) as f64 / 86_400.0;

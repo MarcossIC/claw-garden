@@ -5514,7 +5514,7 @@ mod tests {
         };
 
         // Relevance (1 − w)·cos' + w·0: half the weight-0 score at w = 0.5.
-        let off = scored(ScoringConfig::DEFAULT, HashMap::new()).await;
+        let off = scored(with_bm25_weight(0.0), HashMap::new()).await;
         let on = scored(with_bm25_weight(0.5), elsewhere).await;
         assert!(off > 0.0);
         assert!((on - 0.5 * off).abs() < 1e-12, "{on} vs half of {off}");
@@ -5541,7 +5541,7 @@ mod tests {
             }
         };
 
-        search(ScoringConfig::DEFAULT).await;
+        search(with_bm25_weight(0.0)).await;
         assert!(!store.bm25_anchor().was_read());
         search(with_bm25_weight(0.5)).await;
         assert!(store.bm25_anchor().was_read());
@@ -5715,7 +5715,7 @@ mod tests {
             (None, SearchScope::all_default()),
             (Some("offtok"), SearchScope { lexical: None, ..SearchScope::all_default() }),
         ] {
-            let off = search(text, scope.clone(), ScoringConfig::DEFAULT).await;
+            let off = search(text, scope.clone(), with_bm25_weight(0.0)).await;
             let on = search(text, scope, with_bm25_weight(w)).await;
             assert_eq!(on.iter().map(|h| h.id).collect::<Vec<_>>(), off.iter().map(|h| h.id).collect::<Vec<_>>());
             for (a, b) in on.iter().zip(&off) {
