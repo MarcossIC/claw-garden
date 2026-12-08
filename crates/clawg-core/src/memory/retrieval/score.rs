@@ -287,8 +287,11 @@ pub(crate) fn score(cfg: &ScoringConfig, hit: &RawHit, now: TimestampMs) -> f64 
         None => cosine,
     };
     // With a zero weight `1.0·cos' + 0.0·bm25'` is exact in IEEE 754, so the
-    // score stays bit-equal to the one before the term existed.
-    let cosine = (1.0 - cfg.bm25_weight) * cosine + cfg.bm25_weight * hit.bm25_norm;
+    // score stays bit-equal to the one before the term existed. The term only
+    // reorders rows the embedding already finds related: a row under the
+    // floor keeps its zero, or words it shares with the query, a `the` in a
+    // small store, would show it where nothing relevant was found.
+    let cosine = if cosine > 0.0 { (1.0 - cfg.bm25_weight) * cosine + cfg.bm25_weight * hit.bm25_norm } else { cosine };
     // Added after the re-scale so a match below the floor still scores. A
     // row without a match runs no arithmetic and keeps its exact score.
     let relevance = if hit.lexical_match { cosine + cfg.lexical_bonus } else { cosine };
@@ -872,6 +875,15 @@ mod tests {
         let unmatched = make_raw_hit("semantic_fact", 1, "active", 0.3, now, 5.0);
         let cfg = with_bm25_weight(0.3);
         assert!(score(&cfg, &matched, now) > score(&cfg, &unmatched, now));
+    }
+
+    #[test]
+    fn a_row_below_the_cosine_floor_gets_no_bm25_term() {
+        let now = epoch();
+        // Distance 1.0 is a cosine of 0.5, under the 0.79 floor: cos' = 0.
+        let mut below = make_raw_hit("semantic_fact", 1, "active", 1.0, now, 5.0);
+        below.bm25_norm = 1.0;
+        assert_eq!(score(&with_bm25_weight(0.5), &below, now), 0.0);
     }
 
     #[test]

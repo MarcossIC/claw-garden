@@ -32,7 +32,7 @@ Fuente de verdad del comportamiento actual de la recuperación: el corte relativ
 ## Definiciones
 
 - **Hit exacto:** hit cuya fila recibió el bono léxico en esta búsqueda, es decir, `RawHit.lexical_match` (`crates/clawg-core/src/memory/retrieval/score.rs:28-30`), una fila de `memory` que está en los matches de identificador de la consulta. Viaja en cada hit como `exact`.
-- **Fila de score 0:** hit no exacto cuyo score es 0, porque su coseno queda bajo el piso (`rescale_cosine`, `crates/clawg-core/src/memory/retrieval/score.rs`), no tiene el identificador de la consulta y su término BM25 no suma (el peso BM25 es 0, o la fila no es candidato léxico). Vuelve sólo porque el pool tenía lugar. Un hit exacto lleva el bono y nunca vale 0 mientras esté vivo.
+- **Fila de score 0:** hit no exacto cuyo score es 0, porque su coseno queda bajo el piso (`rescale_cosine`, `crates/clawg-core/src/memory/retrieval/score.rs`), no tiene el identificador de la consulta. El término BM25 no la saca de 0: sólo suma cuando el coseno re-escalado es mayor que 0. Vuelve sólo porque el pool tenía lugar. Un hit exacto lleva el bono y nunca vale 0 mientras esté vivo.
 - **Término común:** un término de la consulta que está en más de `r × N` filas de `memory_fts`, con `N` las filas vivas de `memory` escritas en el idioma de la consulta (`memory.lang`; `language::detect` para la consulta), o todas las filas del índice si la consulta no tiene idioma o ninguna fila lo tiene (`reference_rows`), y `r` el umbral de términos comunes (`ScoringConfig.common_term_ratio`, `crates/clawg-core/src/memory/retrieval/score.rs`). Nunca es común un identificador (`is_identifier`, `crates/clawg-core/src/memory/retrieval/search.rs`), una pieza de un nombre escrito con guiones o puntos, como `claw-garden` o `main.rs` (`name_pieces`), un término que está en una sola fila ni uno que el índice no tiene. Las filas se cuentan en todo el índice, de todos los agentes y proyectos y con las versiones `superseded`: es una estadística, no muestra contenido.
 - **Frase de abstención:** `no relevant memories for this query: N searched, none close enough to show` (`NO_RELEVANT_MEMORIES` y `nothing_relevant`, `crates/clawg-cli/src/mcp/tools.rs:78-86`), con `N` el número de hits que la búsqueda trajo y no se muestran. Distingue «hay memorias y ninguna se acerca» de `no memories found`, que es un alcance sin nada.
 - **Corte relativo con ratio r (`shown_hits`, `crates/clawg-cli/src/relevance.rs:36`):** sobre hits ordenados mejor primero, cada uno con su score y su marca de exacto, pasa todo hit exacto, aunque quede detrás de uno cortado. Una fila de score 0 no pasa nunca y no cuenta para `MIN_SHOWN_HITS` (`relevance.rs:44-46`). Un hit no exacto con score mayor que 0 pasa si está entre los `MIN_SHOWN_HITS` primeros no exactos que puntuaron o si su score es `>= r × mejor score no exacto`. Los que pasan conservan su orden. Sin scores, no queda ninguno. Sin hits exactos ni filas de score 0, el resultado es el de cortar por prefijo: los primeros mientras la posición sea menor que `MIN_SHOWN_HITS` o el score sea `>= r × mejor`.
@@ -221,7 +221,7 @@ Para un hit marcado como match de identificador (`RawHit.lexical_match`), `score
 
 ## El BM25 del canal léxico entra al score
 
-`score()` MUST tomar como coseno de cada hit `(1 − w) × cos' + w × bm25'`, antes de sumar el bono léxico: con el bono, `relevancia = (1 − w) × cos' + w × bm25' + bono`. Sin identificador la relevancia queda en [0, 1] para todo `w` en [0, 1], la escala del corte relativo y del piso. Con texto de consulta y el canal léxico encendido, la búsqueda MUST leer los candidatos léxicos con su bm25 antes del KNN, y MUST llevar el `bm25'` de cada uno al score de la fila, la traiga el canal denso o el léxico, antes de que `knn_one` ordene y recorte su ventana. Con `w = 0` la búsqueda MUST NOT leer el ancla.
+`score()` MUST tomar como coseno de cada hit con `cos' > 0` el valor `(1 − w) × cos' + w × bm25'`, antes de sumar el bono léxico, y MUST dejar en 0 el de un hit con `cos' = 0`, tenga el `bm25'` que tenga: el término reordena lo que el embedder ya encuentra relacionado y nunca muestra una fila que comparte con la consulta sólo palabras, donde no se encontró nada relevante. Para un hit con `cos' > 0`: con el bono, `relevancia = (1 − w) × cos' + w × bm25' + bono`. Sin identificador la relevancia queda en [0, 1] para todo `w` en [0, 1], la escala del corte relativo y del piso. Con texto de consulta y el canal léxico encendido, la búsqueda MUST leer los candidatos léxicos con su bm25 antes del KNN, y MUST llevar el `bm25'` de cada uno al score de la fila, la traiga el canal denso o el léxico, antes de que `knn_one` ordene y recorte su ventana. Con `w = 0` la búsqueda MUST NOT leer el ancla.
 
 #### Escenario: peso 0
 - GIVEN `w = 0`
@@ -232,14 +232,18 @@ Para un hit marcado como match de identificador (`RawHit.lexical_match`), `score
 - THEN su `bm25'` es 0 y su relevancia es `(1 − w) × cos'`
 
 #### Escenario: una fila sólo léxica
-- GIVEN `w > 0` y una fila que sólo trajo el canal léxico
+- GIVEN `w > 0` y una fila que sólo trajo el canal léxico, con su coseno sobre el piso
 - THEN conserva su distancia real y su score suma su `bm25'`
+
+#### Escenario: una fila bajo el piso
+- GIVEN `w > 0` y una fila con `cos' = 0` y `bm25' = 1`
+- THEN su score es 0, y una búsqueda donde todas las filas están así dice que no hay nada relevante
 
 #### Escenario: sin texto o sin canal léxico
 - GIVEN `0 < w < 1` y una búsqueda sin texto de consulta, o con el canal léxico apagado (con `w = 1` todo hit sin bono vale 0 y el orden queda en el desempate)
 - THEN el orden es el de `w = 0` y cada score es `(1 − w)` veces el de `w = 0`
 
-**Tests:** `the_bm25_term_raises_the_score`, `a_zero_bm25_weight_scores_exactly_as_before`, `relevance_without_an_identifier_stays_within_one`, `bm25_norm_is_half_when_the_best_match_is_typical`, `bm25_norm_is_capped_at_one` y `bm25_norm_is_zero_without_an_anchor` en `score.rs`; `the_bm25_anchor_is_the_occurrence_weighted_mean_idf`, `the_bm25_anchor_refreshes_when_the_index_grows` y `an_empty_index_has_no_anchor` en `bm25_anchor.rs`; `lexical_candidates_carry_their_bm25_in_bm25_order`, `a_dense_only_row_has_no_bm25_term`, `a_lexical_only_row_keeps_its_cosine_and_adds_its_bm25`, `knn_one_orders_its_window_with_the_bm25_term`, `no_bm25_term_without_query_text_or_lexical_channel`, `clones_share_one_bm25_anchor` y `a_zero_bm25_weight_never_reads_the_anchor` en `search.rs`; el literal, en `scoring_config_default_pins_the_shipped_ranking_literals`.
+**Tests:** `the_bm25_term_raises_the_score`, `a_row_below_the_cosine_floor_gets_no_bm25_term`, `a_zero_bm25_weight_scores_exactly_as_before`, `relevance_without_an_identifier_stays_within_one`, `bm25_norm_is_half_when_the_best_match_is_typical`, `bm25_norm_is_capped_at_one` y `bm25_norm_is_zero_without_an_anchor` en `score.rs`; `the_bm25_anchor_is_the_occurrence_weighted_mean_idf`, `the_bm25_anchor_refreshes_when_the_index_grows` y `an_empty_index_has_no_anchor` en `bm25_anchor.rs`; `lexical_candidates_carry_their_bm25_in_bm25_order`, `a_dense_only_row_has_no_bm25_term`, `a_lexical_only_row_keeps_its_cosine_and_adds_its_bm25`, `knn_one_orders_its_window_with_the_bm25_term`, `no_bm25_term_without_query_text_or_lexical_channel`, `clones_share_one_bm25_anchor` y `a_zero_bm25_weight_never_reads_the_anchor` en `search.rs`; el literal, en `scoring_config_default_pins_the_shipped_ranking_literals`.
 
 ## El canal léxico de memorias deja fuera los términos comunes
 
