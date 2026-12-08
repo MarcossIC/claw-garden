@@ -1,0 +1,125 @@
+# lexical-common-terms — Plan
+
+Corre en: local · Necesita a la persona: para aprobar el plan y para el juez de las búsquedas reales
+
+## Problema
+
+El canal léxico de memorias busca con un OR de los primeros 16 tokens de la pregunta, palabras funcionales incluidas. Se arma con `fts_match_expression` (`crates/clawg-core/src/memory/retrieval/search.rs:658-666`), los tokens salen de `fts_tokens` (`:671-675`) y el tope es `MAX_LEXICAL_TOKENS = 16` (`:638`). `bm25()` ordena y se queda con los 20 mejores (`LEXICAL_CANDIDATE_SQL`, `:705-721`). Desde memory-score-fusion (136), ese mismo `bm25` puede entrar al puntaje con el peso `bm25_weight` (`score.rs:117`, aplicado en `score.rs:281`), que hoy vale 0 (`score.rs:190`).
+
+136 midió que un peso de 0,1 sube las memorias útiles en las búsquedas reales: el nDCG@10 pasa de 0,593 a 0,668 y 15 de 37 consultas sin nada útil pasan a traer algo. Pero quedó en 0, porque en el golden de 46 pierde 5 casos en recall@10, 4 de ellos `es>en` ([plan de 136](../archive/2026-12-07-memory-score-fusion/plan.md), Verificación).
+
+**Por qué se pierden.** Se revisaron las filas que entran al top 10 con 0,1 y desplazan a la esperada en esos 5 casos (`docs/eval/results/2026-12-07-real-msf-base.json` contra `…-sweep-bm25w0.10.json`, con el corpus de `docs/eval/golden.json`, 48 filas). Casi todo lo que comparten con la pregunta son palabras funcionales:
+
+| Caso | Palabras que comparte la fila que entra, con la fracción de filas que las tienen |
+|---|---|
+| `es>en`, «¿Sobre qué framework está construido…» | `el` 31 %, `por` 15 %, `que` 15 %; `con` 25 %, `de` 31 %, `el` 31 %, `esta` 4 % |
+| `es>en`, «¿Qué se entregó en la etapa…» | cinco filas, con `de` 31 %, `en` 21 %, `la` 17 %, `los` 15 %, `y` 19 %, `se` 6 %; una sola comparte una palabra de contenido (`contratos`, 2 %) |
+| `en>en`, «What was delivered in the very first milestone…» | ocho filas, con `in` 23 %, `the` 21 %, `no` 23 %, `app` 17 %; dos comparten `was` o `first` |
+| `es>en`, «El campo de país se pisaba…» | `al`, `del`, `el`, `que`, `un`, `de`, `se`; una comparte `exactamente` |
+| `es>en`, «¿Cómo se ve la salida…» | `a` 25 %, `de` 31 %, `la` 17 % |
+
+Es lo que la exploración de este cambio anticipaba: con el BM25 en el puntaje, el ruido de los términos comunes pesa («Orden respecto de memory-score-fusion», punto 2, en `exploration.md`). Si el canal deja de buscar por los términos que están en más del 10 % de las filas, esas filas no traen `bm25` por esas palabras, y el término de 136 deja de premiarlas.
+
+search-real-queries (157) ya midió esta regla en las búsquedas reales: sólo los términos raros, de toda la consulta, traen una memoria útil que ni la búsqueda de hoy ni el canal de hoy traen en 84 consultas (24,5 %), y el `MATCH` tarda una mediana de 24 ms menos (`exploration.md`, «Medición con búsquedas reales»).
+
+## Objetivo y fuera de alcance
+
+Sirve al objetivo 1: encontrar mejor lo guardado. Cambia qué términos de la pregunta usa el canal léxico de memorias: los que están en más de una fracción fija de las filas del índice no generan candidatos. Después, con ese canal, se vuelve a medir el peso del BM25 de 136, que es lo que de verdad sube memorias.
+
+Fuera de alcance:
+- La búsqueda de docs (`search_project`). Usa la misma `fts_match_expression` (`project_docs/mod.rs:588`) y sigue igual: no hay un golden que mida su canal léxico (`exploration.md`, «Puerta de docs»).
+- El bono de identificador: `identifier_matches` arma su propia expresión y no cambia.
+- El buscador del visor (`viewer_match_expression`, `search.rs:682`).
+- Una caché del df. Se lee en cada búsqueda; si el costo lo pide, es otro cambio.
+- Separar por idioma el término de 136, la otra variante que dejó abierta. Se mide sólo si ésta no alcanza.
+
+## Hecho
+
+La regla, en una función pura sobre los tokens de la consulta, el df de cada uno y el número de filas del índice:
+
+- H1. Dado un token que está en más de `ratio × filas` filas, cuando se arma la expresión, entonces MUST quedar fuera. → `search::tests::a_term_in_more_rows_than_the_ratio_is_left_out`
+- H2. Dado un token que está en `ratio × filas` filas o menos, entonces MUST quedar. → `search::tests::a_term_at_the_ratio_stays`
+- H3. Dado un token que está en una sola fila, entonces MUST quedar, aunque esa fila pase la fracción (índices chicos). → `search::tests::a_term_in_one_row_is_never_common`
+- H4. Dado un token que `is_identifier` acepta (`search.rs:868-873`), entonces MUST quedar aunque pase la fracción. → `search::tests::an_identifier_is_never_common`
+- H5. Dado un token sin df (el índice no lo tiene), entonces MUST quedar. → `search::tests::a_term_the_index_lacks_stays`
+- H6. Dada una consulta cuyos tokens son todos comunes, entonces la expresión MUST ser la de hoy. → `search::tests::a_query_of_only_common_terms_keeps_todays_expression`
+- H7. Dado un token raro después del puesto 16, entonces MUST entrar, y la expresión MUST tener a lo sumo 16 tokens. → `search::tests::a_rare_term_past_the_sixteenth_token_enters`
+- H8. Dado `ratio = 1`, entonces la expresión MUST ser la de hoy, byte a byte. → `search::tests::a_ratio_of_one_keeps_todays_expression`
+
+La lectura del df y el canal:
+
+- H9. Dado un término con tildes y mayúsculas en la pregunta, cuando se lee su df, entonces MUST encontrar el término que el tokenizer de `memory_fts` indexó. → `search::tests::the_df_of_an_accented_query_term_is_found`
+- H10. Dada una fila que comparte con la pregunta sólo palabras comunes y otra que comparte una rara, cuando el canal busca con el ratio puesto, entonces MUST proponer la segunda y no la primera. → `search::tests::a_row_sharing_only_common_terms_is_not_proposed`
+- H11. Dado `ratio = 1`, entonces el canal MUST NOT leer el vocabulario del índice. → `search::tests::a_ratio_of_one_never_reads_the_vocabulary`
+- H12. Si el df no se puede leer, el canal MUST buscar con la expresión de hoy. → `search::tests::an_unreadable_df_keeps_todays_expression` (la función de E/S devuelve `Result`, y el test le pasa el error a la que decide)
+
+La configuración y la evaluación:
+
+- H13. `ScoringConfig::DEFAULT.common_term_ratio` MUST valer lo que decida la medición, y queda fijado. → `score::tests::scoring_config_default_pins_the_shipped_ranking_literals`
+- H14. `rag-eval --sweep-common-ratio` MUST aceptar valores en (0, 1], repetidos, y cruzarse con los otros ejes. → tests de `cli.rs` y `build_grid` en `main.rs`
+
+Lo que no cambia:
+- `search_project`, `identifier_matches` y el visor: sus tests pasan sin tocarlos.
+- Nada fuera de `search.rs`, `score.rs`, `eval_api.rs`, `rag-eval` y las specs `retrieval` y `eval`.
+- No se afloja ni se borra ningún test existente.
+
+## Medición
+
+Con el modelo real, el build de debug de `target-test` y una corrida por vez (la fase real de 136 se cortó por falta de memoria del sistema). La base se corre de nuevo en el commit de partida: el decaimiento lee el reloj.
+
+Los dos ejes se miden con un solo valor de la fracción, **10 %**, fijado antes de medir: es el de la lectura exploratoria (`exploration.md`, «Puerta de medición») y el que midió 157. No se barre la fracción.
+
+**Etapa A, el canal solo** (`ratio = 0,10`, `bm25_weight = 0`). Golden de 46, golden ampliado y `golden-cross.json` (48 casos, en las dos direcciones), en corrida normal y en `--agent-view`.
+
+| # | Métrica | Umbral |
+|---|---|---|
+| A1 | Golden de 46, `--diff` de recall@5 y de `search.found` | más casos mejores o iguales que peores, a lo sumo 2 peores y ninguna primaria `regressed` |
+| A2 | Ampliado: R@5 de `natural`, `multi_ref`, `high_importance`, `low_importance` y `long` | no baja en ningún subconjunto |
+| A3 | Filas de par de idioma de `--diff` en el golden de 46 y en `golden-cross` | ninguna pierde un caso |
+| A4 | `--lexical-only --diff` en el ampliado | mejoran al menos 6 y empeoran a lo sumo 1 |
+| A5 | Tokens medios de `search_memory` y de `recall_context` en el golden de 46 | no suben |
+| A6 | Latencia p99 de `--agent-view` en el golden de 46 | a lo sumo +20 % |
+
+**Etapa B, el canal más el peso de 136** (`ratio = 0,10`, `bm25_weight` en 0,1, 0,2 y 0,3). Los umbrales de 136, sin cambiar ninguno: U1 a U4, U6 y U7 de su plan (`lexical_related` no baja de la base; `lexical` 30/30; el golden de 46 con a lo sumo 2 peores; ningún subconjunto del ampliado baja; tokens a lo sumo +10 %; latencia a lo sumo +20 %), más A3.
+
+**Búsquedas reales**, con la tubería de 157 y 136 (`docs/eval/real-queries/`, fuera de git): una copia nueva del snapshot `pre-migration` de prod en un home temporal, el daemon de `target-test`, `--profile dev` y `--port 0`. Prod no se abre. El juez (Sonnet, `judge.md`, a ciegas) califica sólo los pares que todavía no tienen nota. Se corren la base, la etapa A y el peso de B que pase los sintéticos; si no pasa ninguno, sólo A.
+
+| # | Métrica | Umbral |
+|---|---|---|
+| R1 | Consultas cuyo resultado visible tiene una memoria con nota 2 | al menos 6 netas más mejores que peores, p < 0,05 |
+| R2 | nDCG@10 medio | no baja |
+| R3 | Filas y caracteres visibles por consulta | a lo sumo +10 % |
+
+**Regla de decisión:**
+1. Si un peso de B cumple todos sus umbrales y R1 a R3: `common_term_ratio = 0,10` y el menor peso que cumple.
+2. Si no, y A cumple A1 a A6 y R2 y R3 (R1 no se le pide: sin el peso, el canal casi no mueve lo visible): `common_term_ratio = 0,10` y el peso sigue en 0.
+3. Si no: los dos quedan apagados (`ratio = 1`, peso 0), y se decide si el código queda o se revierte.
+
+Un umbral que falla se anota tal cual y no se mueve.
+
+## Decisión
+
+**Qué tokens entran: los raros de toda la consulta, hasta 16.** La exploración recomendaba mirar sólo los 16 primeros, para cambiar una cosa por vez (D4). Se elige la forma que midió 157, porque es la única con una medición real detrás: 196 de las 343 búsquedas reales pasan de 16 tokens, y la palabra que nombra la cosa suele estar al final. Lo que cuesta: el df se lee de todos los tokens, no de 16.
+
+**Sin piso de filas; un término en una sola fila nunca es común.** La exploración proponía que con menos de 200 filas la regla no actúe (D3). Con ese piso la regla no actúa en el golden de 46 ni en el de cruce, que tienen 48 filas, y es justo ahí donde 136 perdía casos. Además, en esas 48 filas la regla ya separa bien: deja fuera `de`, `el`, `the`, `in` y deja `contratos`, `exactamente`. El riesgo de un índice muy chico lo acota H3. La alternativa, un piso y medir el golden de 46 con el piso bajado sólo para la evaluación, mediría algo que el producto no hace.
+
+**La fracción vive en `ScoringConfig`, con 1 como apagado.** Así se barre con `rag-eval`, como `bm25_weight`, sin un build por valor, salvo `--agent-view` y las búsquedas reales, que usan el valor por defecto del daemon. La alternativa, una constante, obliga a un build por cada punto de la medición.
+
+**El df sale de `fts5vocab`**, de la tabla temporal que ya crea el ancla (`store/bm25_anchor.rs:36`), con una consulta por término. El término se pliega como el tokenizer `unicode61 remove_diacritics 2`: minúsculas y sin marcas diacríticas, con `unicode-normalization`, que el crate ya usa (`crates/clawg-core/Cargo.toml:49`). Un pliegue que falla da df 0 y el término queda, que es el comportamiento de hoy (H5).
+
+## Pasos
+
+1. Tests H1 a H8 → la función pura que elige los tokens. Commit.
+2. Tests H9 a H12 → la lectura del df y su uso en `lexical_candidates` (`search.rs:800-842`), con la fracción en `ScoringConfig` y apagada (`ratio = 1`). La spec `retrieval` cambia en el mismo commit. Commit.
+3. Test H14 → `EvalScoringConfig.common_term_ratio` (`eval_api.rs:143-200`) y `--sweep-common-ratio` en `rag-eval` (`cli.rs:58`, `build_grid` en `main.rs:1310`), con el molde de `--sweep-bm25-weight`. La spec `eval` cambia en el mismo commit. Commit.
+4. Medir la base, la etapa A y la etapa B en los sintéticos. Sin commit: va a `Registro`.
+5. Búsquedas reales y juez. Cada valor por defecto que hace falta es un build de `target-test` con el valor cambiado sin commitear, y se restaura al terminar. Sin commit: va a `Registro`.
+6. Fijar el valor por defecto según la regla de decisión. Test H13. Commit.
+7. Cierre: la suite y los dos clippy. Revisión con `clawg review` y `change-reviewer` en paralelo. Verificación, archivo y versión.
+
+## Registro
+
+- 2026-12-08: reabierto desde el archivo para probar si el canal sin términos comunes deja usar el peso del BM25 de 136. La razón está en «Problema»: las filas que desplazaban a las esperadas en el golden de 46 compartían sobre todo palabras funcionales.
+- 2026-12-08: la persona aprobó el plan. La aprobación incluye copiar otra vez el snapshot `pre-migration` de prod a un home temporal (prod no se abre) y gastar en el juez.
+
+## Verificación

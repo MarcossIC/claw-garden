@@ -2,7 +2,7 @@
 
 | Objetivo | Tamaño | Depende de | Estado |
 |---|---|---|---|
-| 1 y 3 | S para medir (la puerta 0, sin código de producto); S–M el paso de memorias si la puerta abre; M el de docs, que además necesita un golden que hoy no existe | — para medir. **Va antes que [memory-score-fusion](../2026-12-07-memory-score-fusion/exploration.md) (136)**, que decide cuánto pesa el BM25 en el puntaje. Se coordina con [docs-query-language](../2026-11-22-docs-query-language/exploration.md) (135, el idioma de la consulta en `search_project`), con [lexical-stemming](../2026-11-22-lexical-stemming/exploration.md) (139), que toca el mismo canal, y con el [docs-search-quality](../2026-10-31-docs-search-quality/verify.md) archivado, que ya probó una lista fija | exploración (borrador) |
+| 1 y 3 | S para medir (la puerta 0, sin código de producto); S–M el paso de memorias si la puerta abre; M el de docs, que además necesita un golden que hoy no existe | — para medir. **Va antes que [memory-score-fusion](../archive/2026-12-07-memory-score-fusion/exploration.md) (136)**, que decide cuánto pesa el BM25 en el puntaje. Se coordina con [docs-query-language](../archive/2026-11-22-docs-query-language/exploration.md) (135, el idioma de la consulta en `search_project`), con [lexical-stemming](../archive/2026-11-22-lexical-stemming/exploration.md) (139), que toca el mismo canal, y con el [docs-search-quality](../archive/2026-10-31-docs-search-quality/verify.md) archivado, que ya probó una lista fija | exploración (borrador) |
 
 **Tesis:** el canal léxico arma un OR con los primeros 16 tokens de la pregunta, palabras funcionales incluidas, y deja que `bm25()` elija los 20 mejores. Una lista fija de palabras vacías ya se probó en docs y se revirtió. La alternativa a medir es decidir qué es «común» con los datos de clawg y no con una lista: un término que aparece en más del X % de las filas del propio índice no genera candidatos; los raros sí. Una lectura exploratoria (sin las herramientas de evaluación) dice que, en memorias, el efecto **no es sacar ruido del pool** (el 99 % de los candidatos de hoy ya trae al menos un término raro, porque el idf de BM25 hunde a las filas que sólo comparten palabras comunes) sino dos cosas más chicas: cambia cuáles 20 entran entre las filas que sí tienen un término raro, y baja el costo, porque el OR de hoy recorre las listas de los términos más frecuentes. Además, sumar los términos comunes al puntaje de los candidatos **no tiene quién lo consuma** en memorias mientras el rango BM25 no entre al puntaje (hoy no entra), y una segunda consulta restringida a rowids **no es barata** en SQLite. Por eso el primer paso es sólo la mitad candidata, y la mitad del puntaje se le deja a 136.
 
@@ -10,7 +10,7 @@
 
 ## Medición con búsquedas reales (2026-12-07)
 
-**Veredicto: pasa a su puerta con código.** [search-real-queries](../2026-12-07-search-real-queries/plan.md) (157) lo midió el 2026-12-07 con las 343 búsquedas distintas que los agentes hicieron con `search_memory` entre el 2026-10-25 y el 2026-12-07, sobre una copia de prod y con el modelo real. Un juez (Sonnet) calificó cada memoria que trajo alguno de los canales; la calibración dio 23 de 30 contra un segundo modelo, con todas las diferencias de un punto y el juez más estricto, así que los márgenes de abajo no pueden achicarse por eso. La regla, fijada antes de medir, pedía un margen de al menos 10 consultas y el 5 %. El margen es una cota superior: dice que hay algo que ganar, no que el cambio lo gane sin romper otra cosa; eso lo decide la puerta del cambio, con `rag-eval --real --diff` y el mismo juez sobre las consultas cuyo resultado cambie.
+**Veredicto: pasa a su puerta con código.** [search-real-queries](../archive/2026-12-07-search-real-queries/plan.md) (157) lo midió el 2026-12-07 con las 343 búsquedas distintas que los agentes hicieron con `search_memory` entre el 2026-10-25 y el 2026-12-07, sobre una copia de prod y con el modelo real. Un juez (Sonnet) calificó cada memoria que trajo alguno de los canales; la calibración dio 23 de 30 contra un segundo modelo, con todas las diferencias de un punto y el juez más estricto, así que los márgenes de abajo no pueden achicarse por eso. La regla, fijada antes de medir, pedía un margen de al menos 10 consultas y el 5 %. El margen es una cota superior: dice que hay algo que ganar, no que el cambio lo gane sin romper otra cosa; eso lo decide la puerta del cambio, con `rag-eval --real --diff` y el mismo juez sobre las consultas cuyo resultado cambie.
 
 Simulado como el OR de sólo los términos que están en menos del 10 % de las filas, de toda la consulta (`bm25_raros`), trae una memoria útil que no tienen ni la búsqueda de hoy ni el canal léxico ordenado por `bm25` en **84 consultas (24,5 %)**. En las 36 consultas donde hoy no sale ninguna memoria útil entre los 10 primeros, rescata 15, pero sólo 2 que no rescate ya memory-score-fusion (136). Velocidad: el `MATCH` de sólo los raros ahorra una mediana de 24,0 ms (p95 41,3) contra el de hoy, contando la lectura del df. Es el 5,4 % de una búsqueda completa en un build de debug (unos 444 ms); llegaría al 20 % sólo si una búsqueda en release tardara 120 ms o menos, y eso no se midió. Pasa por calidad, no por velocidad.
 
@@ -80,7 +80,7 @@ Ordena los tokens de **toda** la pregunta por df y toma los k más raros (k = 8,
 Descartada: ya se probó en docs y se revirtió, es de dos idiomas y se desfasa, y la de `language.rs` está hecha para detectar idioma, no para buscar.
 
 ### F. Tokenizer con stemming
-Fuera de alcance: es [lexical-stemming](../2026-11-22-lexical-stemming/exploration.md).
+Fuera de alcance: es [lexical-stemming](../archive/2026-11-22-lexical-stemming/exploration.md).
 
 ## Puerta de medición
 
@@ -143,7 +143,7 @@ En `lexical` y `lexical_related` (30 casos cada una) la fila esperada ya estaba 
 
 El contra-argumento es real: 137 casi no mueve el ranking final (el golden de 46 no lo ve y el 99 % de los candidatos de hoy ya traen un término raro), y 136 podría absorber parte de la ganancia con el idf. Por eso 137 se mide primero **y solo**: lo que no se vea de punta a punta es lo que 136 tiene que explicar. Si la puerta 0 cierra sin código, 136 sigue sin cambios y su dependencia desaparece.
 
-**Con [docs-query-language](../2026-11-22-docs-query-language/exploration.md) (135):** la parte de docs de 137 espera a 135. Si 135 cambia el texto de la consulta o le dice al agente con qué vocabulario preguntar, cambia **qué tokens** ve el df; medir 137 sobre docs antes de eso mediría una consulta que va a cambiar. La parte de memorias no depende de 135. **Con [lexical-stemming](../2026-11-22-lexical-stemming/exploration.md) (139) y el bono por posición, un brazo de 136:** los dos tocan el canal léxico de memorias; si una agrega una forma indexada o un bono por posición, el df y el idf que ven cambian. Un cambio de ranking por vez: 137 va antes porque no necesita migración ni dependencia.
+**Con [docs-query-language](../archive/2026-11-22-docs-query-language/exploration.md) (135):** la parte de docs de 137 espera a 135. Si 135 cambia el texto de la consulta o le dice al agente con qué vocabulario preguntar, cambia **qué tokens** ve el df; medir 137 sobre docs antes de eso mediría una consulta que va a cambiar. La parte de memorias no depende de 135. **Con [lexical-stemming](../archive/2026-11-22-lexical-stemming/exploration.md) (139) y el bono por posición, un brazo de 136:** los dos tocan el canal léxico de memorias; si una agrega una forma indexada o un bono por posición, el df y el idf que ven cambian. Un cambio de ranking por vez: 137 va antes porque no necesita migración ni dependencia.
 
 ## Cómo se mide
 
@@ -166,7 +166,7 @@ Pruebas rojas primero, si la puerta abre: la función pura con su tabla de casos
 - **El df se come la ganancia.** Cada término frecuente recorre su lista para contarse. La puerta de costo mide lectura de df más candidatos contra el OR de hoy, no el `MATCH` solo.
 - **Filas `superseded` en el df.** Siguen indexadas e inflan el df de los temas con muchas revisiones (`eval_api.rs:1019-1022`). Efecto chico.
 - **Que el golden no lo vea.** Es probable: el resultado de punta a punta en el golden de 46 será «nada se mueve». Es lo que se le pide a esa fila; la ganancia se lee en `--lexical-only`, `lexical_related` y el costo.
-- **Cambios de ranking cerca.** 136 (que ya mide el bono por posición), 37 ([knn-prefilter](../../knn-prefilter/exploration.md)) y `lexical-stemming` (139) tocan `search.rs` y la misma ruta. Quien entra segundo vuelve a medir su línea base.
+- **Cambios de ranking cerca.** 136 (que ya mide el bono por posición), 37 ([knn-prefilter](../knn-prefilter/exploration.md)) y `lexical-stemming` (139) tocan `search.rs` y la misma ruta. Quien entra segundo vuelve a medir su línea base.
 
 ## Esfuerzo e impacto
 
@@ -181,7 +181,7 @@ Pruebas rojas primero, si la puerta abre: la función pura con su tabla de casos
 ## Fuentes
 
 - Código y migraciones de `develop` (0.90.0), con las rutas y líneas citadas. Contratos del arnés y bases: `openspec/config.yaml`.
-- [`2026-10-31-docs-search-quality`](../2026-10-31-docs-search-quality/verify.md) (exploración, propuesta, `verify.md:65-120` y `state.yaml`): 2a, 2b, 2c y el motivo de que el golden de docs no mida el canal léxico.
-- [`2026-10-12-lexical-fusion`](../2026-10-12-lexical-fusion/proposal.md) y [`2026-10-17-memory-rank-fusion`](../2026-10-17-memory-rank-fusion/exploration.md): BM25 sólo propone; el canal léxico es invisible en el golden de 46; el bono por identificador.
-- [`memory-score-fusion`](../2026-12-07-memory-score-fusion/exploration.md), [`docs-query-language`](../2026-11-22-docs-query-language/exploration.md), [`lexical-stemming`](../2026-11-22-lexical-stemming/exploration.md): los cambios que tocan el mismo canal. Se leyó su tesis y su coordinación, no más.
+- [`2026-10-31-docs-search-quality`](../archive/2026-10-31-docs-search-quality/verify.md) (exploración, propuesta, `verify.md:65-120` y `state.yaml`): 2a, 2b, 2c y el motivo de que el golden de docs no mida el canal léxico.
+- [`2026-10-12-lexical-fusion`](../archive/2026-10-12-lexical-fusion/proposal.md) y [`2026-10-17-memory-rank-fusion`](../archive/2026-10-17-memory-rank-fusion/exploration.md): BM25 sólo propone; el canal léxico es invisible en el golden de 46; el bono por identificador.
+- [`memory-score-fusion`](../archive/2026-12-07-memory-score-fusion/exploration.md), [`docs-query-language`](../archive/2026-11-22-docs-query-language/exploration.md), [`lexical-stemming`](../archive/2026-11-22-lexical-stemming/exploration.md): los cambios que tocan el mismo canal. Se leyó su tesis y su coordinación, no más.
 - Lectura exploratoria (SQLite de línea de comandos, tabla FTS5 de prueba con `unicode61 remove_diacritics 2`, `fts5vocab` y un corpus sintético de 100.000 filas con palabras de frecuencia tipo Zipf): descartable, no entra al repo y no sustituye a la puerta 0. Sus límites: el corpus del golden expandido tiene distractores plantillados, el SQLite no es el empaquetado, y la tokenización es aproximada (`\w+` y plegado NFD).
