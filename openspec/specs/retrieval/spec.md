@@ -278,24 +278,29 @@ Con un umbral `r` menor que 1, `lexical_candidates` (`search.rs`) MUST buscar co
 
 ## El canal léxico de memorias suma las raíces de cada término
 
-Con `ScoringConfig.stem_terms` (`score.rs`), cada término por el que busca `lexical_candidates` MUST llevar detrás sus raíces de Snowball en español y en inglés (`rust-stemmers`), cada una buscada como prefijo y una sola vez en la expresión: `"deployed" OR "deploy"*` (`lexical_match_expression`, `term_stems`). La raíz MUST salir de la palabra en minúsculas y con sus tildes, y plegarse después como pliega el índice: el stemmer español quita sufijos con tilde, y «decidió» da `decid`, no `decidi`. El término exacto se queda, así que una fila con la forma exacta casa con las dos frases y suma más bm25 que una con sólo otra inflexión. MUST NOT llevar raíz un identificador ni una pieza de un nombre con guiones o puntos, y MUST NOT entrar una raíz de menos de 3 caracteres. Con un umbral `r` menor que 1, MUST NOT entrar una raíz cuyo prefijo es común: sus filas son la suma de las filas de los términos del índice que empiezan con él (`prefix_frequencies`, `fts_vocabulary.rs`), una cota superior que sólo puede sacar de más, contra el mismo `r × N` que un término. Con `r = 1` las raíces entran sin comprobar su prefijo y la búsqueda MUST NOT leer el vocabulario. Una consulta de sólo términos comunes y una búsqueda cuyo vocabulario no se pudo leer MUST buscar sin raíces. Sin `stem_terms` la expresión MUST ser la de antes, byte a byte. El valor por defecto es apagado. La búsqueda de docs, los matches de identificador y el buscador del visor no cambian.
+Con `ScoringConfig.stem_terms` (`score.rs`), cada término por el que busca `lexical_candidates` MUST buscarse con una sola frase: la más corta de sus raíces de Snowball en español y en inglés (`rust-stemmers`, `term_stems`) que sea prefijo del término plegado, como prefijo (`deployed` da `"deploy"*`), o el término mismo si no tiene ninguna (`lexical_match_expression`, `prefix_stem`). Una frase por palabra deja el peso de cada palabra en el bm25 como estaba: con el término y sus raíces a la vez, una palabra general sumaba el bm25 de dos o tres frases y le ganaba al identificador, al nombre o a la fecha, que no llevan raíz. Dos palabras con la misma raíz MUST entrar una sola vez. La raíz MUST salir de la palabra en minúsculas y con sus tildes, y plegarse después como pliega el índice: el stemmer español quita sufijos con tilde, y «decidió» da `decid`, no `decidi`. MUST NOT llevar raíz un identificador ni una pieza de un nombre con guiones o puntos, y MUST NOT entrar una raíz de menos de 3 caracteres. Con un umbral `r` menor que 1, MUST NOT elegirse una raíz cuyo prefijo es común, y entonces se prueba la siguiente más corta: sus filas son la suma de las filas de los términos del índice que empiezan con él (`prefix_frequencies`, `fts_vocabulary.rs`), una cota superior que sólo puede sacar de más, contra el mismo `r × N` que un término. Con `r = 1` las raíces entran sin comprobar su prefijo y la búsqueda MUST NOT leer el vocabulario. Una consulta de sólo términos comunes y una búsqueda cuyo vocabulario no se pudo leer MUST buscar sin raíces. Sin `stem_terms` la expresión MUST ser la de antes, byte a byte. El valor por defecto es apagado. La búsqueda de docs, los matches de identificador y el buscador del visor no cambian.
 
 #### Escenario: otra inflexión
 - GIVEN `stem_terms`, `r = 0,10` y una fila con `decisión`
 - WHEN la consulta es `decisiones`
 - THEN el canal propone la fila, y sin `stem_terms` no la propone
 
-#### Escenario: la forma exacta primero
+#### Escenario: la forma exacta y otra inflexión
 - GIVEN `stem_terms`, una fila con `decisiones` y otra del mismo largo con `decisión`
 - WHEN la consulta es `decisiones`
-- THEN el canal propone las dos, la de `decisiones` primero
+- THEN el canal propone las dos
 
 #### Escenario: un prefijo común
 - GIVEN `r = 0,10` y el prefijo `deploy` en 11 de 100 filas
 - WHEN la consulta es `deployed`, un término raro
 - THEN el canal busca por `"deployed"`, sin la raíz
 
-**Tests:** `without_stems_the_expression_is_todays`, `a_rare_term_brings_its_stem_as_a_prefix`, `a_spanish_stem_is_taken_before_folding`, `a_stem_shared_by_both_languages_enters_once`, `an_identifier_brings_no_stem`, `a_name_piece_brings_no_stem`, `a_stem_under_three_characters_stays_out`, `a_common_stem_prefix_stays_out_and_its_term_stays`, `a_query_of_only_common_terms_brings_no_stems`, `the_stems_whose_prefix_is_read_are_those_of_the_rare_terms`, `a_row_with_another_inflection_is_proposed_with_stems`, `the_exact_form_outranks_an_inflection`, `stems_without_a_common_ratio_never_read_the_vocabulary` y `an_unreadable_vocabulary_brings_no_stems` en `search.rs`; `the_rows_of_a_prefix_add_up_its_terms` en `fts_vocabulary.rs`.
+#### Escenario: la raíz más corta es común
+- GIVEN `r = 0,10`, el prefijo `pas` en 50 de 100 filas y `paso` en 5
+- WHEN la consulta es `pasos`
+- THEN el canal busca por `"paso"*`
+
+**Tests:** `without_stems_the_expression_is_todays`, `a_rare_term_is_searched_by_its_stem_as_a_prefix`, `a_spanish_stem_is_taken_before_folding`, `two_inflections_of_one_word_enter_once`, `a_common_shortest_stem_gives_way_to_a_longer_one`, `a_stem_that_is_no_prefix_of_the_term_is_not_chosen`, `a_stem_shared_by_both_languages_enters_once`, `an_identifier_brings_no_stem`, `a_name_piece_brings_no_stem`, `a_stem_under_three_characters_stays_out`, `a_common_stem_prefix_stays_out_and_its_term_stays`, `a_query_of_only_common_terms_brings_no_stems`, `the_stems_whose_prefix_is_read_are_those_of_the_rare_terms`, `a_row_with_another_inflection_is_proposed_with_stems`, `the_exact_form_and_an_inflection_are_both_proposed`, `stems_without_a_common_ratio_never_read_the_vocabulary` y `an_unreadable_vocabulary_brings_no_stems` en `search.rs`; `the_rows_of_a_prefix_add_up_its_terms` en `fts_vocabulary.rs`.
 
 ## El piso de coseno
 

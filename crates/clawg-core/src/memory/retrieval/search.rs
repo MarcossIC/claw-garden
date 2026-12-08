@@ -684,12 +684,15 @@ pub(crate) fn fts_match_expression(query_text: &str, max_tokens: usize) -> Optio
 /// read), a `ratio` of 1 or a query of only common terms, the terms are
 /// [`fts_match_expression`]'s.
 ///
-/// Each term is followed by what `stems` lets in of its stems
-/// ([`term_stems`]), each searched as a prefix (`"deployed" OR "deploy"*`)
-/// and each once. The exact term stays: a row holding it matches both and
-/// earns more bm25 than a row with only another inflection. A query of only
-/// common terms brings no stems, and with [`Stems::Off`] the expression is
-/// the one without them, byte for byte.
+/// With stems, each term is searched by one phrase: the shortest of its
+/// stems ([`term_stems`]) that `stems` lets in and that the folded term
+/// starts with, as a prefix (`deployed` gives `"deploy"*`), or the term
+/// itself when it has none. One phrase per word keeps each word's weight in
+/// bm25 what it was: searched as the term and its stems too, a common word
+/// would add the bm25 of two or three phrases, and outweigh the identifier,
+/// the name or the date that has no stem. Two words with one stem enter
+/// once. A query of only common terms brings no stems, and with
+/// [`Stems::Off`] the expression is the one without them, byte for byte.
 pub(crate) fn lexical_match_expression(
     query_text: &str,
     df: Option<&HashMap<String, i64>>,
@@ -710,19 +713,30 @@ pub(crate) fn lexical_match_expression(
     let mut stems_in: HashSet<String> = HashSet::new();
     let mut parts: Vec<String> = Vec::new();
     for term in terms {
-        parts.push(format!("\"{term}\""));
-        for stem in stems_of(term, &pieces) {
-            let enters = match stems {
-                Stems::Off => false,
-                Stems::Unchecked => true,
-                Stems::Checked(prefix_rows) => prefix_rows.get(&stem).is_none_or(|&held| !is_common(held, ceiling)),
-            };
-            if enters && stems_in.insert(stem.clone()) {
-                parts.push(format!("\"{stem}\"*"));
+        let enters = |stem: &String| match stems {
+            Stems::Off => false,
+            Stems::Unchecked => true,
+            Stems::Checked(prefix_rows) => prefix_rows.get(stem).is_none_or(|&held| !is_common(held, ceiling)),
+        };
+        let candidates: Vec<String> = stems_of(term, &pieces).into_iter().filter(enters).collect();
+        match prefix_stem(term, candidates) {
+            Some(stem) => {
+                if stems_in.insert(stem.clone()) {
+                    parts.push(format!("\"{stem}\"*"));
+                }
             }
+            None => parts.push(format!("\"{term}\"")),
         }
     }
     Some(parts.join(" OR "))
+}
+
+/// The shortest of `stems` that the folded `term` starts with, which as a
+/// prefix also finds the term itself. A stem that is not a prefix of the
+/// term (English turns a final `y` into `i`) would miss the exact form.
+fn prefix_stem(term: &str, stems: Vec<String>) -> Option<String> {
+    let folded = fold_term(term);
+    stems.into_iter().filter(|stem| folded.starts_with(stem.as_str())).min_by_key(|stem| stem.chars().count())
 }
 
 /// What the stems of the query's terms may add to the lexical MATCH.
@@ -3350,20 +3364,47 @@ mod tests {
     }
 
     #[test]
-    fn a_rare_term_brings_its_stem_as_a_prefix() {
+    fn a_rare_term_is_searched_by_its_stem_as_a_prefix() {
         let none = HashMap::new();
         assert_eq!(
             lexical_match_expression("deployed", Some(&none), 100, 0.10, Stems::Checked(&none)),
-            Some("\"deployed\" OR \"deploy\"*".to_string())
+            Some("\"deploy\"*".to_string())
         );
     }
 
     #[test]
     fn a_spanish_stem_is_taken_before_folding() {
         let none = HashMap::new();
-        let expr = lexical_match_expression("decidió", Some(&none), 100, 0.10, Stems::Checked(&none)).unwrap();
-        assert!(expr.contains("\"decid\"*"), "{expr}");
-        assert!(!expr.contains("\"decidi\"*"), "{expr}");
+        assert_eq!(
+            lexical_match_expression("decidió", Some(&none), 100, 0.10, Stems::Checked(&none)),
+            Some("\"decid\"*".to_string())
+        );
+    }
+
+    #[test]
+    fn two_inflections_of_one_word_enter_once() {
+        let none = HashMap::new();
+        assert_eq!(
+            lexical_match_expression("decisión decisiones", Some(&none), 100, 0.10, Stems::Checked(&none)),
+            Some("\"decision\"*".to_string())
+        );
+    }
+
+    #[test]
+    fn a_common_shortest_stem_gives_way_to_a_longer_one() {
+        let none = HashMap::new();
+        let prefixes = df_of(&[("pas", 50), ("paso", 5)]);
+        assert_eq!(term_stems("pasos"), vec!["pas", "paso"]);
+        assert_eq!(
+            lexical_match_expression("pasos", Some(&none), 100, 0.10, Stems::Checked(&prefixes)),
+            Some("\"paso\"*".to_string())
+        );
+    }
+
+    #[test]
+    fn a_stem_that_is_no_prefix_of_the_term_is_not_chosen() {
+        assert_eq!(prefix_stem("Studies", vec!["studi".into(), "stud".into(), "estud".into()]), Some("stud".to_string()));
+        assert_eq!(prefix_stem("happy", vec!["happi".into()]), None);
     }
 
     #[test]
@@ -5934,14 +5975,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_exact_form_outranks_an_inflection() {
+    async fn the_exact_form_and_an_inflection_are_both_proposed() {
         let store = MemoryStore::new_for_test().await.unwrap();
         let agent = "agent-stems-exact";
         let (inflected, exact) = seed_inflections(&store, agent).await;
 
         let (ids, _) = lexical_candidates(&store, "decisiones", &only(agent), None, 20, false, 0.10, true).await;
 
-        assert_eq!(ids.ids, vec![exact, inflected]);
+        assert_eq!(sorted(ids.ids), sorted(vec![exact, inflected]));
+    }
+
+    fn sorted(mut ids: Vec<i64>) -> Vec<i64> {
+        ids.sort_unstable();
+        ids
     }
 
     #[tokio::test]
@@ -5959,7 +6005,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(ids.ids, vec![exact, inflected]);
+        assert_eq!(sorted(ids.ids), sorted(vec![exact, inflected]));
         assert_eq!(vocabulary_open, 0);
     }
 
