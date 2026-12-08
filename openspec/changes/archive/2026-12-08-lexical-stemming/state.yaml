@@ -1,0 +1,11 @@
+change: lexical-stemming
+objective: "1"
+depends_on: []
+phase: archive  # reabierto el 2026-12-08 para medirlo sobre 0.109.0 y cerrado sin código: las dos formas medidas no pasaron; antes cerrado sin código el 2026-11-22
+artifacts:
+  exploration: done
+  plan: done  # aprobado por la persona el 2026-12-08, con una variante elegida después de medir
+  apply: done  # implementado en dos formas y quitado en 97937764, por decisión de la persona
+  verify: done  # medición de las dos formas en Verificación; sin código que quede, sin suite ni revisiones
+  archive: done  # 2026-12-08
+updated: 2026-12-08

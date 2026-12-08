@@ -137,5 +137,29 @@ Un umbral que falla se anota tal cual y no se mueve.
   - **S7 no, por el número:** latencia p99 de `--agent-view` en el golden de 46 de 19 a 33 ms en `search_memory` y de 23 a 42 ms en `recall_context`; la p50 no cambia (16 y 19 ms), y en la primera medición la base había dado 40 y 118 ms, así que son pocas llamadas lentas de decenas de milisegundos.
   - Búsquedas reales: lo visible con una memoria útil de 311 a 310 de 343, 4 mejores y 5 peores, p = 1 (**R1 no**); nDCG@10 de 0,657 a 0,662 (R2 cumple); filas −0,0 % y caracteres +0,3 % (R3 cumple). La consulta 37 (el resumen de la sesión del 2026-11-20) sigue perdiendo su memoria.
   - La variante saca el daño de la primera versión, pero no deja una mejora que se distinga: las búsquedas reales quedan en un empate y los sintéticos se mueven poco en cada sentido. Por la regla de decisión se descarta; elige la persona entre revertir y dejarlo apagado con su barrido.
+- 2026-12-08: con las dos formas medidas, la persona eligió quitar la implementación y archivar el cambio con las mediciones como motivo: «si ya intentamos implementarlo de dos formas fallidas. Quitaria la implementacion directamente si no sirve». `97937764` devuelve el código, la dependencia `rust-stemmers`, `--sweep-stem-terms` y las specs `retrieval` y `eval` a como estaban en 0.109.0 (`68abc855`); `git diff 68abc855 -- . ':!openspec/changes'` queda vacío.
+- 2026-12-08: sin código que quede, no se corren la suite ni los dos clippy (el código es byte a byte el de 0.109.0, que los pasó en `528c3e20`) ni las revisiones con `clawg review` y `change-reviewer`, que revisan un cambio del producto. Tampoco se sube la versión: no sale nada, como en los cierres sin código del 2026-11-22.
+- 2026-12-08: archivado en `changes/archive/2026-12-08-lexical-stemming/`, con los enlaces a la carpeta vieja (`archive/2026-11-22-lexical-stemming/`) reescritos en `openspec/ideas.md`, el índice del archivo y las exploraciones de memory-score-fusion (136) y lexical-common-terms (137).
 
 ## Verificación
+
+Medido el 2026-12-08 con el modelo real y el build de debug de `target-test`, cada forma contra una base corrida en el mismo momento (el decaimiento lee el reloj), sobre 0.109.0 (umbral de términos comunes 0,10 y peso BM25 0,1). Los resultados quedan fuera de git: `docs/eval/results/2026-12-08-real-lst-*` y `-lst2-*`, `docs/eval/real-queries/real-lst*-stem*.jsonl`, y las notas del juez en `qrels2/lst-*.jsonl` (304 pares) y `qrels2/lst2-*.jsonl` (166 pares), ninguno sin nota.
+
+| # | Umbral | Forma 1: el término y sus dos raíces (`848e7c04`) | Forma 2: una raíz por palabra (`f5f77b85`) |
+|---|---|---|---|
+| S1 | golden de 46: recall@5 y `search.found` | cumple (0 y 0; 1 y 1) | cumple (1 y 0; 1 y 0) |
+| S2 | R@5 de cada subconjunto del ampliado no baja | **no**: `low_importance` 1,000 → 0,833, `multi_ref` 0,722 → 0,611, `natural` 0,500 → 0,478 | **no**: `low_importance` 1,000 → 0,917, `multi_ref` 0,722 → 0,653 (`natural` sube a 0,522) |
+| S3 | ninguna fila de par pierde casos en recall@5 ni @10 | **no**: un `es>en` en `golden-cross` | cumple |
+| S4 | `--lexical-only` en el ampliado: ≥ 6 mejores y ≤ 1 peor | **no**: 3 y 15; `lexical` MRR 0,90 → 0,35 | **no**: 11 y 6 |
+| S5 | `lexical` 30/30; `lexical_related` todas a la vista no baja | **no**: 0,933 → 0,900 | cumple (0,933 → 0,933) |
+| S6 | tokens a lo sumo +5 % | cumple (−1,1 % y +0,4 %) | cumple (+3,8 % y −0,6 %) |
+| S7 | latencia p99 a lo sumo +20 % | cumple | **no** por el número: 19 → 33 ms y 23 → 42 ms, con la p50 igual |
+| R1 | lo visible con una memoria útil: ≥ 6 netas, p < 0,05 | **no**: 312 → 308, 6 mejores y 10 peores | **no**: 311 → 310, 4 mejores y 5 peores |
+| R2 | nDCG@10 no baja | **no**: 0,666 → 0,659 | cumple: 0,657 → 0,662 |
+| R3 | filas y caracteres a lo sumo +10 % | cumple | cumple |
+
+**Qué empeora y por qué.** En la forma 1, cada palabra rara de la consulta casa con hasta tres frases del OR (la exacta y los prefijos de sus raíces española e inglesa), y FTS5 suma el bm25 de cada una: el vocabulario general (`resumen`, `sesión`, `pasos`, `cambio`) pesa el doble o el triple, mientras lo que nombra la cosa no lleva raíz y pierde peso relativo: un identificador, las piezas de un nombre o una fecha con guiones (`2026-11-20`, `cobalt-stoat`), los números y las palabras cortas. Gana entonces una fila que repite ese vocabulario sobre la que tiene la fecha o el nombre: «Resumen de la última sesión del 2026-11-20» trae resúmenes de otras fechas. Las dos raíces juntas traen además prefijos de falsos amigos (`garden` da `gard`*, `hubo` da `hub`*). La forma 2, con una sola frase por palabra, saca ese daño, pero lo que las raíces traen (otra inflexión de la palabra buscada) queda compensado por lo que desplazan (filas parecidas que sacan a la buscada del top), y no queda una ganancia que se distinga.
+
+**Decisión.** Por la regla escrita antes de medir, ninguna forma queda. La persona eligió quitar la implementación en vez de dejarla apagada. Los enfoques que la exploración dejó para después, una columna de raíces en el índice (A) y un tokenizer propio (B), tampoco se abren: las dos piden una migración, y la medición no dejó nada claro que sólo ellas cubran.
+
+**Pendiente en local.** Nada.
