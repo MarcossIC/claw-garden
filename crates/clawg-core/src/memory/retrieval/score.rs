@@ -115,6 +115,11 @@ pub(crate) struct ScoringConfig {
     /// cosine: `(1 - w)·cos' + w·bm25'`. A convex sum keeps relevance in
     /// `[0, 1]`, the scale the relative cut and the floor were calibrated on.
     pub bm25_weight: f64,
+    /// The share of indexed rows past which a query term no longer proposes
+    /// lexical candidates (see `lexical_match_expression`); 1 keeps every
+    /// term. It decides which rows the lexical channel brings, and so which
+    /// rows earn a bm25.
+    pub common_term_ratio: f64,
 }
 
 impl ScoringConfig {
@@ -188,6 +193,7 @@ impl ScoringConfig {
         // while decay and importance keep multiplying both.
         lexical_bonus: 1.0,
         bm25_weight: 0.0,
+        common_term_ratio: 1.0,
     };
 }
 
@@ -426,6 +432,10 @@ mod tests {
         assert_eq!(
             ScoringConfig::DEFAULT.bm25_weight, 0.0,
             "ScoringConfig::DEFAULT.bm25_weight changed from its shipped value: {REEVAL_NOTE}"
+        );
+        assert_eq!(
+            ScoringConfig::DEFAULT.common_term_ratio, 1.0,
+            "ScoringConfig::DEFAULT.common_term_ratio changed from its shipped value: {REEVAL_NOTE}"
         );
     }
 

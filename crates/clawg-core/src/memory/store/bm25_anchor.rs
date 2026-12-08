@@ -3,6 +3,8 @@
 
 use std::sync::{Mutex, PoisonError};
 
+use crate::memory::store::fts_vocabulary::{indexed_rows, open_vocabulary};
+
 /// Relative change in the number of indexed rows past which the anchor is
 /// read again. The vocabulary moves with the corpus, slowly: a store that
 /// grew by a tenth has new terms worth counting, and re-reading on every
@@ -26,14 +28,14 @@ impl Bm25Anchor {
     /// The anchor of the index `c` reads, from the cache unless the number
     /// of indexed rows moved more than `REFRESH_RATIO` since it was read.
     pub(crate) fn current(&self, c: &rusqlite::Connection) -> rusqlite::Result<f64> {
-        let rows: i64 = c.query_row("SELECT count(*) FROM memory_fts_docsize", [], |r| r.get(0))?;
+        let rows = indexed_rows(c)?;
         let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(reading) = *cached {
             if !moved(reading.rows, rows) {
                 return Ok(reading.anchor);
             }
         }
-        c.execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS temp.memory_fts_terms USING fts5vocab(main, memory_fts, row)")?;
+        open_vocabulary(c)?;
         let mut stmt = c.prepare("SELECT doc, sum(cnt) FROM temp.memory_fts_terms GROUP BY doc")?;
         let terms = stmt
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?

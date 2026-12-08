@@ -472,7 +472,7 @@ impl EvalStore {
     /// Row ids for `query_text` ranked by the lexical channel alone (bm25 over
     /// `memory_fts`), never consulting a vector. Empty when no row matches.
     pub async fn lexical_search(&self, query_text: &str, agent_id: &str, k: usize) -> Vec<i64> {
-        lexical_channel_only(&self.0, query_text, agent_id, k).await
+        lexical_channel_only(&self.0, query_text, agent_id, k, ScoringConfig::DEFAULT.common_term_ratio).await
     }
 
     /// Drops and recreates `memory_fts` with a different tokenizer. Eval-only

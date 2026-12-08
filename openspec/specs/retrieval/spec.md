@@ -33,6 +33,7 @@ Fuente de verdad del comportamiento actual de la recuperación: el corte relativ
 
 - **Hit exacto:** hit cuya fila recibió el bono léxico en esta búsqueda, es decir, `RawHit.lexical_match` (`crates/clawg-core/src/memory/retrieval/score.rs:28-30`), una fila de `memory` que está en los matches de identificador de la consulta. Viaja en cada hit como `exact`.
 - **Fila de score 0:** hit no exacto cuyo score es 0, porque su coseno queda bajo el piso (`rescale_cosine`, `crates/clawg-core/src/memory/retrieval/score.rs`), no tiene el identificador de la consulta y su término BM25 no suma (el peso BM25 es 0, o la fila no es candidato léxico). Vuelve sólo porque el pool tenía lugar. Un hit exacto lleva el bono y nunca vale 0 mientras esté vivo.
+- **Término común:** un término de la consulta que está en más de `r × N` filas de `memory_fts`, con `N` las filas que el índice tiene y `r` el umbral de términos comunes (`ScoringConfig.common_term_ratio`, `crates/clawg-core/src/memory/retrieval/score.rs`). Nunca es común un identificador (`is_identifier`, `crates/clawg-core/src/memory/retrieval/search.rs`), un término que está en una sola fila ni uno que el índice no tiene. Las filas se cuentan en todo el índice, de todos los agentes y proyectos y con las versiones `superseded`: es una estadística, no muestra contenido.
 - **Frase de abstención:** `no relevant memories for this query: N searched, none close enough to show` (`NO_RELEVANT_MEMORIES` y `nothing_relevant`, `crates/clawg-cli/src/mcp/tools.rs:78-86`), con `N` el número de hits que la búsqueda trajo y no se muestran. Distingue «hay memorias y ninguna se acerca» de `no memories found`, que es un alcance sin nada.
 - **Corte relativo con ratio r (`shown_hits`, `crates/clawg-cli/src/relevance.rs:36`):** sobre hits ordenados mejor primero, cada uno con su score y su marca de exacto, pasa todo hit exacto, aunque quede detrás de uno cortado. Una fila de score 0 no pasa nunca y no cuenta para `MIN_SHOWN_HITS` (`relevance.rs:44-46`). Un hit no exacto con score mayor que 0 pasa si está entre los `MIN_SHOWN_HITS` primeros no exactos que puntuaron o si su score es `>= r × mejor score no exacto`. Los que pasan conservan su orden. Sin scores, no queda ninguno. Sin hits exactos ni filas de score 0, el resultado es el de cortar por prefijo: los primeros mientras la posición sea menor que `MIN_SHOWN_HITS` o el score sea `>= r × mejor`.
 - **`RELEVANCE_RATIO` (`relevance.rs:19`):** 0,35. El ratio que usa el puente MCP y que pide el cliente HTTP. Medido con `rag-eval --real --agent-view` sobre vectores con pooling mean, cuyo mejor score tiene mediana 0,19: con 0,35 `search_memory` muestra el recuerdo esperado en 36 de 46 consultas con 764 tokens de media; con 0,6 eran 30 con 455 y con 0,2 son 37 con 894. El score del esperado (0,03–0,41) y el del resto (hasta 0,38) se superponen, por eso el corte es relativo.
@@ -239,6 +240,25 @@ Para un hit marcado como match de identificador (`RawHit.lexical_match`), `score
 - THEN el orden es el de `w = 0` y cada score es `(1 − w)` veces el de `w = 0`
 
 **Tests:** `the_bm25_term_raises_the_score`, `a_zero_bm25_weight_scores_exactly_as_before`, `relevance_without_an_identifier_stays_within_one`, `bm25_norm_is_half_when_the_best_match_is_typical`, `bm25_norm_is_capped_at_one` y `bm25_norm_is_zero_without_an_anchor` en `score.rs`; `the_bm25_anchor_is_the_occurrence_weighted_mean_idf`, `the_bm25_anchor_refreshes_when_the_index_grows` y `an_empty_index_has_no_anchor` en `bm25_anchor.rs`; `lexical_candidates_carry_their_bm25_in_bm25_order`, `a_dense_only_row_has_no_bm25_term`, `a_lexical_only_row_keeps_its_cosine_and_adds_its_bm25`, `knn_one_orders_its_window_with_the_bm25_term`, `no_bm25_term_without_query_text_or_lexical_channel`, `clones_share_one_bm25_anchor` y `a_zero_bm25_weight_never_reads_the_anchor` en `search.rs`; el literal, en `scoring_config_default_pins_the_shipped_ranking_literals`.
+
+## El canal léxico de memorias deja fuera los términos comunes
+
+Con un umbral `r` menor que 1, `lexical_candidates` (`search.rs`) MUST buscar con el OR de los términos de la consulta que no son comunes, tomados de toda la consulta en orden, cada uno una vez y a lo sumo 16 (`lexical_match_expression`). El término se compara con el índice plegado como lo pliega el tokenizer `unicode61 remove_diacritics 2`: en minúsculas y sin marcas diacríticas. El número de filas que tienen cada término sale de `fts5vocab` (`crates/clawg-core/src/memory/store/fts_vocabulary.rs`), en cada búsqueda. MUST buscar con la expresión de siempre, los 16 primeros tokens (`fts_match_expression`), cuando `r` es 1, cuando todos los términos son comunes y cuando el número de filas no se pudo leer. Con `r = 1` la búsqueda MUST NOT leer el vocabulario del índice. El valor por defecto es 1. La búsqueda de docs, los matches de identificador y el buscador del visor no cambian.
+
+#### Escenario: una fila que sólo comparte palabras comunes
+- GIVEN `r = 0,10`, once filas con `comun` y una con `raroword`
+- WHEN la consulta es `comun raroword`
+- THEN el canal propone sólo la fila con `raroword`
+
+#### Escenario: un término raro al final
+- GIVEN una consulta de 16 términos comunes y uno raro en el puesto 17
+- THEN el canal busca por el raro
+
+#### Escenario: sólo términos comunes
+- GIVEN una consulta cuyos términos son todos comunes
+- THEN el canal busca con los 16 primeros, como con `r = 1`
+
+**Tests:** `a_term_in_more_rows_than_the_ratio_is_left_out`, `a_term_at_the_ratio_stays`, `a_term_in_one_row_is_never_common`, `an_identifier_is_never_common`, `a_term_the_index_lacks_stays`, `a_query_of_only_common_terms_keeps_todays_expression`, `a_rare_term_past_the_sixteenth_token_enters`, `at_most_sixteen_rare_terms_enter`, `a_repeated_rare_term_enters_once`, `a_common_term_is_found_with_accents_and_capitals`, `a_ratio_of_one_keeps_todays_expression`, `an_unreadable_df_keeps_todays_expression`, `the_terms_whose_df_is_read_are_the_folded_non_identifiers_once_each`, `a_row_sharing_only_common_terms_is_not_proposed`, `the_df_of_an_accented_query_term_is_found` y `a_ratio_of_one_never_reads_the_vocabulary` en `search.rs`; `the_rows_holding_each_term_are_counted_once_per_row` y `the_index_stores_an_accented_capitalized_word_folded` en `fts_vocabulary.rs`; el literal, en `scoring_config_default_pins_the_shipped_ranking_literals`.
 
 ## El piso de coseno
 
