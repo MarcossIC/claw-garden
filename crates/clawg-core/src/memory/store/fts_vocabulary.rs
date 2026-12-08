@@ -8,6 +8,12 @@ pub(crate) fn indexed_rows(c: &rusqlite::Connection) -> rusqlite::Result<i64> {
     c.query_row("SELECT count(*) FROM memory_fts_docsize", [], |r| r.get(0))
 }
 
+/// The live rows of `memory` written in `lang` (`en`, `es`), by the
+/// language its save was detected in.
+pub(crate) fn rows_written_in(c: &rusqlite::Connection, lang: &str) -> rusqlite::Result<i64> {
+    c.query_row("SELECT count(*) FROM memory WHERE lang = ?1 AND deleted_at IS NULL", [lang], |r| r.get(0))
+}
+
 /// Creates, once per connection, the `fts5vocab` table over `memory_fts`
 /// that counts each term's rows (`doc`) and occurrences (`cnt`). It is a
 /// view over the index, in `temp`, so nothing is stored.
@@ -56,6 +62,18 @@ mod tests {
         let df = document_frequencies(&c, &["alpha".into(), "beta".into(), "omega".into()]).unwrap();
         assert_eq!(df, HashMap::from([("alpha".to_string(), 2), ("beta".to_string(), 1)]));
         assert_eq!(indexed_rows(&c).unwrap(), 3);
+    }
+
+    #[test]
+    fn the_rows_in_a_language_leave_out_the_deleted_ones() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE memory (id INTEGER PRIMARY KEY, lang TEXT, deleted_at INTEGER);
+             INSERT INTO memory (lang, deleted_at) VALUES ('es', NULL), ('es', NULL), ('es', 1), ('en', NULL), (NULL, NULL);",
+        )
+        .unwrap();
+        assert_eq!(rows_written_in(&c, "es").unwrap(), 2);
+        assert_eq!(rows_written_in(&c, "en").unwrap(), 1);
     }
 
     #[test]

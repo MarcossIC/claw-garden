@@ -14,7 +14,8 @@ use crate::memory::domain::record::{StoredStatus, StoredType};
 use crate::memory::retrieval::score::{bm25_norm as normalize_bm25, score as compute_score, RawHit, ScoringConfig};
 use crate::memory::domain::sharing::{Reach, Reader};
 use crate::memory::domain::vector::to_unit;
-use crate::memory::store::fts_vocabulary::{document_frequencies, indexed_rows};
+use crate::memory::retrieval::language;
+use crate::memory::store::fts_vocabulary::{document_frequencies, indexed_rows, rows_written_in};
 use crate::memory::{store::error::MemoryError, store::db::MemoryStore};
 use crate::metrics::{Recorder, Unit};
 
@@ -670,7 +671,7 @@ pub(crate) fn fts_match_expression(query_text: &str, max_tokens: usize) -> Optio
 
 /// The MATCH expression of the memory lexical channel: the query's terms
 /// minus the common ones, a common term being one held by more than
-/// `ratio` of the `rows` the index holds. A function word shares nothing
+/// `ratio` of `rows` (see [`reference_rows`]). A function word shares nothing
 /// with a row but its grammar, yet it widens the OR to most of the index and
 /// earns those rows a bm25. The rare terms come from the whole query, up to
 /// [`MAX_LEXICAL_TOKENS`], since the word naming the thing often comes last.
@@ -717,6 +718,15 @@ pub(crate) fn df_terms(query_text: &str) -> Vec<String> {
         }
     }
     terms
+}
+
+/// The rows a term's share is measured against: those written in the
+/// query's language. A function word of the store's smaller language is in
+/// few of all the rows, yet in many of its own, and it is there that it
+/// shares nothing but grammar with the query. With no language for the
+/// query, or no row in it, every row.
+pub(crate) fn reference_rows(rows_in_query_language: Option<i64>, all_rows: i64) -> i64 {
+    rows_in_query_language.filter(|&rows| rows > 0).unwrap_or(all_rows)
 }
 
 /// `token` as the `unicode61 remove_diacritics 2` tokenizer of `memory_fts`
@@ -881,7 +891,14 @@ async fn lexical_candidates(
 
     run_fail_soft(store, "lexical_candidates", move |c| -> Result<LexicalCandidates, rusqlite::Error> {
         let match_expr = if common_term_ratio < 1.0 {
-            match indexed_rows(c).and_then(|rows| Ok((rows, document_frequencies(c, &df_terms(&query))?))) {
+            let rows = |c: &rusqlite::Connection| -> rusqlite::Result<i64> {
+                let in_language = match language::detect(&query) {
+                    Some(lang) => Some(rows_written_in(c, lang.as_str())?),
+                    None => None,
+                };
+                Ok(reference_rows(in_language, indexed_rows(c)?))
+            };
+            match rows(c).and_then(|rows| Ok((rows, document_frequencies(c, &df_terms(&query))?))) {
                 Ok((rows, df)) => lexical_match_expression(&query, Some(&df), rows, common_term_ratio),
                 Err(e) => {
                     log::warn!("lexical_candidates: the document frequencies could not be read, every term stays: {e}");
@@ -5513,6 +5530,50 @@ mod tests {
 
         assert_eq!(all_terms.ids.len(), common.len() + 1, "with every term each row is proposed");
         assert_eq!(rare_terms.ids, vec![rare]);
+    }
+
+    #[test]
+    fn a_term_is_measured_against_the_rows_in_the_query_language() {
+        assert_eq!(reference_rows(Some(22), 48), 22);
+    }
+
+    #[test]
+    fn without_a_query_language_a_term_is_measured_against_every_row() {
+        assert_eq!(reference_rows(None, 48), 48);
+    }
+
+    #[test]
+    fn without_rows_in_the_query_language_a_term_is_measured_against_every_row() {
+        assert_eq!(reference_rows(Some(0), 48), 48);
+    }
+
+    #[tokio::test]
+    async fn a_word_common_only_in_the_query_language_proposes_nothing() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-common-language";
+        let emb = unit_basis_embedding();
+        for i in 0..36 {
+            let id = insert_memory_row(&store, agent, &format!("an english row number {i}"), "semantic_fact", 3, 5.0, "active", emb.clone()).await;
+            set_lang(&store, id, "en").await;
+        }
+        let raro = insert_memory_row(&store, agent, "raroword handles the retry", "semantic_fact", 3, 5.0, "active", emb.clone()).await;
+        set_lang(&store, raro, "en").await;
+        let mut spanish = Vec::new();
+        for content in ["se cayó alfa", "se cayó beta", "se cayó gama"] {
+            let id = insert_memory_row(&store, agent, content, "semantic_fact", 3, 5.0, "active", emb.clone()).await;
+            set_lang(&store, id, "es").await;
+            spanish.push(id);
+        }
+
+        // `se` is in 3 of 40 rows, under a tenth of the index, but in 3 of
+        // the 3 Spanish ones.
+        let (ids, _) = lexical_candidates(&store, "¿Qué se rompió en raroword?", &only(agent), None, 20, false, 0.10).await;
+
+        assert_eq!(ids.ids, vec![raro]);
+    }
+
+    async fn set_lang(store: &MemoryStore, id: i64, lang: &'static str) {
+        store.conn.call(move |c| c.execute("UPDATE memory SET lang = ?2 WHERE id = ?1", rusqlite::params![id, lang])).await.unwrap();
     }
 
     #[tokio::test]
