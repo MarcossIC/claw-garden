@@ -1,9 +1,0 @@
-change: lexical-common-terms
-objective: "1"
-depends_on: []
-phase: apply  # reabierto el 2026-12-08, después de memory-score-fusion (136); antes cerrado sin código el 2026-11-22
-artifacts:
-  exploration: done
-  plan: done  # aprobado por la persona el 2026-12-08
-  apply: in_progress
-updated: 2026-12-08

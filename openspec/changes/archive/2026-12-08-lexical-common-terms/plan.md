@@ -6,7 +6,7 @@ Corre en: local · Necesita a la persona: para aprobar el plan y para el juez de
 
 El canal léxico de memorias busca con un OR de los primeros 16 tokens de la pregunta, palabras funcionales incluidas. Se arma con `fts_match_expression` (`crates/clawg-core/src/memory/retrieval/search.rs:658-666`), los tokens salen de `fts_tokens` (`:671-675`) y el tope es `MAX_LEXICAL_TOKENS = 16` (`:638`). `bm25()` ordena y se queda con los 20 mejores (`LEXICAL_CANDIDATE_SQL`, `:705-721`). Desde memory-score-fusion (136), ese mismo `bm25` puede entrar al puntaje con el peso `bm25_weight` (`score.rs:117`, aplicado en `score.rs:281`), que hoy vale 0 (`score.rs:190`).
 
-136 midió que un peso de 0,1 sube las memorias útiles en las búsquedas reales: el nDCG@10 pasa de 0,593 a 0,668 y 15 de 37 consultas sin nada útil pasan a traer algo. Pero quedó en 0, porque en el golden de 46 pierde 5 casos en recall@10, 4 de ellos `es>en` ([plan de 136](../archive/2026-12-07-memory-score-fusion/plan.md), Verificación).
+136 midió que un peso de 0,1 sube las memorias útiles en las búsquedas reales: el nDCG@10 pasa de 0,593 a 0,668 y 15 de 37 consultas sin nada útil pasan a traer algo. Pero quedó en 0, porque en el golden de 46 pierde 5 casos en recall@10, 4 de ellos `es>en` ([plan de 136](../2026-12-07-memory-score-fusion/plan.md), Verificación).
 
 **Por qué se pierden.** Se revisaron las filas que entran al top 10 con 0,1 y desplazan a la esperada en esos 5 casos (`docs/eval/results/2026-12-07-real-msf-base.json` contra `…-sweep-bm25w0.10.json`, con el corpus de `docs/eval/golden.json`, 48 filas). Casi todo lo que comparten con la pregunta son palabras funcionales:
 
@@ -193,5 +193,42 @@ Un umbral que falla se anota tal cual y no se mueve.
   - `change-reviewer`: `full_score_expression_in_sql_integration` reconstruía el puntaje sin la condición del piso. Ahora la repite.
   - `change-reviewer`: el enlace de la spec `retrieval` al plan se rompe al archivar. Se reescribe al archivar.
   - Sin cambio: `clawg review` señala que `e32b75b8` y `7e1e8d60` nombran el cambio en el mensaje. Corregirlo reescribe el historial, que no se hace sin pedido, y los commits de openspec nombran su cambio en todo el historial (por ejemplo `5858e633`). `change-reviewer` señala que entre `73e8d6bb` y `6b924132` hay commits con un test de la suite en rojo; la regla pide los tests de los archivos de cada commit, y se cumplió.
+- 2026-12-08: segunda ronda sobre `7e1e8d60..528c3e20`, sólo lo que cambió: `change-reviewer` y `clawg review` (`grok-4.7-high`, sesión `6d8f6a98`) dieron CLEAN los dos. Queda una sugerencia de `clawg review` sin tomar: `full_score_expression_in_sql_integration` repite la condición del piso con un hit sobre el piso, así que no la ejercita; la fija H22. El enlace de la spec `retrieval` al plan se reescribió al archivar.
+- 2026-12-08: archivado.
 
 ## Verificación
+
+Medido el 2026-12-08 con el modelo real y el build de debug de `target-test`, cada versión contra una base corrida en el mismo momento (el decaimiento lee el reloj). La versión que sale es la de `0fb5e6dd`: umbral 0,10 contra las filas del idioma de la consulta, nombres protegidos, peso 0,1 y el término sólo sobre el piso. Sus números, contra la base con peso 0 y umbral 1 (`lct4-*`):
+
+**Sintéticos.**
+
+| # | Umbral | Resultado |
+|---|---|---|
+| A1 / U3 | golden de 46: recall@5 y `search.found` con más mejores o iguales que peores, a lo sumo 2 peores | recall@5 3 y 0; `search.found` 1 y 2: **no** |
+| A2 / U4 | R@5 de cada subconjunto del ampliado no baja | cumple: `natural` 0,435 → 0,500, `multi_ref` 0,653 → 0,722, `low_importance` 0,917 → 1,000 |
+| A3 | ninguna fila de par pierde un caso | recall@5 y recall@10 sin pérdidas en el golden de 46 ni en `golden-cross`; recall@1 pierde 3 en `golden-cross` y 1 `es>en` en el golden de 46: **no** |
+| A4 | `--lexical-only` en el ampliado: al menos 6 mejores y a lo sumo 1 peor | 10 y 14: **no** |
+| U1 | `lexical_related` todas a la vista no baja de 0,70 | 0,70 → 0,93 |
+| U2 | `lexical` 30/30, R@5 ≥ 0,90, MRR ≥ 0,80 | 30/30, R@5 y MRR en 1 |
+| U6 | tokens a lo sumo +10 % | `search_memory` −7,4 %, `recall_context` +0,9 % |
+| U7 | latencia p99 a lo sumo +20 % | −8 % y −19 % |
+
+En el golden de 46, recall@10 queda igual que la base (antes del piso perdía un caso `en>en`). En `golden-cross` el MRR baja de 0,713 a 0,683.
+
+**Búsquedas reales** (343 consultas, juez Sonnet a ciegas; 358 pares nuevos calificados en el cambio, ninguno sin nota).
+
+| # | Umbral | Resultado |
+|---|---|---|
+| R1 | lo visible trae una memoria útil: al menos 6 netas y p < 0,05 | 303 → 310, 10 mejores y 3 peores, p = 0,092: **no** (las dos versiones de antes del piso dieron p = 0,035 y 0,039) |
+| R2 | nDCG@10 no baja | 0,582 → 0,670 |
+| R3 | filas y caracteres visibles a lo sumo +10 % | sin cambio |
+
+De las 36 consultas cuyo top 10 de la base no trae nada útil, el cambio rescata 11. Ninguna consulta queda sin nada visible.
+
+**Decisión.** Por la regla escrita antes de medir, los dos valores tendrían que quedar apagados. La persona los dejó encendidos con todos los resultados a la vista (Registro), aceptando U3, A3, A4 y R1 sin cumplir.
+
+**Cierre.** En `528c3e20`, en Windows con `--target-dir target-test` y `CARGO_BUILD_JOBS=4`: `cargo test --locked --workspace --no-fail-fast` pasa, y `cargo clippy --locked --workspace --all-targets -- -D warnings` y `cargo clippy --locked -p clawg-cli -- -D warnings` no dan nada. Una corrida anterior la cortó el sistema por falta de memoria, y otra encontró el test de abstención y el círculo de módulos (Registro).
+
+**Revisión.** Dos rondas con `change-reviewer` y `clawg review`: WARNINGS los dos en la primera, con cada hallazgo resuelto o explicado en el Registro, y CLEAN los dos en la segunda.
+
+**Pendiente en local.** Nada que pida otra corrida. Los datos de la medición (`docs/eval/results/2026-12-08-real-lct*`, `docs/eval/real-queries/real-lct*`, `qrels2/lct*`) quedan fuera de git. lexical-stemming (139) se mide sobre esta versión.
