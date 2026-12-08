@@ -677,7 +677,8 @@ pub(crate) fn fts_match_expression(query_text: &str, max_tokens: usize) -> Optio
 /// [`MAX_LEXICAL_TOKENS`], since the word naming the thing often comes last.
 ///
 /// Never common: an identifier, whose own channel would not take it back
-/// when many rows share it; a term in a single row, so that a small index
+/// when many rows share it; a piece of a name written with a hyphen or a
+/// dot ([`name_pieces`]); a term in a single row, so that a small index
 /// keeps its words; and a term `df` lacks. With no `df` (it could not be
 /// read), a `ratio` of 1 or a query of only common terms, the expression is
 /// [`fts_match_expression`]'s.
@@ -692,10 +693,13 @@ pub(crate) fn lexical_match_expression(
         return todays();
     };
     let ceiling = ratio * rows as f64;
+    let pieces = name_pieces(query_text);
     let mut seen: HashSet<String> = HashSet::new();
     let rare: Vec<&str> = fts_tokens(query_text)
         .filter(|token| {
-            is_identifier(token) || df.get(&fold_term(token)).is_none_or(|&rows_with| rows_with <= 1 || rows_with as f64 <= ceiling)
+            is_identifier(token)
+                || pieces.contains(token)
+                || df.get(&fold_term(token)).is_none_or(|&rows_with| rows_with <= 1 || rows_with as f64 <= ceiling)
         })
         .filter(|token| seen.insert(fold_term(token)))
         .take(MAX_LEXICAL_TOKENS)
@@ -708,16 +712,32 @@ pub(crate) fn lexical_match_expression(
 
 /// The terms of `query_text` whose document frequency
 /// [`lexical_match_expression`] needs, each once and folded the way the
-/// index stores it. Identifiers are left out: they are never common.
+/// index stores it. Identifiers and the pieces of a name are left out: they
+/// are never common.
 pub(crate) fn df_terms(query_text: &str) -> Vec<String> {
+    let pieces = name_pieces(query_text);
     let mut terms: Vec<String> = Vec::new();
-    for token in fts_tokens(query_text).filter(|t| !is_identifier(t)) {
+    for token in fts_tokens(query_text).filter(|t| !is_identifier(t) && !pieces.contains(t)) {
         let term = fold_term(token);
         if !terms.contains(&term) {
             terms.push(term);
         }
     }
     terms
+}
+
+/// The tokens of `query_text` that are pieces of a name written with
+/// hyphens or dots (`claw-garden`, `memory-score-fusion`, `main.rs`). The
+/// tokenizer splits such a name into words that may each be common in the
+/// store, yet together they name one thing, and dropping a piece would
+/// search for another.
+fn name_pieces(query_text: &str) -> HashSet<&str> {
+    query_text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'))
+        .map(|chunk| chunk.trim_matches(|c: char| c == '-' || c == '.'))
+        .filter(|chunk| chunk.split(['-', '.']).filter(|part| !part.is_empty()).count() > 1)
+        .flat_map(fts_tokens)
+        .collect()
 }
 
 /// The rows a term's share is measured against: those written in the
@@ -3087,6 +3107,27 @@ mod tests {
     }
 
     #[test]
+    fn the_pieces_of_a_hyphenated_name_are_never_common() {
+        let df = df_of(&[("who", 50), ("runs", 50), ("scarlet", 50), ("heron", 50), ("claw", 50), ("garden", 50)]);
+        assert_eq!(
+            lexical_match_expression("who runs scarlet-heron in claw-garden", Some(&df), 100, 0.10),
+            Some("\"scarlet\" OR \"heron\" OR \"in\" OR \"claw\" OR \"garden\"".to_string())
+        );
+    }
+
+    #[test]
+    fn the_pieces_of_a_dotted_name_are_never_common() {
+        let df = df_of(&[("de", 50), ("main", 50), ("rs", 50)]);
+        assert_eq!(lexical_match_expression("de main.rs", Some(&df), 100, 0.10), Some("\"main\" OR \"rs\"".to_string()));
+    }
+
+    #[test]
+    fn a_word_out_of_a_name_can_still_be_common() {
+        let df = df_of(&[("garden", 50), ("raro", 1)]);
+        assert_eq!(lexical_match_expression("garden raro", Some(&df), 100, 0.10), Some("\"raro\"".to_string()));
+    }
+
+    #[test]
     fn a_term_the_index_lacks_stays() {
         let df = df_of(&[("de", 31)]);
         assert_eq!(lexical_match_expression("de nuevo", Some(&df), 100, 0.10), Some("\"nuevo\"".to_string()));
@@ -3151,6 +3192,7 @@ mod tests {
     #[test]
     fn the_terms_whose_df_is_read_are_the_folded_non_identifiers_once_each() {
         assert_eq!(df_terms("Configuración de user_id DE núcleo"), vec!["configuracion", "de", "nucleo"]);
+        assert_eq!(df_terms("de claw-garden y main.rs"), vec!["de", "y"]);
     }
 
     // `LEXICAL_SCORE_SQL_PREFIX` claims ?1-?3, so the generated list must

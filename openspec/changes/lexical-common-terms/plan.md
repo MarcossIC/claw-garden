@@ -114,6 +114,12 @@ Un umbral que falla se anota tal cual y no se mueve.
 - H17. Dada una palabra que está en menos del 10 % de todas las filas y en más del 10 % de las del idioma de la consulta, entonces el canal MUST NOT buscar por ella. → `search::tests::a_word_common_only_in_the_query_language_proposes_nothing`
 - H18. Las filas de un idioma MUST NOT contar las borradas. → `fts_vocabulary::tests::the_rows_in_a_language_leave_out_the_deleted_ones`
 
+**Añadido el 2026-12-08, después de medir: las piezas de un nombre con guion o punto nunca son comunes.** `fts_tokens` parte `scarlet-heron` en `scarlet` y `heron`; en el ampliado cada pieza está en muchas filas, el umbral las dejaba fuera y `--lexical-only` perdía la fila que las nombra (A4: 10 mejores y 14 peores, casi todas con un nombre así). En un store real pasa con `claw-garden` o `memory-score-fusion`. Un trozo de la consulta hecho de letras, dígitos y `_` unidos por `-` o `.` en dos partes o más es un nombre, y sus tokens no se clasifican (`name_pieces`). Lo que cuesta: un punto entre dos palabras sin espacio también cuenta como nombre.
+
+- H19. Dado un nombre con guion cuyas piezas son comunes, entonces el canal MUST buscar por sus piezas. → `search::tests::the_pieces_of_a_hyphenated_name_are_never_common`
+- H20. Lo mismo con un nombre con punto. → `search::tests::the_pieces_of_a_dotted_name_are_never_common`
+- H21. La misma palabra fuera de un nombre MUST seguir pudiendo ser común. → `search::tests::a_word_out_of_a_name_can_still_be_common`
+
 ## Pasos
 
 1. Tests H1 a H8 → la función pura que elige los tokens. Commit.
@@ -144,5 +150,16 @@ Un umbral que falla se anota tal cual y no se mueve.
 - 2026-12-08: paso 5. Dos builds de `target-test` con los valores por defecto cambiados sin commitear (base: umbral 1 y peso 0; B: umbral 0,10 y peso 0,1), restaurados con `git checkout` al terminar cada uno. Búsquedas reales sobre una copia nueva del snapshot `pre-migration` por corrida (`docs/eval/real-queries/real-lct-*.jsonl`). El juez (Sonnet, `judge.md`, a ciegas) calificó en 9 tandas los 223 pares sin nota (`new_pool3.py`, `batches3/`, `qrels2/lct-*.jsonl`); ninguno quedó sin nota.
 - 2026-12-08: resultado de la primera medición completa de B (umbral 0,10 contra todas las filas, peso 0,1). Búsquedas reales: lo visible con una memoria útil pasa de 303 a 310 de 343 (10 mejores y 3 peores, p = 0,09: **R1 no**); nDCG@10 de 0,589 a 0,678 (R2 sí); filas visibles +0,1 % y caracteres +0,6 % (R3 sí); de 36 consultas sin nada útil en el top 10 rescata 13. Vista del agente en el golden de 46: tokens de `search_memory` −3,1 % y de `recall_context` +5,2 % (U6 sí); `search.found` 1 mejor y 2 peores (**U3 no**: pide más mejores o iguales que peores); latencia p99 −44 % y −31 % (U7 sí). En el ampliado, `lexical_related` todas a la vista de 0,70 a 0,93 (U1 sí) y `search.found` 5 y 1; `lexical` 30/30 con R@5 y MRR en 1 (U2 sí). Fallan U3, A3 y R1.
 - 2026-12-08: la persona eligió no apagarlo sino arreglar la pérdida que queda, contando lo común contra las filas del idioma de la consulta (ver «Decisión»), y medirlo completo con los mismos umbrales. También eligió abrir lexical-stemming (139) después de cerrar este cambio, medido sobre él. docs-query-language (135) no entra: cambia `search_project`, no la búsqueda de memorias.
+- 2026-12-08: la regla por idioma en `73e8d6bb`. Medición sintética de cero, en ese commit (`docs/eval/results/2026-12-08-real-lct2-*.json`). Con peso 0 sigue sin moverse ningún caso. Con umbral 0,10 y peso 0,1, contra la base del mismo momento:
+  - Golden de 46: recall@1 3 mejores y 1 peor (`es>en`), recall@5 3 y 0, recall@10 0 y 1 (`en>en`, el mismo caso que antes).
+  - `golden-cross`: recall@5 y recall@10 sin cambios (antes 2 peores en cada uno); recall@1 4 peores (antes 5), MRR de 0,713 a 0,672 (antes 0,643).
+  - Ampliado: recall@5 22 y 2, recall@10 15 y 1; ningún subconjunto baja; `lexical_related` de 0,742 a 0,933.
+  - `--lexical-only` en el ampliado: 10 mejores y 14 peores (A4 sigue sin cumplirse).
+  - Con 0,2 y 0,3 vuelven las pérdidas en `golden-cross` (recall@5 2 peores, recall@1 6 y 12).
+- 2026-12-08: vista del agente y búsquedas reales de la regla por idioma (umbral 0,10, peso 0,1), con una base nueva en `73e8d6bb` (`real-lct2-*.jsonl`); el juez calificó en 4 tandas los 87 pares nuevos (`new_pool4.py`, `batches4/`, `qrels2/lct2-*.jsonl`), ninguno sin nota. Contra esa base:
+  - Búsquedas reales: lo visible con una memoria útil pasa de 302 a 311 de 343, 12 mejores y 3 peores, p = 0,035 (**R1 sí**); nDCG@10 de 0,587 a 0,672 (R2 sí); filas +0,0 % y caracteres +0,4 % (R3 sí); de 36 consultas sin nada útil en el top 10 rescata 13. La versión anterior, contra la misma base, da 11 y 3 (p = 0,057).
+  - Vista del agente, golden de 46: tokens de `search_memory` −5,3 % y de `recall_context` +3,3 % (U6 sí); `search.found` 1 mejor y 2 peores (**U3 no**); latencia p99 +14 % y −2 % (U7 sí). Ampliado: `lexical_related` todas a la vista de 0,70 a 0,93 (U1 sí).
+  - Siguen sin cumplirse U3, A3 (en `golden-cross` recall@1 pierde 4 casos, 2 `es>en` y 2 `en>es`, sin pérdidas en recall@5 ni recall@10; en el golden de 46 recall@10 pierde el caso `en>en` de siempre) y A4 (`--lexical-only` 10 y 14).
+- 2026-12-08: la persona eligió activarlo, pero antes proteger los nombres con guion y volver a medir (ver «Decisión»).
 
 ## Verificación
