@@ -141,6 +141,7 @@ pub struct EvalScoringConfig {
     pub importance_clamp_hi: f64,
     pub cosine_floor: Option<f64>,
     pub bm25_weight: f64,
+    pub common_term_ratio: f64,
 }
 
 impl EvalScoringConfig {
@@ -154,6 +155,7 @@ impl EvalScoringConfig {
             },
             cosine_floor: self.cosine_floor,
             bm25_weight: self.bm25_weight,
+            common_term_ratio: self.common_term_ratio,
             ..ScoringConfig::DEFAULT
         }
     }
@@ -186,6 +188,13 @@ impl EvalScoringConfig {
         self.bm25_weight = weight;
         self
     }
+
+    /// Sets the share of indexed rows past which a query term no longer
+    /// proposes lexical candidates, for a sweep point.
+    pub fn with_common_term_ratio(mut self, ratio: f64) -> Self {
+        self.common_term_ratio = ratio;
+        self
+    }
 }
 
 impl Default for EvalScoringConfig {
@@ -198,6 +207,7 @@ impl Default for EvalScoringConfig {
             importance_clamp_hi: imp.clamp_hi,
             cosine_floor: ScoringConfig::DEFAULT.cosine_floor,
             bm25_weight: ScoringConfig::DEFAULT.bm25_weight,
+            common_term_ratio: ScoringConfig::DEFAULT.common_term_ratio,
         }
     }
 }
@@ -470,9 +480,10 @@ impl EvalStore {
     }
 
     /// Row ids for `query_text` ranked by the lexical channel alone (bm25 over
-    /// `memory_fts`), never consulting a vector. Empty when no row matches.
-    pub async fn lexical_search(&self, query_text: &str, agent_id: &str, k: usize) -> Vec<i64> {
-        lexical_channel_only(&self.0, query_text, agent_id, k, ScoringConfig::DEFAULT.common_term_ratio).await
+    /// `memory_fts`), never consulting a vector, with the query's common terms
+    /// left out past `common_term_ratio`. Empty when no row matches.
+    pub async fn lexical_search(&self, query_text: &str, agent_id: &str, k: usize, common_term_ratio: f64) -> Vec<i64> {
+        lexical_channel_only(&self.0, query_text, agent_id, k, common_term_ratio).await
     }
 
     /// Drops and recreates `memory_fts` with a different tokenizer. Eval-only
@@ -2240,6 +2251,15 @@ mod tests {
     }
 
     #[test]
+    fn with_common_term_ratio_overrides_only_the_common_term_ratio() {
+        let base = EvalScoringConfig::default();
+        let narrowed = base.with_common_term_ratio(0.1);
+        assert_eq!(narrowed.common_term_ratio, 0.1);
+        assert_eq!(EvalScoringConfig { common_term_ratio: base.common_term_ratio, ..narrowed }, base);
+        assert_eq!(narrowed.into_scoring_config().common_term_ratio, 0.1);
+    }
+
+    #[test]
     fn with_bm25_weight_overrides_only_the_bm25_weight() {
         let base = EvalScoringConfig::default();
         let weighted = base.with_bm25_weight(0.3);
@@ -3665,11 +3685,11 @@ second
         let word = store.insert("a", "the ferry schedule for zanzibar", "chat_message", 3.0, far, 0).await.unwrap();
         let near = store.insert("a", "the ferry schedule for the island", "chat_message", 3.0, query.clone(), 0).await.unwrap();
 
-        assert_eq!(store.lexical_search("zanzibar", "a", 10).await, vec![word]);
-        let both = store.lexical_search("ferry schedule", "a", 10).await;
+        assert_eq!(store.lexical_search("zanzibar", "a", 10, 1.0).await, vec![word]);
+        let both = store.lexical_search("ferry schedule", "a", 10, 1.0).await;
         assert_eq!(both.len(), 2, "{both:?}");
         assert!(both.contains(&near));
-        assert!(store.lexical_search("zanzibar", "someone-else", 10).await.is_empty());
+        assert!(store.lexical_search("zanzibar", "someone-else", 10, 1.0).await.is_empty());
         store.close().await.unwrap();
     }
 }

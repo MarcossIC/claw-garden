@@ -56,6 +56,12 @@ pub struct Cli {
     /// relevance for the normalized bm25, in `[0, 1]`. Empty by default, same
     /// reasoning as `sweep_imp`.
     pub sweep_bm25_weight: Vec<f64>,
+    /// Each repetition of `--sweep-common-ratio <r>`, one candidate share of
+    /// indexed rows past which a query term no longer proposes lexical
+    /// candidates, in `(0, 1]`. Empty by default, same reasoning as
+    /// `sweep_imp`. The one sweep `--lexical-only` takes: it changes the
+    /// channel that arm measures.
+    pub sweep_common_ratio: Vec<f64>,
     /// `--fts-tokenizer <name>` — swaps `memory_fts`'s tokenizer for this run
     /// only, via `EvalStore::recreate_fts_with_tokenizer`. `None` by default,
     /// same shape as `--tag`: a single optional value, not a sweep axis of
@@ -137,17 +143,19 @@ pub enum CliError {
     InvalidSweepLexical(String),
     #[error("invalid --sweep-bm25-weight value '{0}', expected a number from 0 to 1")]
     InvalidSweepBm25Weight(String),
-    #[error("--follow-up is mutually exclusive with the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --fts-tokenizer)")]
+    #[error("invalid --sweep-common-ratio value '{0}', expected a number above 0 and at most 1")]
+    InvalidSweepCommonRatio(String),
+    #[error("--follow-up is mutually exclusive with the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --fts-tokenizer)")]
     FollowUpWithSweep,
-    #[error("--agent-view is mutually exclusive with --follow-up and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --fts-tokenizer)")]
+    #[error("--agent-view is mutually exclusive with --follow-up and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --fts-tokenizer)")]
     AgentViewWithOtherMode,
-    #[error("--docs is mutually exclusive with --audit, --follow-up, --agent-view and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --fts-tokenizer)")]
+    #[error("--docs is mutually exclusive with --audit, --follow-up, --agent-view and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --fts-tokenizer)")]
     DocsWithOtherMode,
     #[error("--root is only meaningful with --docs")]
     RootWithoutDocs,
     #[error("--no-cache is only meaningful with --docs")]
     NoCacheWithoutDocs,
-    #[error("--lexical-only is mutually exclusive with --agent-view, --follow-up, --docs and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --fts-tokenizer)")]
+    #[error("--lexical-only is mutually exclusive with --agent-view, --follow-up, --docs and the sweep flags but --sweep-common-ratio (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --fts-tokenizer)")]
     LexicalOnlyWithOtherMode,
     #[error("--fail-on-regression is only meaningful with --diff")]
     FailOnRegressionWithoutDiff,
@@ -191,6 +199,11 @@ OPTIONS:
                          Repeatable. Adds one candidate weight, from 0 to 1, for the
                          normalized bm25 in the memory score. Zero repetitions leaves
                          the weight at its default.
+    --sweep-common-ratio <r>
+                         Repeatable. Adds one candidate share of indexed rows, above 0
+                         and at most 1, past which a query term no longer proposes
+                         lexical candidates; 1 keeps every term. Zero repetitions
+                         leaves the share at its default. Also taken by --lexical-only.
     --fts-tokenizer <name>
                          Swaps memory_fts's tokenizer for this run only (allowed:
                          'unicode61 remove_diacritics 2', 'trigram'). Absent by default,
@@ -358,6 +371,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
     let mut sweep_cos_floor: Vec<f64> = Vec::new();
     let mut sweep_lexical: Vec<usize> = Vec::new();
     let mut sweep_bm25_weight: Vec<f64> = Vec::new();
+    let mut sweep_common_ratio: Vec<f64> = Vec::new();
     let mut fts_tokenizer: Option<String> = None;
     let mut follow_up = false;
     let mut agent_view = false;
@@ -468,6 +482,17 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
                     .ok_or_else(|| CliError::InvalidSweepBm25Weight(value.clone()))?;
                 sweep_bm25_weight.push(weight);
             }
+            "--sweep-common-ratio" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| CliError::MissingValue("--sweep-common-ratio".to_string()))?;
+                let ratio: f64 = value
+                    .parse()
+                    .ok()
+                    .filter(|r: &f64| *r > 0.0 && *r <= 1.0)
+                    .ok_or_else(|| CliError::InvalidSweepCommonRatio(value.clone()))?;
+                sweep_common_ratio.push(ratio);
+            }
             "--fts-tokenizer" => {
                 let value = args
                     .next()
@@ -504,6 +529,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
             || !sweep_cos_floor.is_empty()
             || !sweep_lexical.is_empty()
             || !sweep_bm25_weight.is_empty()
+            || !sweep_common_ratio.is_empty()
             || fts_tokenizer.is_some())
     {
         return Err(CliError::FollowUpWithSweep);
@@ -515,6 +541,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
             || !sweep_cos_floor.is_empty()
             || !sweep_lexical.is_empty()
             || !sweep_bm25_weight.is_empty()
+            || !sweep_common_ratio.is_empty()
             || fts_tokenizer.is_some())
     {
         return Err(CliError::AgentViewWithOtherMode);
@@ -528,6 +555,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
             || !sweep_cos_floor.is_empty()
             || !sweep_lexical.is_empty()
             || !sweep_bm25_weight.is_empty()
+            || !sweep_common_ratio.is_empty()
             || fts_tokenizer.is_some())
     {
         return Err(CliError::DocsWithOtherMode);
@@ -567,6 +595,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
         sweep_cos_floor,
         sweep_lexical,
         sweep_bm25_weight,
+        sweep_common_ratio,
         fts_tokenizer,
         follow_up,
         agent_view,
@@ -847,6 +876,44 @@ mod tests {
     #[test]
     fn sweep_imp_is_empty_by_default() {
         assert!(run_cli(&["--fake"]).sweep_imp.is_empty());
+    }
+
+    #[test]
+    fn sweep_common_ratio_is_empty_by_default() {
+        assert!(run_cli(&["--fake"]).sweep_common_ratio.is_empty());
+    }
+
+    #[test]
+    fn sweep_common_ratio_is_repeatable_and_parses_each_value() {
+        let cli = run_cli(&["--fake", "--sweep-common-ratio", "0.1", "--sweep-common-ratio", "1"]);
+        assert_eq!(cli.sweep_common_ratio, vec![0.1, 1.0]);
+    }
+
+    #[test]
+    fn sweep_common_ratio_outside_zero_to_one_is_an_error() {
+        for value in ["0", "-0.1", "1.5", "x"] {
+            let err = parse(argv(&["--fake", "--sweep-common-ratio", value])).expect_err("must error");
+            assert_eq!(err, CliError::InvalidSweepCommonRatio(value.to_string()));
+        }
+    }
+
+    #[test]
+    fn sweep_common_ratio_conflicts_with_follow_up_agent_view_and_docs() {
+        for (mode, expected) in [
+            ("--follow-up", CliError::FollowUpWithSweep),
+            ("--agent-view", CliError::AgentViewWithOtherMode),
+            ("--docs", CliError::DocsWithOtherMode),
+        ] {
+            let err = parse(argv(&["--fake", mode, "--sweep-common-ratio", "0.1"])).expect_err("must conflict");
+            assert_eq!(err, expected, "{mode}");
+        }
+    }
+
+    #[test]
+    fn lexical_only_takes_the_common_ratio_sweep() {
+        let cli = run_cli(&["--fake", "--lexical-only", "--sweep-common-ratio", "0.1"]);
+        assert!(cli.lexical_only);
+        assert_eq!(cli.sweep_common_ratio, vec![0.1]);
     }
 
     #[test]

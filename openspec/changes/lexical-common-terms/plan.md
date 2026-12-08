@@ -125,5 +125,7 @@ Un umbral que falla se anota tal cual y no se mueve.
 - 2026-12-08: la lectura del número de filas y del df quedó en un módulo propio, `store/fts_vocabulary.rs`, que también usa el ancla de 136 (`store/bm25_anchor.rs`). El plan no lo nombraba entre los archivos que cambian. Va en `store/` porque sólo depende de SQLite, como el ancla.
 - 2026-12-08: dos tests que el plan no listaba: `at_most_sixteen_rare_terms_enter` (H7 tenía dos afirmaciones) y `a_repeated_rare_term_enters_once`. Un término raro repetido entra una vez, porque FTS5 suma el bm25 de cada frase del OR y un repetido contaría doble. `the_terms_whose_df_is_read_are_the_folded_non_identifiers_once_each` prueba qué términos se leen.
 - 2026-12-08: `rag-eval --lexical-only` pasa por `lexical_channel_only`, que ahora recibe el umbral. Hasta el paso 3 le llega el valor por defecto.
+- 2026-12-08: pasos 1 y 2 en `f6231e5b`.
+- 2026-12-08: `--sweep-common-ratio` es el único barrido que acepta `--lexical-only`, porque cambia el canal que ese brazo mide (A4 lo necesita). Cada valor escribe su propio archivo, con el tag `lexical-only_common<r>`.
 
 ## Verificación
