@@ -163,7 +163,12 @@ pub enum CliError {
     BackgroundWithOtherMode,
     #[error("--keep-store is mutually exclusive with --background, --agent-view and --docs, which always remove their store")]
     KeepStoreWithOtherMode,
+    #[error("--fts-tokenizer trigram takes no --sweep-common-ratio under 1: the common-term filter counts whole words, which a trigram index does not hold")]
+    TrigramWithCommonRatio,
 }
+
+/// The `--fts-tokenizer` whose index holds trigrams, not words.
+pub const TRIGRAM_TOKENIZER: &str = "trigram";
 
 pub const HELP_TEXT: &str = "\
 rag-eval - retrieval-quality measurement harness for Claw Garden's memory subsystem
@@ -210,7 +215,10 @@ OPTIONS:
                          which leaves the store on the tokenizer the migration applied.
                          A run that passes this writes to its own results filename and
                          records the tokenizer in the file, so two runs differing only
-                         in this flag stay comparable side by side.
+                         in this flag stay comparable side by side. Under 'trigram' every
+                         query term proposes candidates (a common-term share of 1): the
+                         filter counts whole words, which a trigram index does not hold,
+                         so a --sweep-common-ratio under 1 is refused.
     --force             Allow overwriting an existing results file for the same date+config
     --keep-store        Leave the store a run seeds in the system temp directory and print
                          its path, to open the database behind a number. Without it the run
@@ -571,6 +579,9 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
             || fts_tokenizer.is_some())
     {
         return Err(CliError::LexicalOnlyWithOtherMode);
+    }
+    if fts_tokenizer.as_deref() == Some(TRIGRAM_TOKENIZER) && sweep_common_ratio.iter().any(|&ratio| ratio < 1.0) {
+        return Err(CliError::TrigramWithCommonRatio);
     }
     if fail_on_regression {
         return Err(CliError::FailOnRegressionWithoutDiff);
@@ -1072,6 +1083,16 @@ mod tests {
         let err = parse(argv(&["--fake", "--follow-up", "--sweep-cos-floor", "0.86"]))
             .expect_err("--follow-up + --sweep-cos-floor must be rejected");
         assert_eq!(err, CliError::FollowUpWithSweep);
+    }
+
+    #[test]
+    fn trigram_refuses_a_common_ratio_under_one() {
+        let err = parse(argv(&["--fake", "--fts-tokenizer", "trigram", "--sweep-common-ratio", "1", "--sweep-common-ratio", "0.1"]))
+            .expect_err("trigram + a common ratio under 1 must be rejected");
+        assert_eq!(err, CliError::TrigramWithCommonRatio);
+        assert_eq!(run_cli(&["--fake", "--fts-tokenizer", "trigram", "--sweep-common-ratio", "1"]).sweep_common_ratio, vec![1.0]);
+        let unicode = run_cli(&["--fake", "--fts-tokenizer", "unicode61 remove_diacritics 2", "--sweep-common-ratio", "0.1"]);
+        assert_eq!(unicode.sweep_common_ratio, vec![0.1]);
     }
 
     #[test]

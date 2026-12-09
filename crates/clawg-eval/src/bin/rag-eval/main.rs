@@ -652,13 +652,14 @@ async fn measure(
     // the pre-channel numbers is what `--sweep-lexical 0` is for, and every
     // results file records the `k_pool.lexical` that produced it, so the two
     // are never confusable after the fact.
-    let grid = build_grid(
+    let mut grid = build_grid(
         &cli.sweep_imp,
         &cli.sweep_cos_floor,
         &cli.sweep_lexical,
         &cli.sweep_bm25_weight,
         &cli.sweep_common_ratio,
     );
+    keep_every_term_under_trigram(&mut grid, cli.fts_tokenizer.as_deref());
     let is_sweep =
         !cli.sweep_imp.is_empty()
             || !cli.sweep_cos_floor.is_empty()
@@ -862,7 +863,7 @@ async fn measure(
         let index = report::SweepIndex {
             date,
             mode,
-            tag: run_tag.clone(),
+            tag: sweep_index_tag(run_tag.as_deref(), cli.lexical_only),
             model_id,
             git_sha,
             points: sweep_points,
@@ -1428,15 +1429,46 @@ fn point_slug(point: &GridPoint) -> Option<String> {
         parts.push(if n == 0 { "lexoff".to_string() } else { format!("lex{n}") });
     }
     if let Some(weight) = point.bm25_weight {
-        parts.push(format!("bm25w{weight:.2}"));
+        parts.push(format!("bm25w{}", axis_value(weight)));
     }
     if let Some(ratio) = point.common_ratio {
-        parts.push(format!("common{ratio:.2}"));
+        parts.push(format!("common{}", axis_value(ratio)));
     }
     if parts.is_empty() {
         None
     } else {
         Some(parts.join("_"))
+    }
+}
+
+/// `value` with two decimals, as the filenames have always named it, or
+/// with every decimal it needs when two would name another value too
+/// (0.101 and 0.102 are both 0.10).
+fn axis_value(value: f64) -> String {
+    let short = format!("{value:.2}");
+    if short.parse::<f64>() == Ok(value) {
+        short
+    } else {
+        value.to_string()
+    }
+}
+
+/// The tag of a sweep's index: the run's, behind `lexical-only` when the run
+/// ranked by the lexical channel alone, so that arm's index never takes the
+/// name of a full sweep's.
+fn sweep_index_tag(run_tag: Option<&str>, lexical_only: bool) -> Option<String> {
+    fold_tag(run_tag, lexical_only.then_some(LEXICAL_ONLY_SLUG))
+}
+
+/// Gives every point of a run on a trigram index a common-term share of 1.
+/// The filter counts the whole words of the query, and a trigram index holds
+/// none, only pieces of three letters: a term of three letters would be
+/// counted as a piece of longer words and every other term not at all.
+fn keep_every_term_under_trigram(grid: &mut [GridPoint], tokenizer: Option<&str>) {
+    if tokenizer == Some(cli::TRIGRAM_TOKENIZER) {
+        for point in grid {
+            point.scoring = point.scoring.with_common_term_ratio(1.0);
+        }
     }
 }
 
@@ -3120,6 +3152,7 @@ mod tests {
 
         assert_eq!(default_run["fts_tokenizer"], serde_json::json!(MIGRATION_FTS_TOKENIZER));
         assert_eq!(trigram_run["fts_tokenizer"], serde_json::json!("trigram"));
+        assert_eq!(trigram_run["scoring_config"]["common_term_ratio"], serde_json::json!(1.0));
 
         // Both halves of a tokenizer comparison are meaningless unless the
         // lexical channel was actually queried — a tokenizer only changes how
@@ -3555,6 +3588,41 @@ mod tests {
         assert_eq!(arm_slug(true, &swept[0]), Some("lexical-only_common0.10".to_string()));
         assert_eq!(arm_slug(false, &swept[0]), Some("common0.10".to_string()));
         assert_eq!(arm_slug(false, &plain[0]), None);
+    }
+
+    #[test]
+    fn the_sweep_index_of_a_lexical_only_run_has_its_own_name() {
+        assert_eq!(sweep_index_tag(None, false), None, "a full sweep keeps its index name");
+        assert_eq!(sweep_index_tag(Some("t"), false), Some("t".to_string()));
+        assert_eq!(sweep_index_tag(None, true), Some(LEXICAL_ONLY_SLUG.to_string()));
+        assert_eq!(sweep_index_tag(Some("t"), true), Some(format!("t-{LEXICAL_ONLY_SLUG}")));
+    }
+
+    #[test]
+    fn close_weights_and_ratios_name_different_files() {
+        let slugs: Vec<Option<String>> = build_grid(&[], &[], &[], &[0.101, 0.102], &[0.101, 0.102, 0.1]).iter().map(point_slug).collect();
+        assert_eq!(
+            slugs,
+            [
+                "bm25w0.101_common0.101",
+                "bm25w0.101_common0.102",
+                "bm25w0.101_common0.10",
+                "bm25w0.102_common0.101",
+                "bm25w0.102_common0.102",
+                "bm25w0.102_common0.10",
+            ]
+            .map(|s| Some(s.to_string()))
+        );
+    }
+
+    #[test]
+    fn a_trigram_run_keeps_every_term() {
+        let mut grid = build_grid(&[], &[], &[], &[], &[]);
+        keep_every_term_under_trigram(&mut grid, None);
+        assert_eq!(grid[0].scoring.common_term_ratio, EvalScoringConfig::default().common_term_ratio);
+        keep_every_term_under_trigram(&mut grid, Some(cli::TRIGRAM_TOKENIZER));
+        assert_eq!(grid[0].scoring.common_term_ratio, 1.0);
+        assert_eq!(point_slug(&grid[0]), None, "the default point keeps its filename");
     }
 
     #[test]
