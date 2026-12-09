@@ -35,6 +35,7 @@ La tabla tiene sólo lo que todavía no está en `changes/archive/`. Las filas d
 | 149 | [snapshot-footprint](changes/snapshot-footprint/exploration.md) | transversal | L (B, comprimir) – sin código (D, el sistema de archivos) | 147 y 148 aplicados | en cola, etapa 3 del [ROADMAP](ROADMAP.md#almacenamiento-2-gb-a-fines-de-2029); cada snapshot es una copia entera de `memory.db`. Comprime si la proyección a fines de 2029 sigue pasando 2 GB; D se puede aplicar ya |
 | 150 | [vector-int8](changes/vector-int8/exploration.md) | 1 y 3 | L, con puerta de `rag-eval` | las etapas 1 a 3; se mide con 97 | en cola, etapa 4; el vector float32 es la mitad de cada memoria. int8 con una escala global propia (la de `vec_quantize_int8` es demasiado gruesa), primero los de docs; abre si la proyección sigue pasando 2 GB y `rag-eval --diff` pasa |
 | 151 | [storage-extras](changes/storage-extras/exploration.md) | transversal | S (C) – M (A) – L (B) | —; etapa 5 | en cola, con puerta por parte; la alternativa planificable de H7, H8 y H9: sin vector en las revisiones viejas con re-embebido diferido al revivir, el hash en binario, el log truncado en caliente |
+| 158 | [bm25-same-language](changes/bm25-same-language/plan.md) | 1 | L: un cambio de ranking con puerta medida | 136 y 137, sobre los que se mide | plan aprobado el 2026-12-08. Una memoria escrita en el otro idioma que la consulta se puntúa sin el término BM25, que hoy la castiga porque casi nunca comparte palabras con la consulta; detrás de un campo apagado hasta medir |
 
 Objetivos del producto:
 

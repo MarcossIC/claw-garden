@@ -1,0 +1,94 @@
+# bm25-same-language — Plan
+
+Corre en: local · Necesita a la persona: para aprobar el plan y para correr el juez de las búsquedas reales
+
+## Problema
+
+Desde 0.109.0 cada hit con coseno re-escalado sobre el piso vale `(1 − w)·cos' + w·bm25'`, con `w = 0,1` (`crates/clawg-core/src/memory/retrieval/score.rs:294`, `:199`). Un hit que el canal léxico no trajo tiene `bm25' = 0` (`search.rs:531`, `:1284`), así que su relevancia baja a `0,9·cos'`, mientras una fila que comparte palabras con la consulta suma hasta `0,1`.
+
+Una memoria escrita en otro idioma que la pregunta casi nunca comparte palabras con ella. Por eso el término la castiga siempre: pierde un 10 % frente a las filas del idioma de la pregunta, que además suman su `bm25'`. Es lo que midieron los dos cambios que lo encendieron:
+
+- memory-score-fusion (136), con `w = 0,1`: recall@10 del golden de 46 perdió 5 casos, 4 de ellos preguntas en español con la respuesta en inglés (`es>en`), desplazadas por filas que comparten palabras con la pregunta ([Verificación](../archive/2026-12-07-memory-score-fusion/plan.md#verificación)).
+- lexical-common-terms (137), lo que salió en 0.109.0: recall@1 pierde 3 casos en `golden-cross` y 1 `es>en` en el golden de 46, y el MRR de `golden-cross` baja de 0,713 a 0,683 ([Verificación](../archive/2026-12-08-lexical-common-terms/plan.md#verificación)). La persona lo aceptó con esos números.
+
+Las dos mediciones dejaron anotada la misma forma del cambio: no sumar el término cuando la pregunta y la memoria están en idiomas distintos.
+
+Los dos idiomas ya se conocen. Cada fila guarda el suyo al insertarse (`memory.lang`, V22; `store_insert.rs:485`, `language::detect` sobre el texto guardado), con `en`, `es`, `und` o NULL hasta que el mantenimiento la clasifica. La consulta se detecta con la misma función (`search.rs:915`).
+
+## Objetivo y fuera de alcance
+
+Sirve al objetivo 1: encontrar mejor lo guardado. Una fila escrita en el otro idioma que la consulta se puntúa como si el término no existiera, con `cos'` entero, y las demás como hoy. Detrás de un campo de `ScoringConfig`, apagado hasta medir, para que la base y la variante se corran con el mismo binario.
+
+Fuera de alcance:
+- Cambiar `bm25_weight`, `common_term_ratio`, el piso de coseno o el bono léxico.
+- Qué filas trae el canal léxico: sigue igual, en los dos idiomas.
+- La búsqueda de docs (`search_project`), que no usa el término.
+- Mejorar el detector de idioma o clasificar las filas que siguen en NULL.
+- La línea del otro idioma del puente (LP8 de `specs/mcp`).
+
+## Hecho
+
+- H1. Dada una consulta con idioma detectado y una fila sobre el piso con `lang` del otro idioma (`en` frente a `es`), con el campo encendido, su relevancia MUST ser `cos'`, bit a bit la que tendría con `w = 0`. → `score::tests::a_row_in_the_other_language_gets_no_bm25_term`
+- H2. Dada una fila en el idioma de la consulta, con el campo encendido, su relevancia MUST ser `(1 − w)·cos' + w·bm25'`, como hoy. → `score::tests::a_row_in_the_query_language_keeps_the_bm25_term`
+- H3. Dada una consulta sin idioma detectado, o una fila con `lang` en `und` o NULL, su relevancia MUST ser la de hoy. → `score::tests::an_unknown_language_keeps_the_bm25_term`
+- H4. Con el campo apagado, el score de cualquier hit MUST ser bit a bit el de hoy, en cualquier idioma. → `score::tests::the_language_gate_off_scores_as_today`
+- H5. Una fila bajo el piso MUST seguir en 0 con el campo encendido, en cualquier idioma. → `score::tests::a_row_below_the_floor_stays_at_zero_in_any_language`
+- H6. En una búsqueda real sobre un store con filas en los dos idiomas, una fila del otro idioma MUST llegar al puntaje con su idioma marcado, tanto por el brazo de vectores como por el de candidatos léxicos. → `search::tests::both_arms_mark_a_row_in_the_other_language`
+- H7. `rag-eval` MUST aceptar `--sweep-bm25-same-language`, que corre cada caso con el campo apagado y encendido y los reporta como dos puntos del barrido, con el valor en `scoring_config` del JSON. → `cli::tests::the_same_language_sweep_parses` y `report::tests::the_scoring_config_carries_the_language_gate`
+- H8. `ScoringConfig::DEFAULT` MUST llevar el valor que fije la regla de decisión, y un test lo fija con el aviso de volver a medir, como `bm25_weight` (`score.rs:438`). → `score::tests::the_default_scoring_config_is_pinned`
+- No cambia nada fuera de `memory/retrieval/score.rs`, `memory/retrieval/search.rs`, `crates/clawg-eval/src/bin/rag-eval/` y `openspec/specs/retrieval/spec.md`.
+- No se afloja ni se borra ningún test existente.
+
+## Medición
+
+Con el modelo real, el build de debug de `target-test` y una corrida por vez. La base es 0.109.1 con el campo apagado (`w = 0,1`, `common_term_ratio = 0,1`), corrida en el mismo momento que la variante, porque el decaimiento lee el reloj. Golden de 46, golden ampliado y `golden-cross.json`, en corrida normal y en `--agent-view`.
+
+Los umbrales se fijan antes de medir:
+
+| # | Métrica | Umbral |
+|---|---|---|
+| L1 | recall@1 de las filas de par cruzado (`es>en`, `en>es`) de `--diff`, en el golden de 46 y en `golden-cross` juntos | más casos mejores que peores |
+| L2 | recall@5 de las filas del mismo idioma (`es>es`, `en>en`) en los dos golden | ninguna pierde un caso |
+| L3 | MRR de `golden-cross` | sube |
+| U1 | `lexical_related` con todas las esperadas a la vista | no baja de la base |
+| U2 | `lexical` | 30/30, R@5 ≥ 0,90, MRR ≥ 0,80 |
+| U3 | golden de 46, recall@5 y `search.found` | más casos mejores o iguales que peores, a lo sumo 2 peores y ninguna primaria `regressed` |
+| U4 | R@5 de cada subconjunto del ampliado | no baja |
+| U6 | tokens medios de `search_memory` y `recall_context` | a lo sumo +10 % |
+| U7 | latencia p99 de `--agent-view` | a lo sumo +20 % |
+
+L1 a L3 son el objetivo del cambio. U1 a U7 son los umbrales de 136 y 137 sin tocar, para que la variante no rompa lo que esos dos ganaron. R1 no pide 6 netas, como en 136: el cambio sólo mueve filas del otro idioma, y en las búsquedas reales se le pide que no empeore.
+
+**Búsquedas reales**, con la tubería de 157 (`docs/eval/real-queries/`, fuera de git): una copia nueva del snapshot `pre-migration` de prod en un home temporal, el daemon de `target-test`, `--profile dev` y `--port 0`. Prod no se abre. El juez (Sonnet, `judge.md`, a ciegas) califica sólo los pares que todavía no tienen nota.
+
+| # | Métrica | Umbral |
+|---|---|---|
+| R1 | consultas cuyo resultado visible trae una memoria útil | no hay más peores que mejores |
+| R2 | nDCG@10 medio | no baja |
+| R3 | filas y caracteres visibles por consulta | a lo sumo +10 % |
+
+**Regla de decisión:** si la variante cumple L1 a L3, U1 a U7 y R1 a R3, el campo queda encendido por defecto. Si no, queda apagado y el código se revierte, como lexical-stemming. Un umbral que falla se anota tal cual y no se mueve.
+
+## Decisión
+
+Lo que falta decidir es qué significa «no sumar el término» con una suma convexa.
+
+- **Elegido: la fila del otro idioma vale `cos'` entero.** Es lo que haría la búsqueda si el término no existiera para ella. Ataca la pérdida medida: la respuesta en inglés deja de perder el 10 % frente a las filas en español que comparten palabras con la pregunta.
+- **Descartado: dejarle `bm25' = 0`.** Se escribe con un `if`, pero no cambia nada: una fila del otro idioma ya tiene `bm25'` casi siempre en 0, porque no comparte palabras con la consulta, y sigue valiendo `0,9·cos'`.
+- **Descartado: apagar el término para toda la consulta cuando el store tiene filas en los dos idiomas.** Le saca a las consultas del mismo idioma lo que ganaron en 136 y 137 (nDCG@10 de 0,582 a 0,670 en las búsquedas reales).
+
+El riesgo del elegido es el inverso: una fila en inglés gana un 10 % frente a una en español sin palabras compartidas, en una pregunta en español. L2 lo vigila.
+
+## Pasos
+
+1. H1 a H5 y H8 fallan → `RawHit` gana el idioma de la fila frente al de la consulta, `ScoringConfig` gana el campo (apagado) y `score()` saltea el término para la fila del otro idioma. La spec `retrieval` dice la regla. Un commit.
+2. H6 falla → las dos consultas de candidatos traen `m.lang`, y la búsqueda detecta el idioma de la consulta una vez y marca cada hit. Un commit.
+3. H7 falla → `rag-eval` gana `--sweep-bm25-same-language`. Un commit.
+4. Medir los sintéticos y las búsquedas reales, anotarlo en Verificación y fijar el valor por la regla de decisión (H8), o revertir. Un commit.
+5. La suite y los dos clippy, la revisión de dos revisores, el archivo y la subida del minor.
+
+## Registro
+
+- 2026-12-08: la persona aprobó el plan («Si avanza con la validacion») y con eso el juez de las búsquedas reales.
+
+## Verificación

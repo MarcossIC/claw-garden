@@ -1,0 +1,10 @@
+change: bm25-same-language
+objective: "1"
+depends_on: []
+phase: apply  # plan aprobado por la persona el 2026-12-08
+artifacts:
+  plan: done
+  apply: pending
+  verify: pending
+  archive: pending
+updated: 2026-12-08
