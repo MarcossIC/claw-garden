@@ -467,26 +467,26 @@ rag-eval (--fake | --real) --lexical-only [--sweep-common-ratio <r>]... [--tag <
 
 `--lexical-only` MUST ordenar cada caso por el canal léxico solo: la misma consulta FTS5 y el mismo orden `bm25` que la búsqueda completa (`lexical_candidates`, `crates/clawg-core/src/memory/retrieval/search.rs`), con la consulta tal cual, sin vectores ni puntaje, y hasta 10 filas (`EvalStore::lexical_search`, `crates/clawg-core/src/eval_api.rs`). Deja fuera los términos comunes con el umbral del punto (`common_term_ratio`, ver la [spec `retrieval`](../retrieval/spec.md#el-canal-léxico-de-memorias-deja-fuera-los-términos-comunes)): el valor por defecto, o cada `--sweep-common-ratio`. Si FTS falla, el caso queda sin filas, sin aviso.
 
-El resultado MUST llevar el tag `lexical-only` (`LEXICAL_ONLY_SLUG`, `main.rs`), y con `--tag X`, `X-lexical-only`, en un archivo que `--diff` compara con cualquier otro. Con `--sweep-common-ratio r` el tag MUST ser `lexical-only_common<r>`, uno por valor (`arm_slug`). El índice de un barrido del brazo MUST llevar `lexical-only`, o `X-lexical-only` con `--tag X` (`sweep_index_tag`), y nunca el nombre del índice de un barrido completo, que no cambia. `similarity` se sigue calculando. El flag MUST NOT combinarse con `--agent-view`, `--follow-up`, `--docs`, los otros barridos ni `--fts-tokenizer` (`cli.rs`). Con `--audit` sí se puede.
+El resultado MUST llevar el tag `lexical-only` (`LEXICAL_ONLY_SLUG`, `main.rs`), y con `--tag X`, `X-lexical-only`, en un archivo que `--diff` compara con cualquier otro. Con `--sweep-common-ratio r` el tag MUST ser `lexical-only_common<r>`, uno por valor (`arm_slug`). El índice de un barrido del brazo MUST llamarse `<fecha>-<modo>[-X]-sweep-lexical-only.json` y llevar `"arm": "lexical-only"`, con el tag de la corrida aparte (`sweep_index_filename`, `report.rs`): el brazo va después de `sweep`, donde ningún tag llega, así que el índice de un barrido completo, que no cambia, termina en `-sweep.json` aunque su tag sea `lexical-only`. `similarity` se sigue calculando. El flag MUST NOT combinarse con `--agent-view`, `--follow-up`, `--docs`, los otros barridos ni `--fts-tokenizer` (`cli.rs`). Con `--audit` sí se puede.
 
 #### Escenario: umbral de términos comunes
 - GIVEN `--lexical-only --sweep-common-ratio 0.1`
-- THEN cada caso se ordena con el canal que deja fuera los términos de más del 10 % de las filas, y el archivo lleva el tag `lexical-only_common0.10`
+- THEN cada caso se ordena con el canal que deja fuera los términos de más del 10 % de las filas, salvo un caso cuyos términos pasan todos el 10 %, que busca con la expresión de siempre, y el archivo lleva el tag `lexical-only_common0.10`
 
 #### Escenario: palabra exacta
 - GIVEN dos filas, una con la palabra `zanzibar` y otra sin ella pero con un vector más cercano
 - WHEN se busca `zanzibar` con `--lexical-only`
 - THEN sólo aparece la fila con la palabra
 
-**Tests:** `lexical_search_ranks_by_bm25_without_vectors` (`eval_api.rs`); `lexical_only_conflicts_with_the_other_arms` y `lexical_only_takes_the_common_ratio_sweep` (`cli.rs`); `a_lexical_only_run_writes_a_tagged_file_that_diffs`, `a_lexical_only_arm_carries_its_common_ratio_in_its_tag` y `the_sweep_index_of_a_lexical_only_run_has_its_own_name` (`main.rs`).
+**Tests:** `lexical_search_ranks_by_bm25_without_vectors` (`eval_api.rs`); `lexical_only_conflicts_with_the_other_arms` y `lexical_only_takes_the_common_ratio_sweep` (`cli.rs`); `a_lexical_only_run_writes_a_tagged_file_that_diffs`, `a_lexical_only_arm_carries_its_common_ratio_in_its_tag` (`main.rs`); `a_sweep_arm_is_named_apart_from_any_tag` (`report.rs`).
 
 ## Nombres de los barridos de peso y umbral, y el tokenizer trigram
 
-Cada punto de `--sweep-bm25-weight w` y `--sweep-common-ratio r` MUST nombrar su archivo con `bm25w<w>` y `common<r>` con dos decimales, como siempre, salvo cuando dos decimales nombrarían también otro valor: entonces con todos los que el valor necesita (`0.101` y `0.102`, no los dos `0.10`; `axis_value`, `main.rs`).
+Cada punto de `--sweep-bm25-weight w` y `--sweep-common-ratio r` MUST nombrar su archivo con `bm25w<w>` y `common<r>` con dos decimales, como siempre, salvo cuando dos decimales nombrarían también otro valor: entonces con la más corta de su forma decimal y su forma con exponente, que se leen las dos como el mismo valor (`0.101` y `0.102`, no los dos `0.10`; `1e-10`, no diez ceros; `axis_value`, `main.rs`).
 
 `--fts-tokenizer trigram` MUST rechazar un `--sweep-common-ratio` menor que 1 (`TrigramWithCommonRatio`, `cli.rs`), y cada punto de una corrida sobre trigram MUST buscar con un umbral de 1, que el `scoring_config` del resultado registra (`keep_every_term_under_trigram`): el filtro de términos comunes cuenta palabras enteras y un índice trigram sólo guarda trozos de tres letras.
 
-**Tests:** `close_weights_and_ratios_name_different_files` y `a_trigram_run_keeps_every_term` (`main.rs`); `trigram_refuses_a_common_ratio_under_one` (`cli.rs`).
+**Tests:** `close_weights_and_ratios_name_different_files`, `a_tiny_axis_value_is_named_short_and_reads_back` y `a_trigram_run_keeps_every_term` (`main.rs`); `trigram_refuses_a_common_ratio_under_one` (`cli.rs`).
 
 ## Todas las esperadas en agent-view
 

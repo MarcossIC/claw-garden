@@ -863,7 +863,8 @@ async fn measure(
         let index = report::SweepIndex {
             date,
             mode,
-            tag: sweep_index_tag(run_tag.as_deref(), cli.lexical_only),
+            tag: run_tag,
+            arm: cli.lexical_only.then(|| LEXICAL_ONLY_SLUG.to_string()),
             model_id,
             git_sha,
             points: sweep_points,
@@ -1441,23 +1442,18 @@ fn point_slug(point: &GridPoint) -> Option<String> {
     }
 }
 
-/// `value` with two decimals, as the filenames have always named it, or
-/// with every decimal it needs when two would name another value too
-/// (0.101 and 0.102 are both 0.10).
+/// `value` with two decimals, as the filenames have always named it, or,
+/// when two would name another value too (0.101 and 0.102 are both 0.10),
+/// the shorter of its plain and its exponent form, both of which read back
+/// as `value`: a tiny ratio would otherwise spell hundreds of zeros.
 fn axis_value(value: f64) -> String {
     let short = format!("{value:.2}");
     if short.parse::<f64>() == Ok(value) {
-        short
-    } else {
-        value.to_string()
+        return short;
     }
-}
-
-/// The tag of a sweep's index: the run's, behind `lexical-only` when the run
-/// ranked by the lexical channel alone, so that arm's index never takes the
-/// name of a full sweep's.
-fn sweep_index_tag(run_tag: Option<&str>, lexical_only: bool) -> Option<String> {
-    fold_tag(run_tag, lexical_only.then_some(LEXICAL_ONLY_SLUG))
+    let plain = value.to_string();
+    let exponent = format!("{value:e}");
+    if exponent.len() < plain.len() { exponent } else { plain }
 }
 
 /// Gives every point of a run on a trigram index a common-term share of 1.
@@ -3591,14 +3587,6 @@ mod tests {
     }
 
     #[test]
-    fn the_sweep_index_of_a_lexical_only_run_has_its_own_name() {
-        assert_eq!(sweep_index_tag(None, false), None, "a full sweep keeps its index name");
-        assert_eq!(sweep_index_tag(Some("t"), false), Some("t".to_string()));
-        assert_eq!(sweep_index_tag(None, true), Some(LEXICAL_ONLY_SLUG.to_string()));
-        assert_eq!(sweep_index_tag(Some("t"), true), Some(format!("t-{LEXICAL_ONLY_SLUG}")));
-    }
-
-    #[test]
     fn close_weights_and_ratios_name_different_files() {
         let slugs: Vec<Option<String>> = build_grid(&[], &[], &[], &[0.101, 0.102], &[0.101, 0.102, 0.1]).iter().map(point_slug).collect();
         assert_eq!(
@@ -3613,6 +3601,17 @@ mod tests {
             ]
             .map(|s| Some(s.to_string()))
         );
+    }
+
+    #[test]
+    fn a_tiny_axis_value_is_named_short_and_reads_back() {
+        for value in [1e-10, 5e-324, 0.000_012_5] {
+            let name = axis_value(value);
+            assert!(name.len() <= 10, "{value} named {name}");
+            assert_eq!(name.parse::<f64>(), Ok(value));
+        }
+        assert_eq!(axis_value(1e-10), "1e-10");
+        assert_eq!(axis_value(0.1), "0.10");
     }
 
     #[test]
