@@ -307,9 +307,13 @@ fn plan_hooks(file: &File, exe: &str, profile: Profile, mode: Mode) -> Result<(H
     Ok((hooks, settings.filter(|_| changed)))
 }
 
+/// The hooks' steps, the file's settings whether or not the steps change
+/// them (`None` when removing from a missing file), and whether they do.
+type HooksPlanned = (HooksStep, Option<Map<String, Value>>, bool);
+
 /// [`plan_hooks`] with the file's settings whether or not the steps change
-/// them, and whether they do: `None` when removing from a missing file.
-fn hooks_in(file: &File, exe: &str, profile: Profile, mode: Mode) -> Result<(HooksStep, Option<Map<String, Value>>, bool), SetupError> {
+/// them, and whether they do.
+fn hooks_in(file: &File, exe: &str, profile: Profile, mode: Mode) -> Result<HooksPlanned, SetupError> {
     let mut settings = parse_object(file, CLAUDE_LAYOUT)?;
     if mode == Mode::Install && settings.is_none() {
         settings = Some(Map::new());

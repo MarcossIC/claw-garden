@@ -1342,7 +1342,7 @@ mod tests {
         let mut again = first.clone();
         again.cost_usd_micros = Some(9_999);
 
-        assert_eq!(db.write_api_requests(&[first.clone()]).unwrap(), 1);
+        assert_eq!(db.write_api_requests(std::slice::from_ref(&first)).unwrap(), 1);
         assert_eq!(db.write_api_requests(&[again]).unwrap(), 0);
 
         assert_eq!(db.api_requests_since(0).unwrap(), [first]);
