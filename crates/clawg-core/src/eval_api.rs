@@ -142,6 +142,7 @@ pub struct EvalScoringConfig {
     pub cosine_floor: Option<f64>,
     pub bm25_weight: f64,
     pub common_term_ratio: f64,
+    pub bm25_same_language: bool,
 }
 
 impl EvalScoringConfig {
@@ -156,6 +157,7 @@ impl EvalScoringConfig {
             cosine_floor: self.cosine_floor,
             bm25_weight: self.bm25_weight,
             common_term_ratio: self.common_term_ratio,
+            bm25_same_language: self.bm25_same_language,
             ..ScoringConfig::DEFAULT
         }
     }
@@ -195,6 +197,13 @@ impl EvalScoringConfig {
         self.common_term_ratio = ratio;
         self
     }
+
+    /// Gives the bm25 term only to rows in the query's language, or to every
+    /// row, for a sweep point.
+    pub fn with_bm25_same_language(mut self, on: bool) -> Self {
+        self.bm25_same_language = on;
+        self
+    }
 }
 
 impl Default for EvalScoringConfig {
@@ -208,6 +217,7 @@ impl Default for EvalScoringConfig {
             cosine_floor: ScoringConfig::DEFAULT.cosine_floor,
             bm25_weight: ScoringConfig::DEFAULT.bm25_weight,
             common_term_ratio: ScoringConfig::DEFAULT.common_term_ratio,
+            bm25_same_language: ScoringConfig::DEFAULT.bm25_same_language,
         }
     }
 }

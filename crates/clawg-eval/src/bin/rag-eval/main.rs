@@ -658,13 +658,15 @@ async fn measure(
         &cli.sweep_lexical,
         &cli.sweep_bm25_weight,
         &cli.sweep_common_ratio,
+        &cli.sweep_bm25_same_language,
     );
     let is_sweep =
         !cli.sweep_imp.is_empty()
             || !cli.sweep_cos_floor.is_empty()
             || !cli.sweep_lexical.is_empty()
             || !cli.sweep_bm25_weight.is_empty()
-            || !cli.sweep_common_ratio.is_empty();
+            || !cli.sweep_common_ratio.is_empty()
+            || !cli.sweep_bm25_same_language.is_empty();
 
     let mut sweep_points: Vec<report::SweepPoint> = Vec::new();
     let mut any_unusable = false;
@@ -1308,10 +1310,14 @@ struct GridPoint {
     /// The raw `--sweep-common-ratio` value, or `None` when the axis was never
     /// swept.
     common_ratio: Option<f64>,
+    /// The raw `--sweep-bm25-same-language` value, or `None` when the axis was
+    /// never swept.
+    same_language: Option<bool>,
 }
 
 /// Builds the cartesian product of `sweep_imp` x `sweep_cos_floor` x
-/// `sweep_lexical` x `sweep_bm25_weight` x `sweep_common_ratio`. Each empty axis contributes exactly one `None` cell
+/// `sweep_lexical` x `sweep_bm25_weight` x `sweep_common_ratio` x
+/// `sweep_bm25_same_language`. Each empty axis contributes exactly one `None` cell
 /// rather than being dropped from the product — that is what makes zero
 /// flags on every axis degenerate to exactly one point built from
 /// `EvalScoringConfig::default()` (never `with_importance_span`/
@@ -1325,6 +1331,7 @@ fn build_grid(
     sweep_lexical: &[usize],
     sweep_bm25_weight: &[f64],
     sweep_common_ratio: &[f64],
+    sweep_bm25_same_language: &[bool],
 ) -> Vec<GridPoint> {
     let imp_axis: Vec<Option<(f64, f64)>> =
         if sweep_imp.is_empty() { vec![None] } else { sweep_imp.iter().copied().map(Some).collect() };
@@ -1350,13 +1357,22 @@ fn build_grid(
         sweep_common_ratio.iter().copied().map(Some).collect()
     };
 
-    let mut grid =
-        Vec::with_capacity(imp_axis.len() * cos_axis.len() * lex_axis.len() * bm25_axis.len() * common_axis.len());
+    let language_axis: Vec<Option<bool>> = if sweep_bm25_same_language.is_empty() {
+        vec![None]
+    } else {
+        sweep_bm25_same_language.iter().copied().map(Some).collect()
+    };
+
+    let mut grid = Vec::with_capacity(
+        imp_axis.len() * cos_axis.len() * lex_axis.len() * bm25_axis.len() * common_axis.len() * language_axis.len(),
+    );
     for imp in &imp_axis {
         for cos in &cos_axis {
             for lex in &lex_axis {
                 for bm25 in &bm25_axis {
-                    for common in &common_axis {
+                    for (common, language) in
+                        common_axis.iter().flat_map(|c| language_axis.iter().map(move |l| (c, l)))
+                    {
                         let mut scoring = EvalScoringConfig::default();
                         if let Some((min, max)) = imp {
                             scoring = scoring.with_importance_span(*min, *max);
@@ -1370,6 +1386,9 @@ fn build_grid(
                         if let Some(ratio) = common {
                             scoring = scoring.with_common_term_ratio(*ratio);
                         }
+                        if let Some(on) = language {
+                            scoring = scoring.with_bm25_same_language(*on);
+                        }
                         grid.push(GridPoint {
                             scoring,
                             imp_range: *imp,
@@ -1377,6 +1396,7 @@ fn build_grid(
                             lexical: *lex,
                             bm25_weight: *bm25,
                             common_ratio: *common,
+                            same_language: *language,
                         });
                     }
                 }
@@ -1414,10 +1434,10 @@ fn resolve_lexical_scope(point_lexical: Option<usize>, default: Option<usize>) -
 /// implicit default point (no sweep flags typed at all) — `None` is what
 /// keeps that point's filename identical to a pre-sweep run's, satisfying the
 /// "zero flags reproduces today's filename" regression guard. Fragments are
-/// joined in a fixed axis order (imp, cos, lexical, bm25, common) so two runs of the same
+/// joined in a fixed axis order (imp, cos, lexical, bm25, common, language) so two runs of the same
 /// grid always name their points identically.
 fn point_slug(point: &GridPoint) -> Option<String> {
-    let mut parts = Vec::with_capacity(5);
+    let mut parts = Vec::with_capacity(6);
     if let Some((min, max)) = point.imp_range {
         parts.push(format!("imp{min:.2}-{max:.2}"));
     }
@@ -1432,6 +1452,9 @@ fn point_slug(point: &GridPoint) -> Option<String> {
     }
     if let Some(ratio) = point.common_ratio {
         parts.push(format!("common{ratio:.2}"));
+    }
+    if let Some(on) = point.same_language {
+        parts.push(if on { "bm25lang-same" } else { "bm25lang-all" }.to_string());
     }
     if parts.is_empty() {
         None
@@ -3513,34 +3536,34 @@ mod tests {
         // must degenerate to exactly one `None` cell, not be dropped from
         // the product — that is what lets "leave K_POOL's value" hold and
         // what keeps a plain run's grid at exactly one point.
-        let grid = build_grid(&[], &[], &[], &[], &[]);
+        let grid = build_grid(&[], &[], &[], &[], &[], &[]);
         assert_eq!(grid.len(), 1);
         assert_eq!(grid[0].lexical, None);
     }
 
     #[test]
     fn sweep_lexical_flags_populate_the_third_axis() {
-        let grid = build_grid(&[], &[], &[0, 20], &[], &[]);
+        let grid = build_grid(&[], &[], &[0, 20], &[], &[], &[]);
         assert_eq!(grid.len(), 2);
         assert_eq!(grid.iter().map(|p| p.lexical).collect::<Vec<_>>(), vec![Some(0), Some(20)]);
     }
 
     #[test]
     fn all_three_axes_cross_multiply() {
-        let grid = build_grid(&[(0.55, 1.0), (0.7, 1.0)], &[0.86], &[0, 20], &[], &[]);
+        let grid = build_grid(&[(0.55, 1.0), (0.7, 1.0)], &[0.86], &[0, 20], &[], &[], &[]);
         assert_eq!(grid.len(), 4, "2 imp x 1 cos x 2 lexical = 4 points");
     }
 
     #[test]
     fn point_slug_renders_lexoff_for_zero_and_lex_n_for_nonzero() {
-        let grid = build_grid(&[], &[], &[0, 20], &[], &[]);
+        let grid = build_grid(&[], &[], &[0, 20], &[], &[], &[]);
         let slugs: Vec<Option<String>> = grid.iter().map(point_slug).collect();
         assert_eq!(slugs, vec![Some("lexoff".to_string()), Some("lex20".to_string())]);
     }
 
     #[test]
     fn a_common_ratio_sweep_builds_one_point_per_ratio() {
-        let grid = build_grid(&[], &[], &[], &[0.1], &[0.1, 1.0]);
+        let grid = build_grid(&[], &[], &[], &[0.1], &[0.1, 1.0], &[]);
         assert_eq!(grid.iter().map(|p| p.scoring.common_term_ratio).collect::<Vec<_>>(), vec![0.1, 1.0]);
         assert!(grid.iter().all(|p| p.scoring.bm25_weight == 0.1));
         let slugs: Vec<Option<String>> = grid.iter().map(point_slug).collect();
@@ -3549,8 +3572,8 @@ mod tests {
 
     #[test]
     fn a_lexical_only_arm_carries_its_common_ratio_in_its_tag() {
-        let plain = build_grid(&[], &[], &[], &[], &[]);
-        let swept = build_grid(&[], &[], &[], &[], &[0.1]);
+        let plain = build_grid(&[], &[], &[], &[], &[], &[]);
+        let swept = build_grid(&[], &[], &[], &[], &[0.1], &[]);
         assert_eq!(arm_slug(true, &plain[0]), Some("lexical-only".to_string()));
         assert_eq!(arm_slug(true, &swept[0]), Some("lexical-only_common0.10".to_string()));
         assert_eq!(arm_slug(false, &swept[0]), Some("common0.10".to_string()));
@@ -3558,8 +3581,17 @@ mod tests {
     }
 
     #[test]
+    fn a_same_language_sweep_builds_one_point_per_value() {
+        let grid = build_grid(&[], &[], &[], &[], &[], &[false, true]);
+        assert_eq!(grid.iter().map(|p| p.scoring.bm25_same_language).collect::<Vec<_>>(), vec![false, true]);
+        let slugs: Vec<Option<String>> = grid.iter().map(point_slug).collect();
+        assert_eq!(slugs, vec![Some("bm25lang-all".to_string()), Some("bm25lang-same".to_string())]);
+        assert!(!build_grid(&[], &[], &[], &[], &[], &[])[0].scoring.bm25_same_language);
+    }
+
+    #[test]
     fn a_bm25_weight_sweep_builds_one_point_per_weight() {
-        let grid = build_grid(&[], &[], &[], &[0.1, 0.3], &[]);
+        let grid = build_grid(&[], &[], &[], &[0.1, 0.3], &[], &[]);
         assert_eq!(grid.iter().map(|p| p.scoring.bm25_weight).collect::<Vec<_>>(), vec![0.1, 0.3]);
         let slugs: Vec<Option<String>> = grid.iter().map(point_slug).collect();
         assert_eq!(slugs, vec![Some("bm25w0.10".to_string()), Some("bm25w0.30".to_string())]);
@@ -3567,13 +3599,13 @@ mod tests {
 
     #[test]
     fn point_slug_is_none_when_no_axis_was_swept() {
-        let grid = build_grid(&[], &[], &[], &[], &[]);
+        let grid = build_grid(&[], &[], &[], &[], &[], &[]);
         assert_eq!(point_slug(&grid[0]), None);
     }
 
     #[test]
     fn point_slug_combines_all_three_fragments_in_order() {
-        let grid = build_grid(&[(0.55, 1.0)], &[0.86], &[20], &[], &[]);
+        let grid = build_grid(&[(0.55, 1.0)], &[0.86], &[20], &[], &[], &[]);
         assert_eq!(point_slug(&grid[0]), Some("imp0.55-1.00_cos0.8600_lex20".to_string()));
     }
 
