@@ -272,6 +272,7 @@ impl Stamp<'_> {
         };
         Batch {
             responses: responses.into_iter().map(response).collect(),
+            requests: Vec::new(),
             calls: calls.into_iter().map(call).collect(),
             results,
             unread: unread.into_iter().map(unread_row).collect(),
