@@ -340,15 +340,18 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Command::Setup { client, dry_run, remove, local, path, protocol, profile } => {
+        Command::Setup { client, dry_run, remove, local, path, protocol, telemetry, profile } => {
             let profile = profile.resolve()?;
             let mode = if remove { setup::Mode::Remove } else { setup::Mode::Install };
             let folder = path.or_else(|| local.then(|| PathBuf::from(".")));
             if client == SetupClient::Cursor && protocol.is_some() {
                 return Err(setup::SetupError::ProtocolForCursor.into());
             }
+            if client == SetupClient::Cursor && telemetry.is_some() {
+                return Err(setup::SetupError::TelemetryForCursor.into());
+            }
             let (text, code) = match (client, folder) {
-                (SetupClient::ClaudeCode, None) => setup::run(profile, mode, dry_run, protocol)?,
+                (SetupClient::ClaudeCode, None) => setup::run(profile, mode, dry_run, protocol, telemetry)?,
                 (SetupClient::ClaudeCode, Some(folder)) => setup::local::run(profile, mode, dry_run, &folder)?,
                 (SetupClient::Cursor, None) => setup::cursor::run(profile, mode, dry_run)?,
                 (SetupClient::Cursor, Some(_)) => return Err(setup::SetupError::FolderForCursor.into()),

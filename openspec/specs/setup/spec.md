@@ -130,6 +130,39 @@ Cada archivo MUST escribirse por un temporal en el directorio del archivo real y
 
 **Tests:** `a_bare_clawg_never_blocks` (`cli.rs`), `a_bare_clawg_exits_1` (`tests/binary.rs`).
 
+## TU1. La telemetría de uso
+
+`clawg setup claude-code` MUST escribir en el `env` del `settings.json` de
+usuario las variables que mandan la telemetría de uso de Claude Code al
+daemon del perfil ([`specs/usage`](../usage/spec.md), U11):
+`CLAUDE_CODE_ENABLE_TELEMETRY=1`, `OTEL_LOGS_EXPORTER=otlp`,
+`OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/json`,
+`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://127.0.0.1:<puerto del perfil>/otlp/v1/logs`
+y `OTEL_EXPORTER_OTLP_LOGS_HEADERS=Authorization=Bearer <secreto>`, con el
+secreto de `<data>/otlp-token`, que crea `0600` en Unix cuando falta
+(`crates/clawg-cli/src/setup/telemetry.rs`). Conserva el orden y las claves
+ajenas de `env`, y el reporte da un renglón para ellas.
+
+- Las variables son del perfil cuando el endpoint es el de su daemon: sólo
+  entonces se reescriben o se quitan. Si el endpoint es el del otro perfil,
+  MUST quedar como está, sin conflicto. Cualquier otro valor de una de las
+  cinco, o un `OTEL_EXPORTER_OTLP_ENDPOINT` propio, MUST reportarse como
+  conflicto, con salida 1 y sin cambiar ninguna.
+- `--telemetry off` MUST quitar sólo las variables del perfil y dejar los
+  hooks, el servidor y el bloque, y MUST recordarlo en
+  `<data>/usage-telemetry-off`, de modo que una corrida posterior sin la
+  opción no las escriba. `--telemetry on` MUST escribirlas y borrar ese
+  archivo. Sin la opción se mantiene lo elegido antes, y sin elección se
+  escriben. La elección no va en `preferences.json`, que un clawg anterior
+  rechaza entero si encuentra una clave que no conoce.
+- `--remove` MUST quitar las variables del perfil, y `env` si queda vacío.
+- `--telemetry` MUST ser un error de uso con `--remove`, `--local` y `--path`,
+  y `setup cursor` MUST rechazarlo con 1. `--local`, `--path` y `setup cursor`
+  MUST NOT escribir esas variables: Claude Code no lee el exportador de la
+  configuración de una carpeta, y Cursor no informa tokens.
+
+**Tests:** `setup_turns_the_usage_telemetry_on`, `a_foreign_telemetry_setting_is_a_conflict`, `telemetry_off_takes_away_only_its_settings`, `a_later_setup_keeps_the_telemetry_off`, `telemetry_on_turns_it_back_on`, `the_telemetry_choice_is_kept_apart_from_the_preferences`, `remove_after_setup_gives_back_the_files` (`setup.rs`), los de `setup/telemetry.rs`, `local_writes_no_telemetry` (`setup/local.rs`) y `setup_takes_the_telemetry_on_or_off` (`cli.rs`).
+
 ## LP13. El bloque sigue la preferencia
 
 `clawg setup claude-code` MUST escribir entre los marcadores el protocolo de [`specs/mcp`](../mcp/spec.md) LP9 para la preferencia del perfil (`protocol::text`; el archivo tal cual sin preferencia), que `read_state` lee en `State.language`. Con un bloque instalado para otro idioma MUST reescribirlo, y `--dry-run` MUST decirlo sin escribir.

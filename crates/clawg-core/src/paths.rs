@@ -230,6 +230,14 @@ pub fn otlp_secret_file(base_dir: &std::path::Path) -> PathBuf {
     base_dir.join("otlp-token")
 }
 
+/// The file whose presence says `clawg setup claude-code --telemetry off`
+/// was chosen (`<base_dir>/usage-telemetry-off`). Apart from
+/// `preferences.json`, which an older clawg refuses whole when it finds a
+/// key it does not know.
+pub fn usage_telemetry_off_file(base_dir: &std::path::Path) -> PathBuf {
+    base_dir.join("usage-telemetry-off")
+}
+
 /// The AF_UNIX socket the daemon listens on (`<base_dir>/clawg.sock`), on Unix
 /// and on Windows.
 ///
@@ -460,6 +468,13 @@ mod tests {
     fn token_file_is_token_under_base_dir() {
         let base = PathBuf::from("/base");
         assert_eq!(token_file(&base), base.join("token"));
+    }
+
+    #[test]
+    fn the_telemetry_choice_is_a_file_of_its_own() {
+        let base = PathBuf::from("/base");
+        assert_eq!(usage_telemetry_off_file(&base), base.join("usage-telemetry-off"));
+        assert_ne!(usage_telemetry_off_file(&base), preferences_file(&base));
     }
 
     #[test]

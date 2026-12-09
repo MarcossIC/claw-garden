@@ -168,6 +168,15 @@ pub fn read_otlp_secret(base_dir: &Path) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Writes `<base_dir>/otlp-token`, owner-only like `token`. Unlike it, the
+/// daemon never removes it: the client's settings name it for good.
+pub fn write_otlp_secret(base_dir: &Path, secret: &str) -> Result<(), LifecycleError> {
+    clawg_core::private_dir::ensure_private_dir(base_dir).map_err(io_err(base_dir))?;
+    let path = otlp_secret_file(base_dir);
+    let mut f = create_owner_only(&path)?;
+    f.write_all(secret.as_bytes()).map_err(io_err(&path))
+}
+
 /// Removes `daemon.json`, `token` and the socket. Missing files are not an
 /// error — this runs on the shutdown path, where the only wrong outcome is
 /// refusing to exit. It runs with the store lock still held, so the socket
@@ -299,6 +308,26 @@ mod tests {
         assert!(!dir.path().join("clawg.sock").exists());
 
         clear_state(dir.path()); // idempotent: shutdown must never fail here
+    }
+
+    #[test]
+    fn the_otlp_secret_is_read_back_trimmed() {
+        let dir = tmp();
+        assert_eq!(read_otlp_secret(dir.path()), None);
+        write_otlp_secret(dir.path(), "s3cret").expect("write");
+        assert_eq!(read_otlp_secret(dir.path()).as_deref(), Some("s3cret"));
+        clear_state(dir.path());
+        assert!(read_otlp_secret(dir.path()).is_some(), "a stopping daemon leaves it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_otlp_secret_is_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp();
+        write_otlp_secret(dir.path(), "s3cret").expect("write");
+        let mode = std::fs::metadata(dir.path().join("otlp-token")).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[cfg(unix)]
