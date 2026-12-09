@@ -480,6 +480,9 @@ impl UsageDb {
         &self,
         since_ms: i64,
     ) -> Result<Vec<ApiRequestRow>, UsageError> {
+        if !has_table(&self.conn, "api_request")? {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare(
             "SELECT agent, request_id, at_ms, utc_offset_s, session_id, \
              project_id, machine_id, model, query_source, input, output, \
@@ -518,6 +521,9 @@ impl UsageDb {
         &self,
         since_ms: i64,
     ) -> Result<Vec<ResponseRequest>, UsageError> {
+        if !has_table(&self.conn, "response_request")? {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare(
             "SELECT l.agent, l.response_id, l.request_id \
              FROM response_request l JOIN response r \
@@ -785,15 +791,20 @@ fn check_version(conn: &Connection) -> Result<(), UsageError> {
     Ok(())
 }
 
+/// Whether the file has table `name`: one opened to read keeps the tables
+/// of the clawg that wrote it.
+fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+         WHERE type = 'table' AND name = ?1)",
+        [name],
+        |r| r.get(0),
+    )
+}
+
 /// A value of `meta`; `None` in a file that has no such table yet.
 fn meta(conn: &Connection, key: &str) -> Result<Option<String>, UsageError> {
-    let has_meta: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
-         WHERE type = 'table' AND name = 'meta')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_meta {
+    if !has_table(conn, "meta")? {
         return Ok(None);
     }
     let value = conn
@@ -1433,6 +1444,26 @@ mod tests {
         let mut target = opened(&other);
         target.import_from(&copy).unwrap();
         assert_eq!(target.api_requests_since(0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_previous_record_reads_without_api_requests() {
+        let dir = crate::test_dir::test_dir();
+        let path = dir.path().join(USAGE_FILE);
+        {
+            let mut old = Connection::open(&path).unwrap();
+            old.execute_batch(&schema_before_api_requests()).unwrap();
+            old.pragma_update(None, "user_version", 1).unwrap();
+            let tx = old.transaction().unwrap();
+            insert_response(&tx, &response("msg_1", None)).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let db = UsageDb::open_read_only(&path).unwrap();
+
+        assert!(db.api_requests_since(0).unwrap().is_empty());
+        assert!(db.response_requests_since(0).unwrap().is_empty());
+        assert_eq!(db.responses_since(0).unwrap().len(), 1);
     }
 
     #[test]

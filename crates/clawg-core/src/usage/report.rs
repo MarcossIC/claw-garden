@@ -4,12 +4,19 @@
 //! Active time is read, not stored: two answers of a session at most
 //! [`ACTIVE_GAP_MS`] apart count the time between them, a longer gap counts
 //! nothing, and two sessions at once count their shared time once.
+//!
+//! The cost comes from the client's telemetry: a response of a transcript
+//! takes the cost of the request it answered, and a request no transcript
+//! line answered, as one made outside the conversation, counts as a response
+//! of its own.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
-use super::store::{CallRow, ResponseRow, UnreadCount};
+use super::store::{
+    ApiRequestRow, CallRow, ResponseRequest, ResponseRow, UnreadCount,
+};
 
 /// The longest gap between two answers of a session that still counts as
 /// active time.
@@ -126,11 +133,15 @@ pub struct Sums {
     pub tokens: TokenSums,
     pub active_ms: i64,
     pub clawg: ClawgSum,
+    /// What the client estimated the responses cost, in millionths of a
+    /// dollar; a response no request reported is unknown, never free.
+    pub cost_usd_micros: TokenSum,
 }
 
 impl Sums {
-    fn add(&mut self, row: &ResponseRow) {
+    fn add(&mut self, row: &ResponseRow, cost_usd_micros: Option<u64>) {
         self.responses += 1;
+        self.cost_usd_micros.add(cost_usd_micros);
         self.subagent_responses += u64::from(row.subagent_id.is_some());
         let (tokens, sums) = (&row.tokens, &mut self.tokens);
         sums.input.add(tokens.input);
@@ -163,6 +174,8 @@ pub struct Report {
     pub active_gap_minutes: i64,
     /// How the tokens of clawg's calls are estimated.
     pub clawg_tokens: &'static str,
+    /// Where the cost comes from.
+    pub cost: &'static str,
     pub total: Sums,
     pub groups: Vec<Group>,
     /// The response lines no reader made out, by the client version that
@@ -173,20 +186,36 @@ pub struct Report {
 /// How [`Report::clawg_tokens`] says the estimate is made.
 pub const CLAWG_ESTIMATE: &str = "estimated: characters / 4";
 
-/// Sums `responses` and `calls` by `by`, every group and the total with
-/// its active time.
+/// How [`Report::cost`] says where the cost comes from.
+pub const COST_ESTIMATE: &str =
+    "estimated by Claude Code's telemetry, approximate, in millionths of a dollar";
+
+/// The requests the client's telemetry reported, and the request each
+/// response of a transcript answered. Either may reach before the report's
+/// window: a request and its response are seconds apart.
+#[derive(Debug, Clone, Copy)]
+pub struct Requests<'a> {
+    pub requests: &'a [ApiRequestRow],
+    pub links: &'a [ResponseRequest],
+}
+
+/// Sums `responses`, the requests of `telemetry` no response answered and
+/// `calls` by `by`, every group and the total with its active time.
 pub fn report(
     responses: &[ResponseRow],
+    telemetry: Requests<'_>,
     calls: &[CallRow],
     unread: &[UnreadCount],
     by: By,
     since_ms: Option<i64>,
 ) -> Report {
+    let (responses, costs) = with_requests(responses, telemetry, since_ms);
+    let responses = &responses[..];
     let mut total = Sums::default();
     let mut groups: BTreeMap<Option<String>, Sums> = BTreeMap::new();
-    for row in responses {
-        total.add(row);
-        groups.entry(response_key(row, by)).or_default().add(row);
+    for (row, cost) in responses.iter().zip(&costs) {
+        total.add(row, *cost);
+        groups.entry(response_key(row, by)).or_default().add(row, *cost);
     }
     for call in calls {
         total.clawg.add(call);
@@ -204,6 +233,7 @@ pub fn report(
         since_ms,
         active_gap_minutes: ACTIVE_GAP_MS / 60_000,
         clawg_tokens: CLAWG_ESTIMATE,
+        cost: COST_ESTIMATE,
         total,
         groups: groups
             .into_iter()
@@ -218,6 +248,70 @@ pub fn report(
             })
             .collect(),
     }
+}
+
+/// `responses` with each request no response answered added as one, from
+/// `since_ms` on, and the cost of each.
+fn with_requests(
+    responses: &[ResponseRow],
+    telemetry: Requests<'_>,
+    since_ms: Option<i64>,
+) -> (Vec<ResponseRow>, Vec<Option<u64>>) {
+    let by_id: HashMap<(&str, &str), &ApiRequestRow> = telemetry
+        .requests
+        .iter()
+        .map(|r| ((&*r.agent, &*r.request_id), r))
+        .collect();
+    let request_of: HashMap<(&str, &str), &str> = telemetry
+        .links
+        .iter()
+        .map(|l| ((&*l.agent, &*l.response_id), &*l.request_id))
+        .collect();
+    let answered: HashSet<(&str, &str)> = telemetry
+        .links
+        .iter()
+        .map(|l| (&*l.agent, &*l.request_id))
+        .collect();
+    let mut costs: Vec<Option<u64>> = responses
+        .iter()
+        .map(|row| {
+            let request = request_of.get(&(&*row.agent, &*row.response_id))?;
+            by_id.get(&(&*row.agent, *request))?.cost_usd_micros
+        })
+        .collect();
+    let mut project_of: HashMap<(&str, &str), &str> = HashMap::new();
+    for row in responses {
+        if let Some(project) = &row.project_id {
+            project_of.entry((&*row.agent, &*row.session_id)).or_insert(project);
+        }
+    }
+    let since = since_ms.unwrap_or(i64::MIN);
+    let unanswered = telemetry.requests.iter().filter(|r| {
+        r.at_ms >= since && !answered.contains(&(&*r.agent, &*r.request_id))
+    });
+    let mut all = responses.to_vec();
+    for request in unanswered {
+        let session = (&*request.agent, &*request.session_id);
+        let project = request
+            .project_id
+            .clone()
+            .or_else(|| project_of.get(&session).map(|p| p.to_string()));
+        all.push(ResponseRow {
+            agent: request.agent.clone(),
+            response_id: request.request_id.clone(),
+            at_ms: request.at_ms,
+            utc_offset_s: request.utc_offset_s,
+            model: request.model.clone(),
+            project_id: project,
+            session_id: request.session_id.clone(),
+            subagent_id: None,
+            machine_id: request.machine_id.clone(),
+            client_version: None,
+            tokens: request.tokens,
+        });
+        costs.push(request.cost_usd_micros);
+    }
+    (all, costs)
 }
 
 fn time_key(at_ms: i64, utc_offset_s: i64, by: By) -> String {
@@ -371,6 +465,7 @@ fn hours_of(span: &Span) -> Vec<(i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage::store::{ApiRequestRow, ResponseRequest};
     use crate::usage::{Tokens, CLAUDE_CODE};
 
     /// 2026-12-03T10:00:00Z, a Thursday.
@@ -400,7 +495,111 @@ mod tests {
     }
 
     fn total_active(rows: &[ResponseRow]) -> i64 {
-        report(rows, &[], &[], By::Session, None).total.active_ms
+        report(rows, NONE, &[], &[], By::Session, None).total.active_ms
+    }
+
+    const NONE: Requests<'static> = Requests { requests: &[], links: &[] };
+
+    fn request(id: &str, session: &str, at_ms: i64) -> ApiRequestRow {
+        ApiRequestRow {
+            agent: CLAUDE_CODE.into(),
+            request_id: id.into(),
+            at_ms,
+            utc_offset_s: 0,
+            session_id: session.into(),
+            project_id: None,
+            machine_id: "m1".into(),
+            model: "claude-haiku-5-5".into(),
+            query_source: Some("auxiliary".into()),
+            tokens: Tokens {
+                input: Some(2),
+                output: Some(4),
+                cache_read: Some(1000),
+                cache_write: Some(0),
+                reasoning: None,
+            },
+            cost_usd_micros: Some(300),
+        }
+    }
+
+    fn link(response: &ResponseRow, request_id: &str) -> ResponseRequest {
+        ResponseRequest {
+            agent: response.agent.clone(),
+            response_id: response.response_id.clone(),
+            request_id: request_id.into(),
+        }
+    }
+
+    #[test]
+    fn a_request_seen_twice_counts_once_with_its_cost() {
+        let answered = response("s", AT);
+        let requests = [request("req_1", "s", AT)];
+        let links = [link(&answered, "req_1")];
+        let telemetry = Requests { requests: &requests, links: &links };
+
+        let report = report(&[answered], telemetry, &[], &[], By::Model, None);
+
+        assert_eq!(report.total.responses, 1);
+        assert_eq!(report.total.tokens.cache_read.sum, Some(100), "the transcript's");
+        assert_eq!(
+            report.total.cost_usd_micros,
+            TokenSum { sum: Some(300), unknown_responses: 0 }
+        );
+        assert_eq!(report.cost, COST_ESTIMATE);
+    }
+
+    #[test]
+    fn a_request_without_a_transcript_line_counts() {
+        let mut answered = response("s", AT);
+        answered.project_id = Some("app".into());
+        let requests = [request("req_aux", "s", AT + MINUTE)];
+        let telemetry = Requests { requests: &requests, links: &[] };
+
+        let report =
+            report(&[answered], telemetry, &[], &[], By::Project, None);
+
+        assert_eq!(report.total.responses, 2);
+        assert_eq!(report.total.tokens.cache_read.sum, Some(1100));
+        assert_eq!(
+            report.total.cost_usd_micros,
+            TokenSum { sum: Some(300), unknown_responses: 1 }
+        );
+        assert_eq!(report.total.active_ms, MINUTE);
+        let groups: Vec<(Option<&str>, u64)> = report
+            .groups
+            .iter()
+            .map(|g| (g.key.as_deref(), g.sums.responses))
+            .collect();
+        assert_eq!(groups, [(Some("app"), 2)], "its session's project");
+    }
+
+    #[test]
+    fn a_request_before_the_window_is_left_out() {
+        let answered = response("s", AT);
+        let requests =
+            [request("req_1", "s", AT - 1), request("req_old", "s", AT - 10 * MINUTE)];
+        let links = [link(&answered, "req_1")];
+        let telemetry = Requests { requests: &requests, links: &links };
+
+        let report =
+            report(&[answered], telemetry, &[], &[], By::Model, Some(AT));
+
+        assert_eq!(report.total.responses, 1);
+        assert_eq!(report.total.cost_usd_micros.sum, Some(300));
+    }
+
+    #[test]
+    fn a_response_without_a_request_has_an_unknown_cost() {
+        let rows = [response("s", AT), response("s", AT + MINUTE)];
+
+        let report = report(&rows, NONE, &[], &[], By::Model, None);
+
+        assert_eq!(
+            report.total.cost_usd_micros,
+            TokenSum { sum: None, unknown_responses: 2 }
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["total"]["cost_usd_micros"]["sum"], serde_json::Value::Null);
     }
 
     #[test]
@@ -428,7 +627,7 @@ mod tests {
             response("b", AT + 6 * MINUTE),
         ];
 
-        let report = report(&rows, &[], &[], By::Session, None);
+        let report = report(&rows, NONE, &[], &[], By::Session, None);
 
         assert_eq!(report.total.active_ms, 6 * MINUTE);
         let each: Vec<i64> =
@@ -444,7 +643,7 @@ mod tests {
         late.utc_offset_s = 0;
         early.utc_offset_s = 0;
 
-        let report = report(&[late, early], &[], &[], By::Day, None);
+        let report = report(&[late, early], NONE, &[], &[], By::Day, None);
 
         let days: Vec<(Option<&str>, i64)> = report
             .groups
@@ -466,7 +665,7 @@ mod tests {
         late.utc_offset_s = offset_s;
         early.utc_offset_s = offset_s;
 
-        let report = report(&[late, early], &[], &[], By::Day, None);
+        let report = report(&[late, early], NONE, &[], &[], By::Day, None);
 
         let days: Vec<(Option<&str>, i64)> = report
             .groups
@@ -484,9 +683,9 @@ mod tests {
         let mut row = response("s", AT - 9 * 60 * MINUTE);
         row.utc_offset_s = -3 * 3600;
 
-        let by_day = report(&[row], &[], &[], By::Day, None);
+        let by_day = report(&[row], NONE, &[], &[], By::Day, None);
         let by_weekday =
-            report(&[response("s", AT)], &[], &[], By::Weekday, None);
+            report(&[response("s", AT)], NONE, &[], &[], By::Weekday, None);
 
         assert_eq!(by_day.groups[0].key.as_deref(), Some("2026-12-02"));
         assert_eq!(by_weekday.groups[0].key.as_deref(), Some("thursday"));
@@ -498,7 +697,7 @@ mod tests {
         unknown.tokens.cache_read = None;
         let rows = [response("s", AT), unknown];
 
-        let report = report(&rows, &[], &[], By::Model, None);
+        let report = report(&rows, NONE, &[], &[], By::Model, None);
 
         let tokens = report.total.tokens;
         assert_eq!(
@@ -530,7 +729,7 @@ mod tests {
             response_chars: Some(4000),
         };
 
-        let report = report(&[], &[call], &[], By::Project, None);
+        let report = report(&[], NONE, &[call], &[], By::Project, None);
 
         let clawg = &report.total.clawg;
         assert_eq!(clawg.calls, 1);

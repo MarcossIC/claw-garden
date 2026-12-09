@@ -34,7 +34,8 @@ Every `clawg` command. "As above" and "the data profile's project paragraph" ref
   [data-profiles](data-profiles.md)), read-only, without the daemon or the
   store's lock, and print as JSON `by`, `since_ms` (null without `--since`,
   which reads everything), `active_gap_minutes` (5), `clawg_tokens` (how the
-  tokens of clawg's calls are estimated), `total`, `groups` and `unread`
+  tokens of clawg's calls are estimated), `cost` (where the cost comes
+  from), `total`, `groups` and `unread`
   (`crates/clawg-cli/src/usage.rs`, grouping in
   `crates/clawg-core/src/usage/report.rs`). The total and each group (`key`,
   `null` for the rows without one, such as a response without a project)
@@ -43,7 +44,15 @@ Every `clawg` command. "As above" and "the data profile's project paragraph" ref
   when no response said it, and `unknown_responses`), `active_ms` and
   `clawg` (`calls`, `estimated_request_tokens`, `estimated_response_tokens`,
   `by_tool`; a call has no model, so by model the calls are only in the
-  total). Groups by the local date (default), the hour of the local day
+  total) and `cost_usd_micros`, what Claude Code's telemetry estimated the
+  responses cost in millionths of a dollar (`sum`, null when no response
+  had one, and `unknown_responses`, those without it: a response before the
+  telemetry was on, or of a client without it, is unknown, never free). A
+  response of a transcript takes the cost of the request it answered, by
+  `requestId`; a request the telemetry reported and no transcript line
+  answered, as one Claude Code made outside the conversation, counts as a
+  response of its own, with its tokens and the project its session had.
+  Groups by the local date (default), the hour of the local day
   (`00` to `23`), the day of the week (`monday` to `sunday`), the model, the
   agent, the project id, the random machine id or the session id. Active
   time: two responses of a session at most 5 minutes apart count the time
@@ -56,9 +65,11 @@ Every `clawg` command. "As above" and "the data profile's project paragraph" ref
   `FILE`, which must not exist yet (`0600` on Unix), and print its path.
 - `clawg usage import <FILE> [--profile P]`: add what a copy of a usage
   record has and this profile's lacks, a file of `clawg usage export` or a
-  `usage-*.db` of `clawg backup`: its responses, its calls of clawg's tools
-  and its unread lines, each with the machine it was recorded on, and print
-  as JSON `imported_from` and how many of each it added. A row already there
+  `usage-*.db` of `clawg backup`: its responses, its calls of clawg's tools,
+  its unread lines and the requests Claude Code's telemetry reported, each
+  with the machine it was recorded on, and print as JSON `imported_from`
+  and how many of each it added (`api_requests` for the requests; a copy
+  from before them has none). A row already there
   is left as it is, so importing twice adds nothing. Creates `usage.db` when
   there is none. A file that is not a copy of a record, or of a newer
   schema, exits 1. Works with the daemon running.

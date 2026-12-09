@@ -142,7 +142,15 @@ por versión del cliente (`usage/report.rs`):
 - por día, hora o día de la semana, el tiempo MUST repartirse en cada hora
   local, así que una sesión que cruza la medianoche va a cada día;
 - los tokens de las llamadas de clawg MUST salir como estimados, los
-  caracteres entre 4, y el reporte MUST decirlo.
+  caracteres entre 4, y el reporte MUST decirlo;
+- el costo MUST salir en `cost_usd_micros`, por grupo y en total, como lo
+  estima la telemetría de Claude Code (U11), y el reporte MUST decir que es
+  una estimación (`cost`). Una respuesta del transcript MUST tomar el costo
+  de la petición que respondió, por `requestId`, y contarse una sola vez;
+  una petición sin línea del transcript MUST contarse como una respuesta
+  propia, con sus tokens, el proyecto de su sesión y su costo; una respuesta
+  sin petición MUST contar su costo como desconocido (`unknown_responses`),
+  nunca como 0.
 
 Sin `usage.db`, MUST salir con 1 nombrando `CLAWG_METRICS=off`, sin crear
 nada.
