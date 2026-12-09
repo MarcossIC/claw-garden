@@ -310,9 +310,14 @@ pub(crate) fn score(cfg: &ScoringConfig, hit: &RawHit, now: TimestampMs) -> f64 
     // reorders rows the embedding already finds related: a row under the
     // floor keeps its zero, or words it shares with the query, a `the` in a
     // small store, would show it where nothing relevant was found.
-    let with_term = !(cfg.bm25_same_language && hit.other_language);
-    let cosine = if cosine > 0.0 && with_term {
-        (1.0 - cfg.bm25_weight) * cosine + cfg.bm25_weight * hit.bm25_norm
+    //
+    // A row in the other language than the query rarely shares its words, so
+    // the term would mostly take its `w` share away; it keeps the term only
+    // when the term adds, as for a name or an identifier both languages write
+    // alike.
+    let cosine = if cosine > 0.0 {
+        let with_term = (1.0 - cfg.bm25_weight) * cosine + cfg.bm25_weight * hit.bm25_norm;
+        if cfg.bm25_same_language && hit.other_language { with_term.max(cosine) } else { with_term }
     } else {
         cosine
     };
@@ -925,15 +930,21 @@ mod tests {
     }
 
     #[test]
-    fn a_row_in_the_other_language_gets_no_bm25_term() {
+    fn a_row_in_the_other_language_keeps_the_higher_of_its_cosine_and_the_term() {
         let now = epoch();
+        // Distance 0.3 re-scales to cos' ≈ 0.786: with w = 0.1 the term adds
+        // only for a bm25' above cos'.
         let mut hit = make_raw_hit("semantic_fact", 1, "active", 0.3, now, 5.0);
         hit.other_language = true;
-        let reference = score(&gated(0.0, false), &hit, now);
-        for norm in [0.0, 0.5, 1.0] {
+        let cosine_only = score(&gated(0.0, false), &hit, now);
+        for norm in [0.0, 0.5] {
             hit.bm25_norm = norm;
-            assert_eq!(score(&gated(0.1, true), &hit, now).to_bits(), reference.to_bits(), "norm={norm}");
+            assert_eq!(score(&gated(0.1, true), &hit, now).to_bits(), cosine_only.to_bits(), "norm={norm}");
         }
+        hit.bm25_norm = 1.0;
+        let with_term = score(&gated(0.1, false), &hit, now);
+        assert!(with_term > cosine_only);
+        assert_eq!(score(&gated(0.1, true), &hit, now).to_bits(), with_term.to_bits());
     }
 
     #[test]

@@ -28,7 +28,7 @@ Fuera de alcance:
 
 ## Hecho
 
-- H1. Dada una consulta con idioma detectado y una fila sobre el piso con `lang` del otro idioma (`en` frente a `es`), con el campo encendido, su relevancia MUST ser `cos'`, bit a bit la que tendría con `w = 0`. → `score::tests::a_row_in_the_other_language_gets_no_bm25_term`
+- H1. Dada una consulta con idioma detectado y una fila sobre el piso con `lang` del otro idioma (`en` frente a `es`), con el campo encendido, su relevancia MUST ser `max(cos', (1 − w)·cos' + w·bm25')`: con `bm25' ≤ cos'`, bit a bit la que tendría con `w = 0`. (Cambiado el 2026-12-09; antes `cos'` siempre, ver Registro.) → `score::tests::a_row_in_the_other_language_keeps_the_higher_of_its_cosine_and_the_term`
 - H2. Dada una fila en el idioma de la consulta, con el campo encendido, su relevancia MUST ser `(1 − w)·cos' + w·bm25'`, como hoy. → `score::tests::a_row_in_the_query_language_keeps_the_bm25_term`
 - H3. Dada una consulta sin idioma detectado, o una fila con `lang` en `und` o NULL, su relevancia MUST ser la de hoy. → `score::tests::an_unknown_language_keeps_the_bm25_term`
 - H4. Con el campo apagado, el score de cualquier hit MUST ser bit a bit el de hoy, en cualquier idioma. → `score::tests::the_language_gate_off_scores_as_today`
@@ -102,5 +102,6 @@ El riesgo del elegido es el inverso: una fila en inglés gana un 10 % frente a u
   - **U4 no cumple:** en el ampliado bajan `multi_ref` (R@5 0,722 → 0,681; R@10 1,000 → 0,958) y `natural` (R@5 0,500 → 0,478). En total, `recall@5` da 0 mejores y 2 peores y `nDCG@10` 1 y 5.
   - Por qué: una fila del otro idioma también pierde el término cuando sí comparte palabras con la consulta, como un nombre, `Rust` o un identificador. El Problema suponía que esas filas casi nunca las comparten. «¿Qué herramienta de línea de comandos escribimos en Rust…?» gana el primer puesto en el golden de 46, pero en el ampliado su fila esperada, en inglés, baja del puesto 2 al 8: pierde su `bm25'` frente a las otras filas en inglés. Los dos casos de `multi_ref` (`scarlet-lynx`, `cobalt-marten`) pierden una de sus filas esperadas del top 5 o del top 10 de la misma forma.
   - Por la regla de decisión, la variante se descarta. No se corrieron la vista del agente ni las búsquedas reales.
+- 2026-12-09: la persona eligió probar otra forma en vez de revertir. La fila del otro idioma se queda con el mayor de los dos puntajes, `max(cos', (1 − w)·cos' + w·bm25')`: sin castigo cuando no comparte palabras, y con el término cuando le suma. Se mide con los mismos umbrales y la misma regla. Primero los sintéticos; la vista del agente y las búsquedas reales con el juez, sólo si pasan. H1 pasa a ser `a_row_in_the_other_language_keeps_the_higher_of_its_cosine_and_the_term`. El test de los dos brazos usa `bm25' = 0`, porque con 1 el término gana y la fila mal marcada no se distinguía. Las tres mutaciones (cada brazo sin marca, la búsqueda sin detectar el idioma) siguen fallando.
 
 ## Verificación

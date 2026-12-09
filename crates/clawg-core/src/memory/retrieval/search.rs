@@ -5716,7 +5716,9 @@ mod tests {
         store.conn.call(move |c| c.execute("UPDATE memory SET lang = 'en' WHERE id = ?1", [id])).await.unwrap();
         let query = unit_basis_embedding();
         let now = TimestampMs::now();
-        let bm25 = HashMap::from([(id, 1.0)]);
+        // A row that shares no words: in the query's language the term halves
+        // its relevance, in the other language it keeps its cosine.
+        let bm25 = HashMap::from([(id, 0.0)]);
         let gated = ScoringConfig { bm25_weight: 0.5, bm25_same_language: true, ..ScoringConfig::DEFAULT };
         let no_term = with_bm25_weight(0.0);
 
