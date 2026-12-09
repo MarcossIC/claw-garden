@@ -1,10 +1,10 @@
 change: bm25-same-language
 objective: "1"
 depends_on: []
-phase: apply  # plan aprobado por la persona el 2026-12-08
+phase: archive  # cerrado sin código el 2026-12-09: las dos formas medidas fallaron U4 y se revirtieron
 artifacts:
-  plan: done
-  apply: pending
-  verify: pending
-  archive: pending
-updated: 2026-12-08
+  plan: done  # aprobado por la persona el 2026-12-08; la segunda forma, elegida por la persona el 2026-12-09
+  apply: done  # implementado en dos formas y quitado en d0be4fe3
+  verify: done  # medición sintética de las dos formas en Verificación; sin vista del agente ni búsquedas reales
+  archive: done  # 2026-12-09
+updated: 2026-12-09

@@ -8,8 +8,8 @@ Desde 0.109.0 cada hit con coseno re-escalado sobre el piso vale `(1 − w)·cos
 
 Una memoria escrita en otro idioma que la pregunta casi nunca comparte palabras con ella. Por eso el término la castiga siempre: pierde un 10 % frente a las filas del idioma de la pregunta, que además suman su `bm25'`. Es lo que midieron los dos cambios que lo encendieron:
 
-- memory-score-fusion (136), con `w = 0,1`: recall@10 del golden de 46 perdió 5 casos, 4 de ellos preguntas en español con la respuesta en inglés (`es>en`), desplazadas por filas que comparten palabras con la pregunta ([Verificación](../archive/2026-12-07-memory-score-fusion/plan.md#verificación)).
-- lexical-common-terms (137), lo que salió en 0.109.0: recall@1 pierde 3 casos en `golden-cross` y 1 `es>en` en el golden de 46, y el MRR de `golden-cross` baja de 0,713 a 0,683 ([Verificación](../archive/2026-12-08-lexical-common-terms/plan.md#verificación)). La persona lo aceptó con esos números.
+- memory-score-fusion (136), con `w = 0,1`: recall@10 del golden de 46 perdió 5 casos, 4 de ellos preguntas en español con la respuesta en inglés (`es>en`), desplazadas por filas que comparten palabras con la pregunta ([Verificación](../2026-12-07-memory-score-fusion/plan.md#verificación)).
+- lexical-common-terms (137), lo que salió en 0.109.0: recall@1 pierde 3 casos en `golden-cross` y 1 `es>en` en el golden de 46, y el MRR de `golden-cross` baja de 0,713 a 0,683 ([Verificación](../2026-12-08-lexical-common-terms/plan.md#verificación)). La persona lo aceptó con esos números.
 
 Las dos mediciones dejaron anotada la misma forma del cambio: no sumar el término cuando la pregunta y la memoria están en idiomas distintos.
 
@@ -100,8 +100,36 @@ El riesgo del elegido es el inverso: una fila en inglés gana un 10 % frente a u
   - **U1 y U2 cumplen:** `lexical_related` y `lexical` (30/30) no cambian en el ampliado.
   - U3, en lo medido: en el golden de 46, `recall@5` da 0 mejores y 1 peor. `search.found` sale de la vista del agente, que no se corrió.
   - **U4 no cumple:** en el ampliado bajan `multi_ref` (R@5 0,722 → 0,681; R@10 1,000 → 0,958) y `natural` (R@5 0,500 → 0,478). En total, `recall@5` da 0 mejores y 2 peores y `nDCG@10` 1 y 5.
-  - Por qué: una fila del otro idioma también pierde el término cuando sí comparte palabras con la consulta, como un nombre, `Rust` o un identificador. El Problema suponía que esas filas casi nunca las comparten. «¿Qué herramienta de línea de comandos escribimos en Rust…?» gana el primer puesto en el golden de 46, pero en el ampliado su fila esperada, en inglés, baja del puesto 2 al 8: pierde su `bm25'` frente a las otras filas en inglés. Los dos casos de `multi_ref` (`scarlet-lynx`, `cobalt-marten`) pierden una de sus filas esperadas del top 5 o del top 10 de la misma forma.
+  - Por qué: una fila del otro idioma también pierde el término cuando sí comparte palabras con la consulta, como un nombre, `Rust` o un identificador. El Problema suponía que esas filas casi nunca las comparten. «¿Qué herramienta de línea de comandos escribimos en Rust…?» gana el primer puesto en el golden de 46, pero en el ampliado su fila esperada, en inglés, baja del puesto 2 al 8: pierde su `bm25'` frente a las otras filas en inglés. Los dos casos de `multi_ref` (`scarlet-lynx`, `cobalt-marten`) pierden por otra causa, que se vio al leer los rankings de la segunda forma: son preguntas en inglés, y las filas en español que no las responden (`s-mr-07-2`, `s-lo-01-4`, `s-hi-07-2`) recuperan su parte `w` y pasan delante de una fila esperada.
   - Por la regla de decisión, la variante se descarta. No se corrieron la vista del agente ni las búsquedas reales.
 - 2026-12-09: la persona eligió probar otra forma en vez de revertir. La fila del otro idioma se queda con el mayor de los dos puntajes, `max(cos', (1 − w)·cos' + w·bm25')`: sin castigo cuando no comparte palabras, y con el término cuando le suma. Se mide con los mismos umbrales y la misma regla. Primero los sintéticos; la vista del agente y las búsquedas reales con el juez, sólo si pasan. H1 pasa a ser `a_row_in_the_other_language_keeps_the_higher_of_its_cosine_and_the_term`. El test de los dos brazos usa `bm25' = 0`, porque con 1 el término gana y la fila mal marcada no se distinguía. Las tres mutaciones (cada brazo sin marca, la búsqueda sin detectar el idioma) siguen fallando.
+- 2026-12-09: medición sintética de la segunda forma en `38c14882`, igual que la primera (`docs/eval/results/2026-12-09-real-bsl2-sweep*-bm25lang-{all,same}.json`, fuera de git).
+  - **L1 cumple:** `recall@1` de los pares cruzados gana 2 casos `es>en` en `golden-cross` y no pierde ninguno.
+  - **L2 cumple:** `es>es` y `en>en` no mueven ningún caso.
+  - **L3 cumple:** el MRR de `golden-cross` sube de 0,683 a 0,711.
+  - **U1 y U2 cumplen.** U3, en lo medido: el golden de 46 no mueve ningún caso en `recall@5`, y `nDCG@10` da 4 mejores y 0 peores.
+  - **U4 no cumple:** `natural` ya no baja, pero `multi_ref` sí, por los mismos dos casos (R@5 0,722 → 0,681). En el ampliado, `recall@5` da 0 mejores y 1 peor y `nDCG@10` 1 y 3.
+  - Por qué: es el riesgo que anotaba la Decisión, en sentido inverso al que vigilaba L2. Una fila en español sin palabras en común con una pregunta en inglés recupera su parte `w` y sube sobre las filas en inglés que no comparten el término. Las preguntas de `multi_ref` no llevan `query_lang` en el golden, así que esos casos no entran en las filas por par de `--diff` ni en L2.
+  - Cualquier forma que le devuelva su parte `w` a la fila del otro idioma sube también las que no responden; y cualquier forma que no se la devuelva deja la pérdida de antes. Medir de esa manera no deja nada que distinguir.
+- 2026-12-09: por la regla de decisión y lo acordado con la persona antes de medir la segunda forma («si no pasa, se revierte»), se revirtió el código en `d0be4fe3`: el código queda igual al de `1b719744` (0.109.1). No se corrieron la vista del agente ni las búsquedas reales, y el juez no calificó ningún par.
 
 ## Verificación
+
+Medido el 2026-12-09 con el modelo real y el build de debug de `target-test`, cada forma contra una base corrida en el mismo momento (Registro).
+
+| # | Umbral | Primera forma (`cos'` sin el término) | Segunda forma (el mayor de los dos) |
+|---|---|---|---|
+| L1 | `recall@1` cruzado: más mejores que peores | 4 y 0 | 2 y 0 |
+| L2 | `recall@5` del mismo idioma: ninguno pierde | cumple | cumple |
+| L3 | MRR de `golden-cross` sube | 0,683 → 0,718 | 0,683 → 0,711 |
+| U1 | `lexical_related` no baja | cumple | cumple |
+| U2 | `lexical` 30/30 | cumple | cumple |
+| U3 | golden de 46, `recall@5` | 0 y 1 (sin `search.found`) | 0 y 0 (sin `search.found`) |
+| U4 | ningún subconjunto del ampliado baja en R@5 | **no:** `multi_ref` 0,722 → 0,681, `natural` 0,500 → 0,478 | **no:** `multi_ref` 0,722 → 0,681 |
+| U6, U7, R1 a R3 | | no medidos | no medidos |
+
+**Resultado.** Las dos formas fallan U4 y se revirtieron (`d0be4fe3`). Archivado sin código; no sube la versión.
+
+**Cierre.** El código revertido es el de `1b719744`, donde la suite y los dos clippy pasaron. Sin código propio, no hubo revisión.
+
+**Pendiente en local.** Nada. Los resultados (`docs/eval/results/2026-12-09-real-bsl*`) quedan fuera de git.
