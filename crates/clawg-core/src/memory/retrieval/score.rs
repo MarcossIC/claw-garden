@@ -4,6 +4,7 @@
 
 use crate::memory::domain::clock::TimestampMs;
 use crate::memory::domain::record::{MemoryType, StoredStatus, StoredType};
+use crate::preferences::Lang;
 
 // ---------------------------------------------------------------------------
 // Config
@@ -29,6 +30,9 @@ pub(crate) struct RawHit {
     /// `[0, 1]` against the corpus anchor; 0 for a row the lexical channel
     /// did not bring.
     pub bm25_norm: f64,
+    /// The row is written in the other language than the query
+    /// ([`in_other_language`]).
+    pub other_language: bool,
     /// Who saved the row: the reader, or an agent it was granted.
     pub agent_id: Option<String>,
     /// The key a save revises the row under, if it has one.
@@ -120,6 +124,10 @@ pub(crate) struct ScoringConfig {
     /// term. It decides which rows the lexical channel brings, and so which
     /// rows earn a bm25.
     pub common_term_ratio: f64,
+    /// Gives the bm25 term only to rows in the query's language. A row in the
+    /// other language shares almost no words with the query, so the term
+    /// would only take its `w` share of relevance away.
+    pub bm25_same_language: bool,
 }
 
 impl ScoringConfig {
@@ -198,7 +206,18 @@ impl ScoringConfig {
         // lexical channel keeps it from lifting rows that only share grammar.
         bm25_weight: 0.1,
         common_term_ratio: 0.1,
+        bm25_same_language: false,
     };
+}
+
+/// Whether a row written in `row` (its `memory.lang`) is in the other language
+/// than a query detected as `query`. Unknown on either side is never the
+/// other language: an undecided row or query keeps the scoring it had.
+pub(crate) fn in_other_language(query: Option<Lang>, row: Option<&str>) -> bool {
+    match (query, row.and_then(Lang::parse)) {
+        (Some(query), Some(row)) => query != row,
+        _ => false,
+    }
 }
 
 impl Default for ScoringConfig {
@@ -291,7 +310,12 @@ pub(crate) fn score(cfg: &ScoringConfig, hit: &RawHit, now: TimestampMs) -> f64 
     // reorders rows the embedding already finds related: a row under the
     // floor keeps its zero, or words it shares with the query, a `the` in a
     // small store, would show it where nothing relevant was found.
-    let cosine = if cosine > 0.0 { (1.0 - cfg.bm25_weight) * cosine + cfg.bm25_weight * hit.bm25_norm } else { cosine };
+    let with_term = !(cfg.bm25_same_language && hit.other_language);
+    let cosine = if cosine > 0.0 && with_term {
+        (1.0 - cfg.bm25_weight) * cosine + cfg.bm25_weight * hit.bm25_norm
+    } else {
+        cosine
+    };
     // Added after the re-scale so a match below the floor still scores. A
     // row without a match runs no arithmetic and keeps its exact score.
     let relevance = if hit.lexical_match { cosine + cfg.lexical_bonus } else { cosine };
@@ -350,6 +374,7 @@ mod tests {
             importance,
             lexical_match: false,
             bm25_norm: 0.0,
+            other_language: false,
             topic_key: None,
             agent_id: None,
             project_id: None,
@@ -441,6 +466,10 @@ mod tests {
         assert_eq!(
             ScoringConfig::DEFAULT.common_term_ratio, 0.1,
             "ScoringConfig::DEFAULT.common_term_ratio changed from its shipped value: {REEVAL_NOTE}"
+        );
+        assert!(
+            !ScoringConfig::DEFAULT.bm25_same_language,
+            "ScoringConfig::DEFAULT.bm25_same_language changed from its shipped value: {REEVAL_NOTE}"
         );
     }
 
@@ -876,6 +905,90 @@ mod tests {
         let unmatched = make_raw_hit("semantic_fact", 1, "active", 0.3, now, 5.0);
         let cfg = with_bm25_weight(0.3);
         assert!(score(&cfg, &matched, now) > score(&cfg, &unmatched, now));
+    }
+
+    fn gated(w: f64, on: bool) -> ScoringConfig {
+        ScoringConfig { bm25_weight: w, bm25_same_language: on, ..ScoringConfig::DEFAULT }
+    }
+
+    #[test]
+    fn a_row_is_in_the_other_language_only_when_both_are_known_and_differ() {
+        assert!(in_other_language(Some(Lang::Es), Some("en")));
+        assert!(in_other_language(Some(Lang::En), Some("es")));
+        assert!(!in_other_language(Some(Lang::Es), Some("es")));
+        for row in [None, Some("und"), Some("")] {
+            assert!(!in_other_language(Some(Lang::Es), row), "{row:?}");
+        }
+        for row in [None, Some("en"), Some("es"), Some("und")] {
+            assert!(!in_other_language(None, row), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_in_the_other_language_gets_no_bm25_term() {
+        let now = epoch();
+        let mut hit = make_raw_hit("semantic_fact", 1, "active", 0.3, now, 5.0);
+        hit.other_language = true;
+        let reference = score(&gated(0.0, false), &hit, now);
+        for norm in [0.0, 0.5, 1.0] {
+            hit.bm25_norm = norm;
+            assert_eq!(score(&gated(0.1, true), &hit, now).to_bits(), reference.to_bits(), "norm={norm}");
+        }
+    }
+
+    #[test]
+    fn a_row_in_the_query_language_keeps_the_bm25_term() {
+        let now = epoch();
+        let mut hit = make_raw_hit("semantic_fact", 1, "active", 0.3, now, 5.0);
+        hit.bm25_norm = 0.5;
+        assert_eq!(score(&gated(0.1, true), &hit, now).to_bits(), score(&gated(0.1, false), &hit, now).to_bits());
+        assert_ne!(score(&gated(0.1, true), &hit, now).to_bits(), score(&gated(0.0, false), &hit, now).to_bits());
+    }
+
+    #[test]
+    fn an_unknown_language_keeps_the_bm25_term() {
+        let now = epoch();
+        let mut hit = make_raw_hit("semantic_fact", 1, "active", 0.3, now, 5.0);
+        hit.bm25_norm = 0.5;
+        // A row whose language or whose query's language is unknown is never
+        // marked, so it scores like a row in the query's language.
+        hit.other_language = in_other_language(None, Some("en"));
+        assert_eq!(score(&gated(0.1, true), &hit, now).to_bits(), score(&gated(0.1, false), &hit, now).to_bits());
+        hit.other_language = in_other_language(Some(Lang::Es), Some("und"));
+        assert_eq!(score(&gated(0.1, true), &hit, now).to_bits(), score(&gated(0.1, false), &hit, now).to_bits());
+    }
+
+    #[test]
+    fn the_language_gate_off_scores_as_today() {
+        let now = TimestampMs::from_unix_millis(1_700_000_000_000);
+        let at = TimestampMs::from_unix_millis(now.as_millis_i64() - 86_400_000);
+        for distance in [0.0, 0.3, 0.6, 1.0] {
+            for exact in [false, true] {
+                for norm in [0.0, 0.5, 1.0] {
+                    let mut today = make_raw_hit("semantic_fact", 2, "active", distance, at, 5.0);
+                    today.lexical_match = exact;
+                    today.bm25_norm = norm;
+                    let mut marked = today.clone();
+                    marked.other_language = true;
+                    assert_eq!(
+                        score(&gated(0.1, false), &marked, now).to_bits(),
+                        score(&gated(0.1, false), &today, now).to_bits(),
+                        "distance={distance} exact={exact} norm={norm}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_below_the_floor_stays_at_zero_in_any_language() {
+        let now = epoch();
+        let mut below = make_raw_hit("semantic_fact", 1, "active", 1.0, now, 5.0);
+        below.bm25_norm = 1.0;
+        for other in [false, true] {
+            below.other_language = other;
+            assert_eq!(score(&gated(0.1, true), &below, now), 0.0, "other_language={other}");
+        }
     }
 
     #[test]

@@ -246,6 +246,24 @@ Para un hit marcado como match de identificador (`RawHit.lexical_match`), `score
 
 **Tests:** `the_bm25_term_raises_the_score`, `a_row_below_the_cosine_floor_gets_no_bm25_term`, `a_zero_bm25_weight_scores_exactly_as_before`, `relevance_without_an_identifier_stays_within_one`, `bm25_norm_is_half_when_the_best_match_is_typical`, `bm25_norm_is_capped_at_one` y `bm25_norm_is_zero_without_an_anchor` en `score.rs`; `the_bm25_anchor_is_the_occurrence_weighted_mean_idf`, `the_bm25_anchor_refreshes_when_the_index_grows` y `an_empty_index_has_no_anchor` en `bm25_anchor.rs`; `lexical_candidates_carry_their_bm25_in_bm25_order`, `a_dense_only_row_has_no_bm25_term`, `a_lexical_only_row_keeps_its_cosine_and_adds_its_bm25`, `knn_one_orders_its_window_with_the_bm25_term`, `no_bm25_term_without_query_text_or_lexical_channel`, `clones_share_one_bm25_anchor` y `a_zero_bm25_weight_never_reads_the_anchor` en `search.rs`; el literal, en `scoring_config_default_pins_the_shipped_ranking_literals`.
 
+## El término BM25 sólo dentro del idioma de la consulta
+
+Con `ScoringConfig.bm25_same_language` encendido, `score()` MUST tomar `cos'` sin el término BM25 para un hit escrito en el otro idioma que la consulta, y MUST puntuar los demás como dice la sección anterior. Un hit está en el otro idioma cuando `language::detect` da un idioma para la consulta, el `memory.lang` de la fila es `en` o `es` y son distintos (`in_other_language`, `score.rs`). Una consulta sin idioma, o una fila en `und` o NULL, nunca está en el otro idioma. Una fila del otro idioma casi nunca comparte palabras con la consulta: con el término perdería su parte `w` de la relevancia frente a las del idioma de la consulta. El valor por defecto es apagado hasta medirlo ([bm25-same-language](../../changes/bm25-same-language/plan.md)).
+
+#### Escenario: una fila en el otro idioma
+- GIVEN el campo encendido, una consulta en español y una fila en inglés con `cos' > 0`
+- THEN su relevancia es `cos'`, bit a bit la de `w = 0`, tenga el `bm25'` que tenga
+
+#### Escenario: un idioma que no se sabe
+- GIVEN el campo encendido y una consulta sin idioma detectado, o una fila en `und` o NULL
+- THEN su relevancia es la de la sección anterior
+
+#### Escenario: el campo apagado
+- GIVEN el campo apagado
+- THEN el score de cualquier hit es bit a bit el de la sección anterior, en cualquier idioma
+
+**Tests:** `a_row_is_in_the_other_language_only_when_both_are_known_and_differ`, `a_row_in_the_other_language_gets_no_bm25_term`, `a_row_in_the_query_language_keeps_the_bm25_term`, `an_unknown_language_keeps_the_bm25_term`, `the_language_gate_off_scores_as_today` y `a_row_below_the_floor_stays_at_zero_in_any_language` en `score.rs`; el literal, en `scoring_config_default_pins_the_shipped_ranking_literals`.
+
 ## El canal léxico de memorias deja fuera los términos comunes
 
 Con un umbral `r` menor que 1, `lexical_candidates` (`search.rs`) MUST buscar con el OR de los términos de la consulta que no son comunes, tomados de toda la consulta en orden, cada uno una vez y a lo sumo 16 (`lexical_match_expression`). El término se compara con el índice plegado como lo pliega el tokenizer `unicode61 remove_diacritics 2`: en minúsculas y sin marcas diacríticas. El número de filas que tienen cada término sale de `fts5vocab` (`crates/clawg-core/src/memory/store/fts_vocabulary.rs`), en cada búsqueda, y se compara con las filas del idioma de la consulta: una palabra funcional del idioma con menos filas en el store está en pocas del total, pero en muchas de las suyas. MUST buscar con la expresión de siempre, los 16 primeros tokens (`fts_match_expression`), cuando `r` es 1, cuando todos los términos son comunes y cuando el número de filas no se pudo leer. Con `r = 1` la búsqueda MUST NOT leer el vocabulario del índice. El valor por defecto es 0,10, elegido junto con el peso BM25. La búsqueda de docs, los matches de identificador y el buscador del visor no cambian.
