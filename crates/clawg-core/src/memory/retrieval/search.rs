@@ -692,14 +692,16 @@ pub(crate) fn lexical_match_expression(
     let Some(df) = df.filter(|_| ratio < 1.0) else {
         return todays();
     };
-    let ceiling = ratio * rows as f64;
+    // The share itself against the ratio: `ratio × rows` can round under a
+    // count exactly at it (0.29 × 100 is 28.999…).
+    let within_ratio = |rows_with: i64| rows > 0 && rows_with as f64 / rows as f64 <= ratio;
     let pieces = name_pieces(query_text);
     let mut seen: HashSet<String> = HashSet::new();
     let rare: Vec<&str> = fts_tokens(query_text)
         .filter(|token| {
             is_identifier(token)
                 || pieces.contains(token)
-                || df.get(&fold_term(token)).is_none_or(|&rows_with| rows_with <= 1 || rows_with as f64 <= ceiling)
+                || df.get(&fold_term(token)).is_none_or(|&rows_with| rows_with <= 1 || within_ratio(rows_with))
         })
         .filter(|token| seen.insert(fold_term(token)))
         .take(MAX_LEXICAL_TOKENS)
@@ -716,14 +718,12 @@ pub(crate) fn lexical_match_expression(
 /// are never common.
 pub(crate) fn df_terms(query_text: &str) -> Vec<String> {
     let pieces = name_pieces(query_text);
-    let mut terms: Vec<String> = Vec::new();
-    for token in fts_tokens(query_text).filter(|t| !is_identifier(t) && !pieces.contains(t)) {
-        let term = fold_term(token);
-        if !terms.contains(&term) {
-            terms.push(term);
-        }
-    }
-    terms
+    let mut seen: HashSet<String> = HashSet::new();
+    fts_tokens(query_text)
+        .filter(|t| !is_identifier(t) && !pieces.contains(t))
+        .map(fold_term)
+        .filter(|term| seen.insert(term.clone()))
+        .collect()
 }
 
 /// The tokens of `query_text` that are pieces of a name written with
@@ -750,10 +750,26 @@ pub(crate) fn reference_rows(rows_in_query_language: Option<i64>, all_rows: i64)
 }
 
 /// `token` as the `unicode61 remove_diacritics 2` tokenizer of `memory_fts`
-/// indexes it: lowercase, its diacritics dropped. A fold that misses
-/// finds no df, and a term without one is kept, as it is today.
+/// indexes it: lowercase, and a letter whose base is an ASCII letter without
+/// its diacritics. The tokenizer drops them from no other letter, so `чай`
+/// keeps its `й`. A fold that misses finds no df, and a term without one is
+/// kept, as it is today.
 fn fold_term(token: &str) -> String {
-    token.nfd().filter(|c| !unicode_normalization::char::is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
+    token.chars().flat_map(char::to_lowercase).filter_map(without_latin_diacritic).collect()
+}
+
+/// `c` as its ASCII letter when it is one with diacritics, nothing when it is
+/// a combining diacritic of its own (the `i` of a lowercased `İ` carries
+/// one), and `c` otherwise.
+fn without_latin_diacritic(c: char) -> Option<char> {
+    if ('\u{300}'..='\u{36f}').contains(&c) {
+        return None;
+    }
+    let mut parts = std::iter::once(c).nfd();
+    match parts.next() {
+        Some(base) if base.is_ascii_alphabetic() && parts.all(unicode_normalization::char::is_combining_mark) => Some(base),
+        _ => Some(c),
+    }
 }
 
 /// Splits `query_text` into the runs of `char::is_alphanumeric() || '_'` that
@@ -885,8 +901,9 @@ struct LexicalCandidates {
 /// bm25; without it the anchor is never read, so a score that gives the term
 /// no weight costs what it did before the term existed. A `common_term_ratio`
 /// under 1 leaves the query's common terms out of the MATCH
-/// ([`lexical_match_expression`]); at 1 the index's vocabulary is never
-/// read. Never fails by contract — the return type carries
+/// ([`lexical_match_expression`]); at 1 no term's frequency is looked up,
+/// though `with_bm25` still reads the vocabulary for the anchor, so the
+/// filter turns off without turning off the bm25 term. Never fails by contract — the return type carries
 /// no `Result` — because a missing table, a MATCH the parser rejects, or a
 /// dead connection all mean "this channel contributed nothing", which is
 /// strictly weaker than what the dense channel already produced, not a
@@ -3092,6 +3109,13 @@ mod tests {
     }
 
     #[test]
+    fn a_term_at_a_ratio_that_rounds_down_stays() {
+        // 0.29 × 100 is 28.999…, under the 29 rows that hold the term.
+        let df = df_of(&[("de", 31), ("portal", 29)]);
+        assert_eq!(lexical_match_expression("de portal", Some(&df), 100, 0.29), Some("\"portal\"".to_string()));
+    }
+
+    #[test]
     fn a_term_in_one_row_is_never_common() {
         let df = df_of(&[("de", 3), ("solo", 1)]);
         assert_eq!(lexical_match_expression("de solo", Some(&df), 4, 0.10), Some("\"solo\"".to_string()));
@@ -3193,6 +3217,11 @@ mod tests {
     fn the_terms_whose_df_is_read_are_the_folded_non_identifiers_once_each() {
         assert_eq!(df_terms("Configuración de user_id DE núcleo"), vec!["configuracion", "de", "nucleo"]);
         assert_eq!(df_terms("de claw-garden y main.rs"), vec!["de", "y"]);
+    }
+
+    #[test]
+    fn a_letter_outside_the_latin_script_keeps_its_diacritic() {
+        assert_eq!(df_terms("Чай ЧАЙ чай ÁRBOL"), vec!["чай", "arbol"]);
     }
 
     // `LEXICAL_SCORE_SQL_PREFIX` claims ?1-?3, so the generated list must
@@ -5636,6 +5665,19 @@ mod tests {
             df,
             HashMap::from([("configuracion".to_string(), 2), ("del".to_string(), 1), ("nucleo".to_string(), 1)])
         );
+    }
+
+    #[tokio::test]
+    async fn the_df_of_a_cyrillic_query_term_is_found() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-common-cyrillic";
+        for content in ["чай с лимоном", "Чай", "nada que ver"] {
+            insert_memory_row(&store, agent, content, "semantic_fact", 3, 5.0, "active", unit_basis_embedding()).await;
+        }
+
+        let df = store.conn.call(|c| -> Result<_, rusqlite::Error> { document_frequencies(c, &df_terms("ЧАЙ")) }).await.unwrap();
+
+        assert_eq!(df, HashMap::from([("чай".to_string(), 2)]));
     }
 
     #[tokio::test]

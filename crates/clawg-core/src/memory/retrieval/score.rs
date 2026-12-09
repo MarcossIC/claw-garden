@@ -888,6 +888,18 @@ mod tests {
     }
 
     #[test]
+    fn a_match_below_the_cosine_floor_keeps_only_its_bonus() {
+        let now = epoch();
+        let mut below = make_raw_hit("semantic_fact", 1, "active", 1.0, now, 5.0);
+        below.bm25_norm = 1.0;
+        below.lexical_match = true;
+        let without_bm25 = RawHit { bm25_norm: 0.0, ..below.clone() };
+        let cfg = with_bm25_weight(0.5);
+        assert!(score(&cfg, &below, now) > 0.0);
+        assert_eq!(score(&cfg, &below, now), score(&cfg, &without_bm25, now));
+    }
+
+    #[test]
     fn a_zero_bm25_weight_scores_exactly_as_before() {
         let now = TimestampMs::from_unix_millis(1_700_000_000_000);
         let at = TimestampMs::from_unix_millis(now.as_millis_i64() - 86_400_000);
