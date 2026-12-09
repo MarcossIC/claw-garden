@@ -323,6 +323,9 @@ pub fn plan(task: &Task, arm: Arm, layout: &Layout, options: &Options) -> Result
                 Arm::A3Full => Some(Variant::Full),
                 _ => None,
             },
+            // An arm measures the memory, not the client's usage, whose
+            // telemetry would go to the profile's port and not the arm's.
+            telemetry: setup::telemetry::Telemetry { asked: None, off_before: true, secret: None, fresh_secret: String::new() },
         };
         let setup_plan = setup::plan(&state, Mode::Install)?;
         servers.insert(
@@ -728,6 +731,7 @@ mod tests {
             language: None,
             version: setup::own_version().unwrap(),
             protocol: None,
+            telemetry: setup::telemetry::Telemetry { asked: None, off_before: true, secret: None, fresh_secret: String::new() },
         };
         let FileStep::Write(body) = setup::plan(&state, Mode::Install).unwrap().settings else { panic!("setup writes its settings") };
         let installed: serde_json::Value = serde_json::from_str(&body).unwrap();
