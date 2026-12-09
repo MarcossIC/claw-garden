@@ -801,13 +801,7 @@ fn plan_in(
         legacy.push(id.clone());
     }
     let ids = serde_json::to_string(&legacy).unwrap_or_default();
-    let moves: bool = c
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM memory WHERE project_id IN (SELECT value FROM json_each(?1)))",
-            [ids],
-            |r| r.get(0),
-        )
-        .map_err(sql)?;
+    let moves: bool = c.query_row(LEGACY_ROWS_SQL, [ids], |r| r.get(0)).map_err(sql)?;
     let folder_changed = folder != settled.folder;
     Ok(Planned::Plan(Plan {
         root_id,
@@ -821,6 +815,13 @@ fn plan_in(
         suggestions,
     }))
 }
+
+/// Whether any row of `memory` sits under one of the ids of the JSON array.
+/// The COALESCE matches the expression `idx_memory_dedup` indexes, so the
+/// lookup reads that index instead of the table; no id is empty, so it
+/// matches the same rows as `project_id` alone.
+const LEGACY_ROWS_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM memory WHERE COALESCE(project_id, '') IN (SELECT value FROM json_each(?1)))";
 
 /// Writes `plan` inside the caller's transaction and returns how many rows
 /// moved, the move that joined the rows of `memory`, and the mark
@@ -1065,6 +1066,26 @@ mod tests {
         let text = |root: &str| check_root(root, true, |_| false).expect_err("refused").to_string();
         assert_eq!(text(" "), "root_path must not be empty");
         assert_eq!(text("/work/notes.txt"), "/work/notes.txt is not a directory, so it has no files to index");
+    }
+
+    /// Every registration asks it, the session-start hook waits for the
+    /// registration, and a scan of `memory` read from a cold disk held the
+    /// one connection for seconds.
+    #[tokio::test]
+    async fn the_legacy_rows_lookup_reads_an_index_not_the_table() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let plan: Vec<String> = store
+            .conn
+            .call(|c| -> rusqlite::Result<Vec<String>> {
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {LEGACY_ROWS_SQL}"))?;
+                let rows = stmt.query_map([r#"["src-1a2b"]"#], |r| r.get::<_, String>(3))?;
+                rows.collect()
+            })
+            .await
+            .unwrap();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("idx_memory_dedup"), "{plan}");
+        assert!(!plan.contains("SCAN memory"), "{plan}");
     }
 
     struct Fixture {
