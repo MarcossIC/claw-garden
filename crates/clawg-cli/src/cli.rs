@@ -337,8 +337,8 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         path: Option<PathBuf>,
         /// Claude Code only: how much of the memory protocol the block in the
-        /// user's `CLAUDE.md` holds, `full` (what setup writes unless told
-        /// otherwise), `short`, `lean` or `off`. Without it, setup keeps the
+        /// user's `CLAUDE.md` holds, `full`, `short`, `lean` (what setup
+        /// writes unless told otherwise) or `off`. Without it, setup keeps the
         /// variant chosen before.
         #[arg(long, value_name = "VARIANT", value_parser = parse_protocol, conflicts_with_all = ["remove", "local", "path"])]
         protocol: Option<Variant>,
