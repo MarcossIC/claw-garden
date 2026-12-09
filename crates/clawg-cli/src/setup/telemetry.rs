@@ -132,15 +132,14 @@ pub fn plan(
         Profile::Dev => Profile::Prod,
         Profile::Prod => Profile::Dev,
     };
-    let unchanged = |step| TelemetryPlan { step, secret: None, remember_off: None };
+    let remember_off = telemetry.asked.filter(|_| install).map(|on| !on);
     if found(ENDPOINT) == Some(endpoint(other)) {
-        return Ok(unchanged(TelemetryStep::OtherProfile(other.as_str())));
+        return Ok(TelemetryPlan { step: TelemetryStep::OtherProfile(other.as_str()), secret: None, remember_off });
     }
     let ours = found(ENDPOINT) == Some(endpoint(profile));
     let from_settings = found(HEADERS).filter(|_| ours).and_then(|h| h.strip_prefix(BEARER).map(str::to_string));
     let secret = telemetry.secret.clone().or(from_settings).unwrap_or_else(|| telemetry.fresh_secret.clone());
     let planned = values(profile, &secret);
-    let remember_off = telemetry.asked.filter(|_| install).map(|on| !on);
 
     if install && telemetry.wanted() {
         // Once the endpoint is this profile's, the variables are setup's own,
@@ -174,9 +173,17 @@ pub fn plan(
     if !ours {
         return Ok(TelemetryPlan { step: idle, secret: None, remember_off });
     }
-    let theirs: Vec<&str> = planned.iter().filter(|(name, value)| found(name).as_ref() == Some(value)).map(|(name, _)| *name).collect();
+    // The switch turns every signal on, so another `OTEL_` variable of the
+    // user's says it was theirs before setup wrote the rest.
+    let shared_switch = env.keys().any(|name| name.starts_with("OTEL_") && !planned.iter().any(|(own, _)| own == name));
+    let setups: Vec<&str> = planned
+        .iter()
+        .filter(|(name, value)| found(name).as_ref() == Some(value))
+        .filter(|(name, _)| !(*name == ENABLE && shared_switch))
+        .map(|(name, _)| *name)
+        .collect();
     let mut env = env;
-    for name in theirs {
+    for name in setups {
         env.remove(name);
     }
     if env.is_empty() {
@@ -310,6 +317,38 @@ mod tests {
             let plan = plan(&mut s, &telemetry(None, false), Profile::Dev, install, Path::new("settings.json")).unwrap();
             assert_eq!(plan.step, TelemetryStep::OtherProfile("prod"));
             assert_eq!(s, before);
+        }
+    }
+
+    #[test]
+    fn telemetry_off_is_remembered_while_the_other_profile_has_it() {
+        let mut env = ours("prod-secret");
+        env[ENDPOINT] = Value::String(endpoint(Profile::Prod));
+        let mut s = settings(serde_json::json!({ "env": env }));
+
+        let plan = plan(&mut s, &telemetry(Some(false), false), Profile::Dev, true, Path::new("settings.json")).unwrap();
+
+        assert_eq!(plan.step, TelemetryStep::OtherProfile("prod"));
+        assert_eq!(plan.remember_off, Some(true));
+    }
+
+    #[test]
+    fn a_switch_the_user_had_stays_after_a_remove() {
+        let before = settings(serde_json::json!({ "env": {
+            ENABLE: "1",
+            "OTEL_METRICS_EXPORTER": "otlp",
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "http://collector:4318/v1/metrics"
+        }}));
+        let mut s = before.clone();
+        let installed = plan(&mut s, &telemetry(None, false), Profile::Dev, true, Path::new("settings.json")).unwrap();
+        assert_eq!(installed.step, TelemetryStep::Added);
+
+        for (install, asked) in [(false, None), (true, Some(false))] {
+            let mut again = s.clone();
+            let t = Telemetry { secret: Some("fresh".into()), ..telemetry(asked, false) };
+            let taken = plan(&mut again, &t, Profile::Dev, install, Path::new("settings.json")).unwrap();
+            assert_eq!(taken.step, TelemetryStep::Removed);
+            assert_eq!(again, before, "install={install}");
         }
     }
 

@@ -156,6 +156,12 @@ ajenas de `env`, y el reporte da un renglón para ellas.
   escriben. La elección no va en `preferences.json`, que un clawg anterior
   rechaza entero si encuentra una clave que no conoce.
 - `--remove` MUST quitar las variables del perfil, y `env` si queda vacío.
+  `--remove` y `--telemetry off` MUST dejar `CLAUDE_CODE_ENABLE_TELEMETRY`
+  cuando `env` tiene otra variable `OTEL_` que no es de setup: esa llave
+  enciende todas las señales, y la otra variable dice que el usuario la usaba
+  antes.
+- `--telemetry off` MUST recordarse también cuando las variables son del otro
+  perfil, aunque no las toque.
 - `--telemetry` MUST ser un error de uso con `--remove`, `--local` y `--path`,
   y `setup cursor` MUST rechazarlo con 1. `--local`, `--path` y `setup cursor`
   MUST NOT escribir esas variables: Claude Code no lee el exportador de la
