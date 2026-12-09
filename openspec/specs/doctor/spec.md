@@ -339,6 +339,8 @@ Cuando el `settings.json` del usuario, o el `.claude/settings.local.json` de la 
 
 Cuando uno de esos archivos tiene el hook de `session-start` de este perfil y le falta el de `Stop`, MUST sumar un hallazgo `stop_hook` de severidad `info`, `reason_code` `not_installed`, con el mismo `safe_next_step` que `tool_hooks` y `evidence` con `path` (`stop_hook`, `crates/clawg-cli/src/doctor/checks.rs`; `missing_stop_hook`, `crates/clawg-cli/src/setup.rs`): sin ese hook clawg no pide el resumen de la sesión ([`specs/hooks`](../hooks/spec.md), SS1). `tool_hooks` no nombra `Stop`. **Tests:** `a_settings_without_the_stop_hook_is_named`.
 
+Cuando el `settings.json` de usuario tiene el hook de `session-start` de este perfil, MUST sumar un hallazgo `usage_telemetry` de severidad `info` si la telemetría de uso de Claude Code no puede llegar al daemon ([`specs/setup`](../setup/spec.md), TU1; `usage_telemetry`, `crates/clawg-cli/src/doctor/checks.rs`): `not_installed`, con `safe_next_step` `clawg setup claude-code --profile P` y `evidence` con `path`, cuando no tiene `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` y no se eligió `--telemetry off`; `other_port`, sin paso y con `path`, `endpoint` y `daemon_port`, cuando apunta al puerto del perfil y el daemon que corre está en otro o sin TCP. Con el daemon parado, con el endpoint del otro perfil o uno ajeno, o en el archivo de una carpeta, no da ninguno. No cambia el código de salida. **Tests:** `the_usage_telemetry_is_named_when_it_cannot_arrive`.
+
 Ninguno de los dos hallazgos cambia el código de salida, y `doctor` MUST NOT escribir el libro.
 
 #### Escenario: el `CLAUDE.md` que pide `eza`

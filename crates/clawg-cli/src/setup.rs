@@ -530,6 +530,17 @@ pub(crate) fn missing_stop_hook(text: &str, profile: Profile) -> bool {
     has("SessionStart", "session-start") && !has("Stop", "stop")
 }
 
+/// Whether `text`, a `settings.json`, runs clawg at session start for
+/// `profile`: an install of clawg.
+pub(crate) fn runs_clawg_at_start(text: &str, profile: Profile) -> bool {
+    let Ok(Value::Object(settings)) = serde_json::from_str::<Value>(text) else { return false };
+    settings
+        .get("hooks")
+        .and_then(|hooks| hooks.get("SessionStart"))
+        .and_then(Value::as_array)
+        .is_some_and(|groups| hooks_run_for(groups, None).any(|hook| is_clawg_hook(hook, "session-start", profile)))
+}
+
 /// Whether a command's words run `clawg hook <event_arg>` for `profile`. One
 /// without `--profile` belongs to no profile.
 fn runs_clawg_hook(words: &[String], event_arg: &str, profile: Profile) -> bool {

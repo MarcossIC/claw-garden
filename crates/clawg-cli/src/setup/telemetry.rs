@@ -103,6 +103,13 @@ fn values(profile: Profile, secret: &str) -> [(&'static str, String); 5] {
     ]
 }
 
+/// The logs endpoint `text`, a `settings.json`, sends the telemetry to;
+/// `None` without one or for a file that is not settings.
+pub(crate) fn endpoint_in(text: &str) -> Option<String> {
+    let settings: Value = serde_json::from_str(text).ok()?;
+    settings.get("env")?.get(ENDPOINT)?.as_str().map(str::to_string)
+}
+
 /// Plans the variables in `settings`, changing it when they change. Only
 /// for the user's settings: a folder's are never read for them by Claude
 /// Code, and Cursor has no such telemetry.

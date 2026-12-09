@@ -1323,6 +1323,62 @@ pub fn stop_hook(lang: Lang, files: &[SettingsFile], profile: Profile) -> Vec<Fi
         .collect()
 }
 
+/// Whether the profile's daemon runs and, as `daemon.json` says, on which
+/// TCP port: what the usage telemetry needs to arrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonPort {
+    NotRunning,
+    /// Running, with the TCP port it bound, `None` over its socket alone.
+    Running(Option<u16>),
+}
+
+/// The user `settings.json` among `files` that runs clawg for `profile`
+/// and whose usage telemetry cannot reach its daemon: the variables are
+/// missing and `--telemetry off` was not chosen (`clawg update` does not run
+/// `setup`), or they point at the profile's port and the running daemon is
+/// not on it. Always `info`.
+pub fn usage_telemetry(lang: Lang, files: &[SettingsFile], off_chosen: bool, daemon: DaemonPort, profile: Profile) -> Vec<Finding> {
+    let Some(file) = files.iter().find(|f| !f.local && crate::setup::runs_clawg_at_start(&f.text, profile)) else {
+        return Vec::new();
+    };
+    let path = file.path.display();
+    let ours = crate::setup::telemetry::endpoint(profile);
+    match crate::setup::telemetry::endpoint_in(&file.text) {
+        None if !off_chosen => {
+            let step = with_profile("clawg setup claude-code", profile);
+            let message = match lang {
+                Lang::En => format!(
+                    "{path} runs clawg but does not send it Claude Code's usage telemetry: `clawg usage` has no cost and                      misses the requests outside the conversation until `{step}` turns it on"
+                ),
+                Lang::Es => format!(
+                    "{path} corre clawg pero no le manda la telemetría de uso de Claude Code: `clawg usage` no tiene el                      costo ni ve las peticiones fuera de la conversación hasta que `{step}` la encienda"
+                ),
+            };
+            vec![Finding::new("usage_telemetry", Severity::Info, "not_installed", message)
+                .step(step)
+                .evidence(json!({ "path": file.path }))]
+        }
+        Some(endpoint) if endpoint == ours => {
+            let port = profile.default_port();
+            let DaemonPort::Running(bound) = daemon else { return Vec::new() };
+            if bound == Some(port) {
+                return Vec::new();
+            }
+            let message = match lang {
+                Lang::En => format!(
+                    "{path} sends Claude Code's usage telemetry to port {port}, and the running daemon is not on it:                      the requests are lost until the daemon starts on the profile's port"
+                ),
+                Lang::Es => format!(
+                    "{path} manda la telemetría de uso de Claude Code al puerto {port}, y el daemon que corre no está en                      él: las peticiones se pierden hasta que el daemon arranque en el puerto del perfil"
+                ),
+            };
+            vec![Finding::new("usage_telemetry", Severity::Info, "other_port", message)
+                .evidence(json!({ "path": file.path, "endpoint": endpoint, "daemon_port": bound }))]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// How long ago, in words, for a clock that may have gone back.
 fn age(lang: Lang, elapsed_ms: i64) -> String {
     let minutes = elapsed_ms.max(0) / 60_000;
@@ -2406,6 +2462,43 @@ mod tests {
         let no_session_start = settings_of(json!({ "UserPromptSubmit": [{ "hooks": [clawg_hook("user-prompt-submit", "dev")] }] }));
         for quiet in [complete, other_profile, no_session_start, "not json".to_string(), "{}".to_string()] {
             assert_eq!(tool_hooks(L, &[settings("s.json", false, quiet.clone())], P), [], "{quiet}");
+        }
+    }
+
+    fn with_telemetry(endpoint: Option<&str>) -> String {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&settings_of(json!({ "SessionStart": [{ "hooks": [clawg_hook("session-start", "dev")] }] }))).unwrap();
+        if let Some(endpoint) = endpoint {
+            value["env"] = json!({ "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": endpoint });
+        }
+        value.to_string()
+    }
+
+    #[test]
+    fn the_usage_telemetry_is_named_when_it_cannot_arrive() {
+        let user = |text: String| [settings("/home/u/.claude/settings.json", false, text)];
+        let ours = "http://127.0.0.1:27381/otlp/v1/logs";
+
+        let missing = usage_telemetry(L, &user(with_telemetry(None)), false, DaemonPort::NotRunning, P);
+        assert_eq!(kinds(&missing), [("usage_telemetry", Severity::Info, "not_installed")]);
+        assert_eq!(missing[0].safe_next_step.as_deref(), Some("clawg setup claude-code --profile dev"));
+        let es = usage_telemetry(Lang::Es, &user(with_telemetry(None)), false, DaemonPort::NotRunning, P);
+        assert!(es[0].message.contains("no le manda la telemetría"), "{}", es[0].message);
+
+        for daemon in [DaemonPort::Running(Some(40000)), DaemonPort::Running(None)] {
+            let elsewhere = usage_telemetry(L, &user(with_telemetry(Some(ours))), false, daemon, P);
+            assert_eq!(kinds(&elsewhere), [("usage_telemetry", Severity::Info, "other_port")], "{daemon:?}");
+            assert_eq!(elsewhere[0].safe_next_step, None);
+        }
+
+        let off = usage_telemetry(L, &user(with_telemetry(None)), true, DaemonPort::NotRunning, P);
+        let arriving = usage_telemetry(L, &user(with_telemetry(Some(ours))), false, DaemonPort::Running(Some(27381)), P);
+        let down = usage_telemetry(L, &user(with_telemetry(Some(ours))), false, DaemonPort::NotRunning, P);
+        let other_profile = usage_telemetry(L, &user(with_telemetry(Some("http://127.0.0.1:27380/otlp/v1/logs"))), false, DaemonPort::NotRunning, P);
+        let not_clawg = usage_telemetry(L, &user("{}".to_string()), false, DaemonPort::NotRunning, P);
+        let local = usage_telemetry(L, &[settings("/work/app/.claude/settings.local.json", true, with_telemetry(None))], false, DaemonPort::NotRunning, P);
+        for (name, quiet) in [("off", off), ("arriving", arriving), ("down", down), ("other profile", other_profile), ("not clawg", not_clawg), ("local", local)] {
+            assert_eq!(quiet, [], "{name}");
         }
     }
 
