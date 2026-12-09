@@ -90,5 +90,17 @@ El riesgo del elegido es el inverso: una fila en inglés gana un 10 % frente a u
 ## Registro
 
 - 2026-12-08: la persona aprobó el plan («Si avanza con la validacion») y con eso el juez de las búsquedas reales.
+- 2026-12-08: paso 1 en `885eaad6`. H8 es el test que ya fijaba los literales, `scoring_config_default_pins_the_shipped_ranking_literals`, no uno nuevo con otro nombre. Además de H1 a H5, `a_row_is_in_the_other_language_only_when_both_are_known_and_differ` prueba la regla pura `in_other_language`.
+- 2026-12-08: paso 2 en `47610452`. H6 llama a los dos brazos directamente. Como un brazo que siempre recibiera `None` como idioma de la consulta pasaría H6, se sumó `a_search_reads_the_query_language_only_with_the_gate_on`, que pasa por la búsqueda entera. Los dos tests fallan con una mutación: un brazo que no marca el idioma, o una búsqueda que no lo detecta.
+- 2026-12-08: paso 3 en `0d5ae864`. Desvíos: el flag toma un valor (`--sweep-bm25-same-language off|on`, repetible) como los otros barridos, en vez de correr los dos sin valor. También se tocó `crates/clawg-core/src/eval_api.rs`, que copia los campos de `ScoringConfig` que barre `rag-eval` y no estaba en la lista de archivos. `--agent-view` no admite barridos, así que la vista del agente y las búsquedas reales se miden con un build que enciende el campo por defecto sin commitearlo, como en 136 y 137.
+- 2026-12-09: medición sintética en `0d5ae864`, con el modelo real y el build de debug de `target-test`. La base (apagado) y la variante (encendido) se corrieron juntas con `--sweep-bm25-same-language off --sweep-bm25-same-language on` (`docs/eval/results/2026-12-09-real-bsl-sweep*-bm25lang-{all,same}.json`, fuera de git).
+  - **L1 cumple:** `recall@1` de los pares cruzados gana 4 casos y no pierde ninguno: 1 `es>en` en el golden de 46, y en `golden-cross` 2 `es>en` y 1 `en>es`.
+  - **L2 cumple:** `es>es` y `en>en` no mueven ningún caso en los tres golden.
+  - **L3 cumple:** el MRR de `golden-cross` sube de 0,683 a 0,718.
+  - **U1 y U2 cumplen:** `lexical_related` y `lexical` (30/30) no cambian en el ampliado.
+  - U3, en lo medido: en el golden de 46, `recall@5` da 0 mejores y 1 peor. `search.found` sale de la vista del agente, que no se corrió.
+  - **U4 no cumple:** en el ampliado bajan `multi_ref` (R@5 0,722 → 0,681; R@10 1,000 → 0,958) y `natural` (R@5 0,500 → 0,478). En total, `recall@5` da 0 mejores y 2 peores y `nDCG@10` 1 y 5.
+  - Por qué: una fila del otro idioma también pierde el término cuando sí comparte palabras con la consulta, como un nombre, `Rust` o un identificador. El Problema suponía que esas filas casi nunca las comparten. «¿Qué herramienta de línea de comandos escribimos en Rust…?» gana el primer puesto en el golden de 46, pero en el ampliado su fila esperada, en inglés, baja del puesto 2 al 8: pierde su `bm25'` frente a las otras filas en inglés. Los dos casos de `multi_ref` (`scarlet-lynx`, `cobalt-marten`) pierden una de sus filas esperadas del top 5 o del top 10 de la misma forma.
+  - Por la regla de decisión, la variante se descarta. No se corrieron la vista del agente ni las búsquedas reales.
 
 ## Verificación
