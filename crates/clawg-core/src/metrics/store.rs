@@ -168,6 +168,17 @@ impl MetricsDb {
         Self::open_read_only_within(path, JOURNAL_WAIT)
     }
 
+    /// What `read` reads, all of it from one state of the file. Each read
+    /// of the minutes and then the hours is two statements, and a `prune`
+    /// between them would fold the minutes already read into an hour read
+    /// after; inside one transaction the writer waits for the reader.
+    pub fn read_at_once<T>(&self, read: impl FnOnce(&Self) -> Result<T, MetricsError>) -> Result<T, MetricsError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let read = read(self)?;
+        tx.commit()?;
+        Ok(read)
+    }
+
     fn open_read_only_within(path: &Path, wait: Duration) -> Result<Self, MetricsError> {
         let deadline = Instant::now() + wait;
         loop {
@@ -835,6 +846,31 @@ mod tests {
         assert_eq!(runs[1].stopped_at_ms, Some(NOW + 5));
         assert_eq!(runs[1].utc_offset_s, -10_800);
         assert_eq!(runs[1].version, "0.49.0");
+    }
+
+    #[test]
+    fn a_read_at_once_sees_no_prune_between_its_minutes_and_its_hours() {
+        let dir = crate::test_dir::test_dir();
+        let path = dir.path().join(METRICS_FILE);
+        let mut writer = MetricsDb::open(&path, NOW).unwrap();
+        let run = writer.start_run(&run_info(NOW)).unwrap();
+        let old = NOW - MINUTES_KEPT_MS - DAY_MS;
+        writer.write_minute(run, old, &window(&[], 1.0)).unwrap();
+        writer.conn.busy_timeout(Duration::ZERO).unwrap();
+        let reader = MetricsDb::open_read_only(&path).unwrap();
+
+        let (first, pruned, second) = reader
+            .read_at_once(|db| {
+                let first = db.gauge_rows_since("process.rss_bytes", old - DAY_MS)?;
+                let pruned = writer.prune(NOW);
+                let second = db.gauge_rows_since("process.rss_bytes", old - DAY_MS)?;
+                Ok((first, pruned, second))
+            })
+            .unwrap();
+
+        assert!(pruned.is_err(), "the writer cannot commit while the read lasts");
+        assert_eq!((first.len(), second.len()), (1, 1));
+        assert_eq!(writer.prune(NOW).unwrap().folded_minutes, 1, "after it, the prune goes in");
     }
 
     /// Leaves beside `path` the journal of a transaction that already

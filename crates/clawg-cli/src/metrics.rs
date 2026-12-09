@@ -41,17 +41,23 @@ pub fn command(
 }
 
 /// The daily-use criteria of the `weeks` weeks before `now_ms`, as pretty
-/// JSON: read from `base_dir`'s `metrics.db` (the contexts of a start and
-/// their cuts, the saves that failed, the sessions without those of `clawg
-/// review`) and its hook record, with `doctor` as given.
+/// JSON: read from one state of `base_dir`'s `metrics.db` (the contexts of
+/// a start and their cuts, the saves that failed, the sessions without those
+/// of `clawg review`) and its hook record, with `doctor` as given.
 pub fn health(lang: Lang, base_dir: &Path, weeks: u32, doctor: &Doctor, now_ms: i64) -> Result<String, String> {
     let (db, failed) = open(lang, base_dir)?;
     let since_ms = now_ms.saturating_sub(i64::from(weeks) * health::WEEK_MS);
-    let contexts = db.gauge_rows_since("context.retrieval_state", since_ms).map_err(&failed)?;
-    let cuts = db.gauge_rows_since("context.cut", since_ms).map_err(&failed)?;
-    let ingest = db.gauge_rows_since("ingest.outcome", since_ms).map_err(&failed)?;
-    let events = db.events_since(since_ms).map_err(&failed)?;
-    let mut sessions = db.sessions_since(since_ms).map_err(&failed)?;
+    let (contexts, cuts, ingest, events, mut sessions) = db
+        .read_at_once(|db| {
+            Ok((
+                db.gauge_rows_since("context.retrieval_state", since_ms)?,
+                db.gauge_rows_since("context.cut", since_ms)?,
+                db.gauge_rows_since("ingest.outcome", since_ms)?,
+                db.events_since(since_ms)?,
+                db.sessions_since(since_ms)?,
+            ))
+        })
+        .map_err(&failed)?;
     sessions.retain(|row| row.agent_id != crate::review::DEFAULT_AGENT);
     let starts: Vec<Start> = crate::hook_log::read_runs(base_dir)
         .into_iter()
@@ -136,26 +142,33 @@ pub fn report(
     };
     let since_ms = since_for(by, now_ms.saturating_sub(i64::try_from(since.as_millis()).unwrap_or(i64::MAX)), now_ms);
 
-    let names = db.names().map_err(&failed)?;
-    if !names.iter().any(|n| n == metric) {
+    let read = db
+        .read_at_once(|db| {
+            let names = db.names()?;
+            if !names.iter().any(|n| n == metric) {
+                return Ok(Err(names));
+            }
+            let hists = db.hist_rows_since(metric, since_ms)?;
+            let rows = if hists.is_empty() {
+                let gauges = db.gauge_rows_since(metric, since_ms)?;
+                if gauges.is_empty() && is_histogram(db, metric)? {
+                    Rows::Histograms(hists)
+                } else {
+                    Rows::Gauges(gauges)
+                }
+            } else {
+                Rows::Histograms(hists)
+            };
+            Ok(Ok((rows, db.runs_since(since_ms)?)))
+        })
+        .map_err(&failed)?;
+    let (rows, runs) = read.map_err(|names| {
         let (path, names) = (path.display(), names.join(", "));
-        return Err(match lang {
+        match lang {
             Lang::En => format!("{path} has no metric named {metric:?}; it has {names}"),
             Lang::Es => format!("{path} no tiene ninguna métrica llamada {metric:?}; tiene {names}"),
-        });
-    }
-    let hists = db.hist_rows_since(metric, since_ms).map_err(&failed)?;
-    let rows = if hists.is_empty() {
-        let gauges = db.gauge_rows_since(metric, since_ms).map_err(&failed)?;
-        if gauges.is_empty() && is_histogram(&db, metric).map_err(&failed)? {
-            Rows::Histograms(hists)
-        } else {
-            Rows::Gauges(gauges)
         }
-    } else {
-        Rows::Histograms(hists)
-    };
-    let runs = db.runs_since(since_ms).map_err(&failed)?;
+    })?;
     let report = group(metric, rows, &runs, labels, by, since_ms);
     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
 }
