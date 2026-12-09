@@ -11,13 +11,14 @@ use crate::memory::domain::clock::TimestampMs;
 use crate::memory::retrieval::pieces::SaveLink;
 use crate::memory::domain::provenance::preference_mark;
 use crate::memory::domain::record::{StoredStatus, StoredType};
-use crate::memory::retrieval::score::{bm25_norm as normalize_bm25, score as compute_score, RawHit, ScoringConfig};
+use crate::memory::retrieval::score::{bm25_norm as normalize_bm25, in_other_language, score as compute_score, RawHit, ScoringConfig};
 use crate::memory::domain::sharing::{Reach, Reader};
 use crate::memory::domain::vector::to_unit;
 use crate::memory::retrieval::language;
 use crate::memory::store::fts_vocabulary::{document_frequencies, indexed_rows, rows_written_in};
 use crate::memory::{store::error::MemoryError, store::db::MemoryStore};
 use crate::metrics::{Recorder, Unit};
+use crate::preferences::Lang;
 
 /// Pool sizes for one search. `None` means "skip this arm entirely".
 ///
@@ -288,7 +289,7 @@ const SEARCH_SQL_MEMORY: &str = concat!(
     "
     SELECT m.id, m.content, m.memory_type, m.tier, m.status, knn.distance,
         m.created_at, m.last_accessed_at, m.importance, m.agent_id, m.topic_key, m.project_id,
-        m.source, m.created_by_type
+        m.source, m.created_by_type, m.lang
     FROM memory_vectors knn
     JOIN memory m ON m.id = knn.rowid
     WHERE knn.embedding MATCH ?1
@@ -478,6 +479,7 @@ async fn knn_one(
     now: TimestampMs,
     lexical_matches: &HashSet<i64>,
     bm25_norm: &HashMap<i64, f64>,
+    query_lang: Option<Lang>,
 ) -> Result<KnnOutcome, MemoryError> {
     let q = q_bytes.to_vec();
     let lexical_matches = lexical_matches.clone();
@@ -507,6 +509,7 @@ async fn knn_one(
                 k: usize,
                 passes: &mut usize,
                 lexical_matches: &HashSet<i64>,
+                query_lang: Option<Lang>,
             ) -> Result<Vec<RawHit>, rusqlite::Error> {
                 *passes += 1;
                 let mut stmt = c.prepare(SEARCH_SQL_MEMORY)?;
@@ -529,7 +532,7 @@ async fn knn_one(
                             importance: row.get(8)?,
                             lexical_match: lexical_matches.contains(&id),
                             bm25_norm: 0.0,
-                            other_language: false,
+                            other_language: in_other_language(query_lang, row.get::<_, Option<String>>(14)?.as_deref()),
                             agent_id: row.get(9)?,
                             topic_key: row.get(10)?,
                             project_id: row.get(11)?,
@@ -555,7 +558,7 @@ async fn knn_one(
 
             let mut passes = 0usize;
             let mut eligible = None;
-            let mut raw = run(c, &q, &agent, &proj, k, &mut passes, &lexical_matches)?;
+            let mut raw = run(c, &q, &agent, &proj, k, &mut passes, &lexical_matches, query_lang)?;
             let mut links = links_of(&raw);
             let widen = if raw.len() < k {
                 // Capped at k by the SQL's own LIMIT, so this is
@@ -573,7 +576,7 @@ async fn knn_one(
                 distinct_saves(raw.iter().map(|r| r.id), &links) < k
             };
             if widen {
-                raw = run(c, &q, &agent, &proj, retry_window(k), &mut passes, &lexical_matches)?;
+                raw = run(c, &q, &agent, &proj, retry_window(k), &mut passes, &lexical_matches, query_lang)?;
                 links = links_of(&raw);
             }
             let mut hits: Vec<RankedHit> = raw
@@ -1164,7 +1167,7 @@ const LEXICAL_SCORE_SQL_PREFIX: &str = concat!(
     SELECT m.id, m.content, m.memory_type, m.tier, m.status,
         vec_distance_l2(v.embedding, ?1) AS distance,
         m.created_at, m.last_accessed_at, m.importance, m.agent_id, m.topic_key, m.project_id,
-        m.source, m.created_by_type
+        m.source, m.created_by_type, m.lang
     FROM memory_vectors v
     JOIN memory m NOT INDEXED ON m.id = v.rowid
     WHERE m.status IN ('active', 'disputed')
@@ -1240,6 +1243,7 @@ async fn score_lexical_candidates(
     now: TimestampMs,
     lexical_matches: &HashSet<i64>,
     bm25_norm: &HashMap<i64, f64>,
+    query_lang: Option<Lang>,
 ) -> (Vec<RankedHit>, Duration) {
     // A round-trip skipped, not a correctness fix: `m.id IN ()` is always
     // false on its own, so this guard exists only to avoid paying for a DB
@@ -1283,7 +1287,7 @@ async fn score_lexical_candidates(
                 importance: row.get(8)?,
                 lexical_match: lexical_matches.contains(&id),
                 bm25_norm: bm25_norm.get(&id).copied().unwrap_or(0.0),
-                other_language: false,
+                other_language: in_other_language(query_lang, row.get::<_, Option<String>>(14)?.as_deref()),
                 agent_id: row.get(9)?,
                 topic_key: row.get(10)?,
                 project_id: row.get(11)?,
@@ -1394,10 +1398,13 @@ async fn search_all_memories_inner(
     };
     let (lexical, lexical_took) = lexical.unzip();
     let LexicalCandidates { ids: lex_ids, bm25_norm } = lexical.unwrap_or_default();
+    // Detected only when the score reads it, so a search with the gate off
+    // does no more work than before it existed.
+    let query_lang = if scoring.bm25_same_language { query_text.and_then(language::detect) } else { None };
     let mem = match scope.memory {
         Some(k) => {
             let outcome =
-                knn_one(store, &q_bytes, agents, projects, k, scoring, now, &lexical_matches, &bm25_norm).await?;
+                knn_one(store, &q_bytes, agents, projects, k, scoring, now, &lexical_matches, &bm25_norm, query_lang).await?;
             record_arm(metrics, "knn_memory", outcome.ran);
             outcome
         }
@@ -1429,7 +1436,7 @@ async fn search_all_memories_inner(
     let (lex_hits, scoring_ran) = if leftover.is_empty() {
         (Vec::new(), Duration::ZERO)
     } else {
-        score_lexical_candidates(store, &q_bytes, agents, projects, &leftover, scoring, now, &lexical_matches, &bm25_norm)
+        score_lexical_candidates(store, &q_bytes, agents, projects, &leftover, scoring, now, &lexical_matches, &bm25_norm, query_lang)
             .await
     };
     // The arm is its candidates and the scoring of those the dense arm missed.
@@ -1781,7 +1788,7 @@ mod tests {
         // coincidentally landed on 4". Calling the pool query directly, before
         // any merge or truncation, tests the scan set in isolation.
         assert_eq!(
-            knn_one(&store, &emb, &only("agent-test"), None, 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new()).await.unwrap().hits.len(),
+            knn_one(&store, &emb, &only("agent-test"), None, 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None).await.unwrap().hits.len(),
             4,
             "the tier-1 row must survive inside the query, before any merge or truncation"
         );
@@ -2150,7 +2157,7 @@ mod tests {
         // pre-truncation pool size directly proves k_final is what cuts the
         // result, not a starved pool.
         assert_eq!(
-            knn_one(&store, &emb, &only(agent), None, 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new()).await.unwrap().hits.len(),
+            knn_one(&store, &emb, &only(agent), None, 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None).await.unwrap().hits.len(),
             5,
             "all five must survive the query; k_final is what cuts the result, not the pool"
         );
@@ -2413,7 +2420,7 @@ mod tests {
             &store, agent, Some("P2"), "user_preference", "pref content", far,
         ).await;
 
-        let outcome = knn_one(&store, &near, &only(agent), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
+        let outcome = knn_one(&store, &near, &only(agent), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None)
             .await
             .unwrap();
 
@@ -2593,7 +2600,7 @@ mod tests {
         let emb = unit_basis_embedding();
         bulk_insert_memory_rows(&store, "agent-full", Some("P1"), 10, emb.clone()).await;
 
-        let outcome = knn_one(&store, &emb, &only("agent-full"), Some(bound("P1").as_str()), 5, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
+        let outcome = knn_one(&store, &emb, &only("agent-full"), Some(bound("P1").as_str()), 5, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None)
             .await
             .unwrap();
 
@@ -2615,7 +2622,7 @@ mod tests {
         let emb = unit_basis_embedding();
         bulk_insert_memory_rows(&store, "agent-small", Some("P1"), 8, emb.clone()).await;
 
-        let outcome = knn_one(&store, &emb, &only("agent-small"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
+        let outcome = knn_one(&store, &emb, &only("agent-small"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None)
             .await
             .unwrap();
 
@@ -2637,7 +2644,7 @@ mod tests {
         bulk_insert_memory_rows(&store, "agent-starved", Some("P2"), 100, near.clone()).await;
         let own = bulk_insert_memory_rows(&store, "agent-starved", Some("P1"), 5, far).await;
 
-        let outcome = knn_one(&store, &near, &only("agent-starved"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
+        let outcome = knn_one(&store, &near, &only("agent-starved"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None)
             .await
             .unwrap();
 
@@ -2671,7 +2678,7 @@ mod tests {
         bulk_insert_memory_rows(&store, "agent-trunc", Some("P2"), 10, near.clone()).await;
         bulk_insert_memory_rows(&store, "agent-trunc", Some("P1"), 50, far).await;
 
-        let outcome = knn_one(&store, &near, &only("agent-trunc"), Some(bound("P1").as_str()), 10, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
+        let outcome = knn_one(&store, &near, &only("agent-trunc"), Some(bound("P1").as_str()), 10, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None)
             .await
             .unwrap();
 
@@ -2707,7 +2714,7 @@ mod tests {
         bulk_insert_memory_rows(&store, "agent-telemetry", Some("P2"), 30, near.clone()).await;
         bulk_insert_memory_rows(&store, "agent-telemetry", Some("P1"), 40, far).await;
 
-        let mem = knn_one(&store, &near, &only("agent-telemetry"), Some(bound("P1").as_str()), k, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
+        let mem = knn_one(&store, &near, &only("agent-telemetry"), Some(bound("P1").as_str()), k, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None)
             .await
             .unwrap();
         assert_eq!(mem.passes, 2, "test setup: the window has to have been starved");
@@ -2801,7 +2808,7 @@ mod tests {
             soft_delete_keeping_vector(&store, *id).await;
         }
 
-        let outcome = knn_one(&store, &near, &only("agent-deleted"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
+        let outcome = knn_one(&store, &near, &only("agent-deleted"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None)
             .await
             .unwrap();
 
@@ -2841,7 +2848,7 @@ mod tests {
         let own = bulk_insert_memory_rows(&store, "agent-shared", Some("P1"), 3, near.clone()).await;
         bulk_insert_memory_rows(&store, "agent-shared", Some("P2"), 1000, far).await;
 
-        let outcome = knn_one(&store, &near, &only("agent-shared"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
+        let outcome = knn_one(&store, &near, &only("agent-shared"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None)
             .await
             .unwrap();
 
@@ -2919,7 +2926,7 @@ mod tests {
         ).await;
 
         let q_bytes = serialize_embedding(&unit_basis_vec());
-        let outcome = knn_one(&store, &q_bytes, &only(agent), Some(bound("P1").as_str()), 1, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
+        let outcome = knn_one(&store, &q_bytes, &only(agent), Some(bound("P1").as_str()), 1, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None)
             .await
             .unwrap();
 
@@ -2945,7 +2952,7 @@ mod tests {
         bulk_insert_memory_rows(&store, "agent-ceiling", Some("P2"), k, near.clone()).await;
         let own = bulk_insert_memory_rows(&store, "agent-ceiling", Some("P1"), 5, far).await;
 
-        let outcome = knn_one(&store, &near, &only("agent-ceiling"), Some(bound("P1").as_str()), k, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
+        let outcome = knn_one(&store, &near, &only("agent-ceiling"), Some(bound("P1").as_str()), k, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None)
             .await
             .expect("the widened window must stay bindable");
 
@@ -3257,6 +3264,7 @@ mod tests {
             &ScoringConfig::DEFAULT,
             TimestampMs::now(), &HashSet::new(),
             &HashMap::new(),
+            None,
         )
         .await.0;
         assert_eq!(
@@ -3473,12 +3481,12 @@ mod tests {
         let lexical_id = insert_memory_row(&store, agent, "lexical row", "chat_message", 3, 5.0, "active", emb.clone()).await;
 
         let now = TimestampMs::now();
-        let dense_hits = knn_one(&store, &emb, &only(agent), None, 30, &ScoringConfig::DEFAULT, now, &HashSet::new(), &HashMap::new())
+        let dense_hits = knn_one(&store, &emb, &only(agent), None, 30, &ScoringConfig::DEFAULT, now, &HashSet::new(), &HashMap::new(), None)
             .await
             .unwrap();
         let dense_score = dense_hits.hits.iter().find(|h| h.id == dense_id).unwrap().score;
 
-        let lexical_hits = score_lexical_candidates(&store, &emb, &only(agent), None, &[lexical_id], &ScoringConfig::DEFAULT, now, &HashSet::new(), &HashMap::new())
+        let lexical_hits = score_lexical_candidates(&store, &emb, &only(agent), None, &[lexical_id], &ScoringConfig::DEFAULT, now, &HashSet::new(), &HashMap::new(), None)
             .await.0;
         let lexical_score = lexical_hits.iter().find(|h| h.id == lexical_id).unwrap().score;
 
@@ -3502,7 +3510,7 @@ mod tests {
         }
         let requested = vec![ids[0], ids[2], ids[4]];
 
-        let hits = score_lexical_candidates(&store, &emb, &only(agent), None, &requested, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
+        let hits = score_lexical_candidates(&store, &emb, &only(agent), None, &requested, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None)
             .await.0;
 
         let mut returned: Vec<i64> = hits.iter().map(|h| h.id).collect();
@@ -3524,7 +3532,7 @@ mod tests {
         let id = insert_memory_row(&store, agent, "will be deleted", "chat_message", 3, 5.0, "active", emb.clone()).await;
         soft_delete_keeping_vector(&store, id).await;
 
-        let hits = score_lexical_candidates(&store, &emb, &only(agent), None, &[id], &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
+        let hits = score_lexical_candidates(&store, &emb, &only(agent), None, &[id], &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None)
             .await.0;
 
         assert!(hits.is_empty(), "a soft-deleted memory must never be scored, even if its id reaches this query directly");
@@ -3549,6 +3557,7 @@ mod tests {
         let hits = score_lexical_candidates(
             &store, &emb, &only("agent-intruder"), None, &[other], &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(),
             &HashMap::new(),
+            None,
         )
         .await.0;
 
@@ -3568,6 +3577,7 @@ mod tests {
         let hits = score_lexical_candidates(
             &store, &emb, &only(agent), None, &[superseded], &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(),
             &HashMap::new(),
+            None,
         )
         .await.0;
 
@@ -3592,6 +3602,7 @@ mod tests {
         let hits = score_lexical_candidates(
             &store, &emb, &only(agent), Some(bound("project-current").as_str()), &[pref], &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(),
             &HashMap::new(),
+            None,
         )
         .await.0;
 
@@ -3606,7 +3617,7 @@ mod tests {
     async fn score_lexical_candidates_returns_empty_for_an_empty_id_list() {
         let store = MemoryStore::new_for_test().await.unwrap();
         let emb = unit_basis_embedding();
-        let hits = score_lexical_candidates(&store, &emb, &only("agent-empty"), None, &[], &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
+        let hits = score_lexical_candidates(&store, &emb, &only("agent-empty"), None, &[], &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new(), None)
             .await.0;
         assert!(hits.is_empty());
     }
@@ -3757,6 +3768,7 @@ mod tests {
                         &ScoringConfig::DEFAULT,
                         TimestampMs::now(), &HashSet::new(),
                         &HashMap::new(),
+                        None,
                     )
                     .await.0;
                     best = best.min(t.elapsed());
@@ -3892,6 +3904,7 @@ mod tests {
             &ScoringConfig::DEFAULT,
             TimestampMs::now(), &HashSet::new(),
             &HashMap::new(),
+            None,
         )
         .await.0;
 
@@ -3958,6 +3971,7 @@ mod tests {
             &ScoringConfig::DEFAULT,
             TimestampMs::now(), &HashSet::new(),
             &HashMap::new(),
+            None,
         )
         .await.0;
 
@@ -5510,7 +5524,7 @@ mod tests {
         let scored = |cfg: ScoringConfig, bm25: HashMap<i64, f64>| {
             let (store, emb, agent) = (store.clone(), emb.clone(), only(agent));
             async move {
-                let outcome = knn_one(&store, &emb, &agent, None, 30, &cfg, now, &HashSet::new(), &bm25).await.unwrap();
+                let outcome = knn_one(&store, &emb, &agent, None, 30, &cfg, now, &HashSet::new(), &bm25, None).await.unwrap();
                 outcome.hits.iter().find(|h| h.id == id).unwrap().score
             }
         };
@@ -5686,12 +5700,44 @@ mod tests {
         let now = TimestampMs::now();
 
         let (plain, _) =
-            score_lexical_candidates(&store, &query, &only(agent), None, &[id], &cfg, now, &HashSet::new(), &HashMap::new()).await;
+            score_lexical_candidates(&store, &query, &only(agent), None, &[id], &cfg, now, &HashSet::new(), &HashMap::new(), None).await;
         let bm25 = HashMap::from([(id, 0.6)]);
-        let (with_bm25, _) = score_lexical_candidates(&store, &query, &only(agent), None, &[id], &cfg, now, &HashSet::new(), &bm25).await;
+        let (with_bm25, _) = score_lexical_candidates(&store, &query, &only(agent), None, &[id], &cfg, now, &HashSet::new(), &bm25, None).await;
 
         assert_eq!(with_bm25[0].distance.to_bits(), plain[0].distance.to_bits());
         assert!(with_bm25[0].score > plain[0].score, "{} vs {}", with_bm25[0].score, plain[0].score);
+    }
+
+    #[tokio::test]
+    async fn both_arms_mark_a_row_in_the_other_language() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-bm25-language";
+        let id = insert_memory_row(&store, agent, "an english row", "semantic_fact", 3, 5.0, "active", off_axis_embedding()).await;
+        store.conn.call(move |c| c.execute("UPDATE memory SET lang = 'en' WHERE id = ?1", [id])).await.unwrap();
+        let query = unit_basis_embedding();
+        let now = TimestampMs::now();
+        let bm25 = HashMap::from([(id, 1.0)]);
+        let gated = ScoringConfig { bm25_weight: 0.5, bm25_same_language: true, ..ScoringConfig::DEFAULT };
+        let no_term = with_bm25_weight(0.0);
+
+        let dense = |cfg: ScoringConfig, lang: Option<Lang>| {
+            let (store, bm25, query) = (store.clone(), bm25.clone(), query.clone());
+            async move {
+                knn_one(&store, &query, &only(agent), None, 2, &cfg, now, &HashSet::new(), &bm25, lang).await.unwrap().hits[0].score
+            }
+        };
+        let lexical = |cfg: ScoringConfig, lang: Option<Lang>| {
+            let (store, bm25, query) = (store.clone(), bm25.clone(), query.clone());
+            async move {
+                score_lexical_candidates(&store, &query, &only(agent), None, &[id], &cfg, now, &HashSet::new(), &bm25, lang).await.0[0]
+                    .score
+            }
+        };
+
+        assert_eq!(dense(gated, Some(Lang::Es)).await.to_bits(), dense(no_term, None).await.to_bits());
+        assert_eq!(lexical(gated, Some(Lang::Es)).await.to_bits(), lexical(no_term, None).await.to_bits());
+        assert_ne!(dense(gated, Some(Lang::En)).await.to_bits(), dense(no_term, None).await.to_bits());
+        assert_ne!(lexical(gated, Some(Lang::En)).await.to_bits(), lexical(no_term, None).await.to_bits());
     }
 
     #[tokio::test]
@@ -5703,10 +5749,10 @@ mod tests {
         let now = TimestampMs::now();
         let bm25 = HashMap::from([(worded, 1.0)]);
 
-        let without = knn_one(&store, &unit_basis_embedding(), &only(agent), None, 2, &ScoringConfig::DEFAULT, now, &HashSet::new(), &bm25)
+        let without = knn_one(&store, &unit_basis_embedding(), &only(agent), None, 2, &ScoringConfig::DEFAULT, now, &HashSet::new(), &bm25, None)
             .await
             .unwrap();
-        let with = knn_one(&store, &unit_basis_embedding(), &only(agent), None, 2, &with_bm25_weight(0.9), now, &HashSet::new(), &bm25)
+        let with = knn_one(&store, &unit_basis_embedding(), &only(agent), None, 2, &with_bm25_weight(0.9), now, &HashSet::new(), &bm25, None)
             .await
             .unwrap();
 
@@ -5740,5 +5786,31 @@ mod tests {
                 assert!((a.score - (1.0 - w) * b.score).abs() < 1e-12, "{} vs (1-w)·{}", a.score, b.score);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_search_reads_the_query_language_only_with_the_gate_on() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-bm25-query-language";
+        let id = insert_memory_row(&store, agent, "the parser decision", "semantic_fact", 3, 5.0, "active", unit_basis_embedding()).await;
+        store.conn.call(move |c| c.execute("UPDATE memory SET lang = 'en' WHERE id = ?1", [id])).await.unwrap();
+        let search = |text: &'static str, cfg: ScoringConfig| {
+            let store = store.clone();
+            async move {
+                search_all_memories_inner(&store, &unit_basis_vec(), Some(text), agent, SearchScope::all_default(), 10, &cfg)
+                    .await
+                    .unwrap()
+                    .0[0]
+                    .score
+            }
+        };
+        let spanish = "¿qué se decidió sobre el parser y por qué se eligió así?";
+        let english = "what was decided about the parser and why was it chosen?";
+        let gated = |on: bool| ScoringConfig { bm25_weight: 0.5, bm25_same_language: on, ..ScoringConfig::DEFAULT };
+        let no_term = with_bm25_weight(0.0);
+
+        assert_eq!(search(spanish, gated(true)).await.to_bits(), search(spanish, no_term).await.to_bits());
+        assert_ne!(search(spanish, gated(false)).await.to_bits(), search(spanish, no_term).await.to_bits());
+        assert_ne!(search(english, gated(true)).await.to_bits(), search(english, no_term).await.to_bits());
     }
 }

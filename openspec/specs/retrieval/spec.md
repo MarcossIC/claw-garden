@@ -248,7 +248,7 @@ Para un hit marcado como match de identificador (`RawHit.lexical_match`), `score
 
 ## El término BM25 sólo dentro del idioma de la consulta
 
-Con `ScoringConfig.bm25_same_language` encendido, `score()` MUST tomar `cos'` sin el término BM25 para un hit escrito en el otro idioma que la consulta, y MUST puntuar los demás como dice la sección anterior. Un hit está en el otro idioma cuando `language::detect` da un idioma para la consulta, el `memory.lang` de la fila es `en` o `es` y son distintos (`in_other_language`, `score.rs`). Una consulta sin idioma, o una fila en `und` o NULL, nunca está en el otro idioma. Una fila del otro idioma casi nunca comparte palabras con la consulta: con el término perdería su parte `w` de la relevancia frente a las del idioma de la consulta. El valor por defecto es apagado hasta medirlo ([bm25-same-language](../../changes/bm25-same-language/plan.md)).
+Con `ScoringConfig.bm25_same_language` encendido, `score()` MUST tomar `cos'` sin el término BM25 para un hit escrito en el otro idioma que la consulta, y MUST puntuar los demás como dice la sección anterior. La búsqueda detecta el idioma de la consulta una vez, sólo con el campo encendido, y los dos brazos, el denso y el de candidatos léxicos, leen el `memory.lang` de cada fila. Un hit está en el otro idioma cuando `language::detect` da un idioma para la consulta, el `memory.lang` de la fila es `en` o `es` y son distintos (`in_other_language`, `score.rs`). Una consulta sin idioma, o una fila en `und` o NULL, nunca está en el otro idioma. Una fila del otro idioma casi nunca comparte palabras con la consulta: con el término perdería su parte `w` de la relevancia frente a las del idioma de la consulta. El valor por defecto es apagado hasta medirlo ([bm25-same-language](../../changes/bm25-same-language/plan.md)).
 
 #### Escenario: una fila en el otro idioma
 - GIVEN el campo encendido, una consulta en español y una fila en inglés con `cos' > 0`
@@ -262,7 +262,7 @@ Con `ScoringConfig.bm25_same_language` encendido, `score()` MUST tomar `cos'` si
 - GIVEN el campo apagado
 - THEN el score de cualquier hit es bit a bit el de la sección anterior, en cualquier idioma
 
-**Tests:** `a_row_is_in_the_other_language_only_when_both_are_known_and_differ`, `a_row_in_the_other_language_gets_no_bm25_term`, `a_row_in_the_query_language_keeps_the_bm25_term`, `an_unknown_language_keeps_the_bm25_term`, `the_language_gate_off_scores_as_today` y `a_row_below_the_floor_stays_at_zero_in_any_language` en `score.rs`; el literal, en `scoring_config_default_pins_the_shipped_ranking_literals`.
+**Tests:** `a_row_is_in_the_other_language_only_when_both_are_known_and_differ`, `a_row_in_the_other_language_gets_no_bm25_term`, `a_row_in_the_query_language_keeps_the_bm25_term`, `an_unknown_language_keeps_the_bm25_term`, `the_language_gate_off_scores_as_today` y `a_row_below_the_floor_stays_at_zero_in_any_language` en `score.rs`; `both_arms_mark_a_row_in_the_other_language` y `a_search_reads_the_query_language_only_with_the_gate_on` en `search.rs`; el literal, en `scoring_config_default_pins_the_shipped_ranking_literals`.
 
 ## El canal léxico de memorias deja fuera los términos comunes
 
