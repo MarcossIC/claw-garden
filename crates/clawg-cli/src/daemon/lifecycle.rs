@@ -22,7 +22,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use clawg_core::paths::{daemon_state_file, socket_file, token_file};
+use clawg_core::paths::{daemon_state_file, otlp_secret_file, socket_file, token_file};
 use serde::{Deserialize, Serialize};
 
 /// Number of random bytes behind the bearer token; rendered as twice as many
@@ -156,6 +156,14 @@ pub fn write_token(base_dir: &Path, token: &str) -> Result<(), LifecycleError> {
 /// byte-for-byte correct in a terminal.
 pub fn read_token(base_dir: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(token_file(base_dir)).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Reads `<base_dir>/otlp-token`, trimmed like [`read_token`]. `None` when
+/// missing or empty: then no telemetry is taken.
+pub fn read_otlp_secret(base_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(otlp_secret_file(base_dir)).ok()?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }

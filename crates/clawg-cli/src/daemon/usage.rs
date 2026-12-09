@@ -16,8 +16,8 @@ use clawg_core::memory::db::MemoryStore;
 use clawg_core::usage::claude_code::{self, Read, Source};
 use clawg_core::usage::projects::project_of_folder;
 use clawg_core::usage::store::{
-    Batch, CallRow, ResponseRequest, ResponseRow, SourceKey, UnreadRow, UsageDb,
-    UsageError, USAGE_FILE,
+    ApiRequestRow, Batch, CallRow, ResponseRequest, ResponseRow, SourceKey,
+    UnreadRow, UsageDb, UsageError, USAGE_FILE,
 };
 use clawg_core::usage::{plain_id, CLAUDE_CODE};
 use tokio::sync::Notify;
@@ -476,6 +476,19 @@ impl UsageLink {
             row.machine_id = db.machine_id().to_string();
             db.write(&Batch { responses: vec![row], ..Batch::default() })
         });
+    }
+
+    /// Keeps the requests a client's telemetry reported, answered once
+    /// they are written; nothing when the record is off.
+    pub async fn record_api_requests(&self, mut rows: Vec<ApiRequestRow>) {
+        self.write_awaited("a client's requests", move |db| {
+            let machine_id = db.machine_id().to_string();
+            for row in &mut rows {
+                row.machine_id.clone_from(&machine_id);
+            }
+            db.write_api_requests(&rows).map(drop)
+        })
+        .await;
     }
 
     /// Asks for a pass now.

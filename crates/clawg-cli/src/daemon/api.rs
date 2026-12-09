@@ -19,6 +19,7 @@
 mod disputes;
 mod docs;
 mod memories;
+mod otlp;
 mod outbox;
 mod portability;
 mod projects;
@@ -312,6 +313,7 @@ pub fn router(app: Arc<AppCtx>) -> Router {
     let meter = Arc::new(HttpMeter::new(app.runtime.metrics.clone()));
     Router::new()
         .route("/health", get(health))
+        .route("/otlp/v1/logs", post(otlp::receive_logs).layer(axum::extract::DefaultBodyLimit::max(otlp::BODY_LIMIT)))
         .nest("/v1", v1)
         .with_state(app)
         .layer(axum::middleware::from_fn_with_state(
