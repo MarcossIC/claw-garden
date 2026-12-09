@@ -62,10 +62,6 @@ pub struct Cli {
     /// `sweep_imp`. The one sweep `--lexical-only` takes: it changes the
     /// channel that arm measures.
     pub sweep_common_ratio: Vec<f64>,
-    /// Each repetition of `--sweep-bm25-same-language <off|on>`: whether the
-    /// bm25 term goes only to rows in the query's language. Empty by default,
-    /// same reasoning as `sweep_imp`.
-    pub sweep_bm25_same_language: Vec<bool>,
     /// `--fts-tokenizer <name>` — swaps `memory_fts`'s tokenizer for this run
     /// only, via `EvalStore::recreate_fts_with_tokenizer`. `None` by default,
     /// same shape as `--tag`: a single optional value, not a sweep axis of
@@ -149,19 +145,17 @@ pub enum CliError {
     InvalidSweepBm25Weight(String),
     #[error("invalid --sweep-common-ratio value '{0}', expected a number above 0 and at most 1")]
     InvalidSweepCommonRatio(String),
-    #[error("invalid --sweep-bm25-same-language value '{0}', expected 'off' or 'on'")]
-    InvalidSweepBm25SameLanguage(String),
-    #[error("--follow-up is mutually exclusive with the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --sweep-bm25-same-language, --fts-tokenizer)")]
+    #[error("--follow-up is mutually exclusive with the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --fts-tokenizer)")]
     FollowUpWithSweep,
-    #[error("--agent-view is mutually exclusive with --follow-up and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --sweep-bm25-same-language, --fts-tokenizer)")]
+    #[error("--agent-view is mutually exclusive with --follow-up and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --fts-tokenizer)")]
     AgentViewWithOtherMode,
-    #[error("--docs is mutually exclusive with --audit, --follow-up, --agent-view and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --sweep-bm25-same-language, --fts-tokenizer)")]
+    #[error("--docs is mutually exclusive with --audit, --follow-up, --agent-view and the sweep flags (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-common-ratio, --fts-tokenizer)")]
     DocsWithOtherMode,
     #[error("--root is only meaningful with --docs")]
     RootWithoutDocs,
     #[error("--no-cache is only meaningful with --docs")]
     NoCacheWithoutDocs,
-    #[error("--lexical-only is mutually exclusive with --agent-view, --follow-up, --docs and the sweep flags but --sweep-common-ratio (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --sweep-bm25-same-language, --fts-tokenizer)")]
+    #[error("--lexical-only is mutually exclusive with --agent-view, --follow-up, --docs and the sweep flags but --sweep-common-ratio (--sweep-imp, --sweep-cos-floor, --sweep-lexical, --sweep-bm25-weight, --fts-tokenizer)")]
     LexicalOnlyWithOtherMode,
     #[error("--fail-on-regression is only meaningful with --diff")]
     FailOnRegressionWithoutDiff,
@@ -210,10 +204,6 @@ OPTIONS:
                          and at most 1, past which a query term no longer proposes
                          lexical candidates; 1 keeps every term. Zero repetitions
                          leaves the share at its default. Also taken by --lexical-only.
-    --sweep-bm25-same-language <off|on>
-                         Repeatable. 'on' gives the bm25 term only to rows in the
-                         query's language, 'off' to every row. Zero repetitions leaves
-                         it at its default.
     --fts-tokenizer <name>
                          Swaps memory_fts's tokenizer for this run only (allowed:
                          'unicode61 remove_diacritics 2', 'trigram'). Absent by default,
@@ -382,7 +372,6 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
     let mut sweep_lexical: Vec<usize> = Vec::new();
     let mut sweep_bm25_weight: Vec<f64> = Vec::new();
     let mut sweep_common_ratio: Vec<f64> = Vec::new();
-    let mut sweep_bm25_same_language: Vec<bool> = Vec::new();
     let mut fts_tokenizer: Option<String> = None;
     let mut follow_up = false;
     let mut agent_view = false;
@@ -504,17 +493,6 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
                     .ok_or_else(|| CliError::InvalidSweepCommonRatio(value.clone()))?;
                 sweep_common_ratio.push(ratio);
             }
-            "--sweep-bm25-same-language" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| CliError::MissingValue("--sweep-bm25-same-language".to_string()))?;
-                let on = match value.as_str() {
-                    "off" => false,
-                    "on" => true,
-                    _ => return Err(CliError::InvalidSweepBm25SameLanguage(value)),
-                };
-                sweep_bm25_same_language.push(on);
-            }
             "--fts-tokenizer" => {
                 let value = args
                     .next()
@@ -552,7 +530,6 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
             || !sweep_lexical.is_empty()
             || !sweep_bm25_weight.is_empty()
             || !sweep_common_ratio.is_empty()
-            || !sweep_bm25_same_language.is_empty()
             || fts_tokenizer.is_some())
     {
         return Err(CliError::FollowUpWithSweep);
@@ -565,7 +542,6 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
             || !sweep_lexical.is_empty()
             || !sweep_bm25_weight.is_empty()
             || !sweep_common_ratio.is_empty()
-            || !sweep_bm25_same_language.is_empty()
             || fts_tokenizer.is_some())
     {
         return Err(CliError::AgentViewWithOtherMode);
@@ -580,7 +556,6 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
             || !sweep_lexical.is_empty()
             || !sweep_bm25_weight.is_empty()
             || !sweep_common_ratio.is_empty()
-            || !sweep_bm25_same_language.is_empty()
             || fts_tokenizer.is_some())
     {
         return Err(CliError::DocsWithOtherMode);
@@ -593,7 +568,6 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
             || !sweep_cos_floor.is_empty()
             || !sweep_lexical.is_empty()
             || !sweep_bm25_weight.is_empty()
-            || !sweep_bm25_same_language.is_empty()
             || fts_tokenizer.is_some())
     {
         return Err(CliError::LexicalOnlyWithOtherMode);
@@ -622,7 +596,6 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<ParseOutcome, Cl
         sweep_lexical,
         sweep_bm25_weight,
         sweep_common_ratio,
-        sweep_bm25_same_language,
         fts_tokenizer,
         follow_up,
         agent_view,
@@ -932,26 +905,6 @@ mod tests {
             ("--docs", CliError::DocsWithOtherMode),
         ] {
             let err = parse(argv(&["--fake", mode, "--sweep-common-ratio", "0.1"])).expect_err("must conflict");
-            assert_eq!(err, expected, "{mode}");
-        }
-    }
-
-    #[test]
-    fn the_same_language_sweep_parses() {
-        assert!(run_cli(&["--fake"]).sweep_bm25_same_language.is_empty());
-        let cli = run_cli(&["--fake", "--sweep-bm25-same-language", "off", "--sweep-bm25-same-language", "on"]);
-        assert_eq!(cli.sweep_bm25_same_language, vec![false, true]);
-        for value in ["yes", "1", ""] {
-            let err = parse(argv(&["--fake", "--sweep-bm25-same-language", value])).expect_err("must error");
-            assert_eq!(err, CliError::InvalidSweepBm25SameLanguage(value.to_string()));
-        }
-        for (mode, expected) in [
-            ("--follow-up", CliError::FollowUpWithSweep),
-            ("--agent-view", CliError::AgentViewWithOtherMode),
-            ("--docs", CliError::DocsWithOtherMode),
-            ("--lexical-only", CliError::LexicalOnlyWithOtherMode),
-        ] {
-            let err = parse(argv(&["--fake", mode, "--sweep-bm25-same-language", "on"])).expect_err("must conflict");
             assert_eq!(err, expected, "{mode}");
         }
     }
