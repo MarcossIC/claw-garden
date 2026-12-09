@@ -25,6 +25,10 @@ pub(crate) struct RawHit {
     /// The row holds every identifier the query names, and that identifier
     /// is rare enough to single it out (`search::identifier_matches`).
     pub lexical_match: bool,
+    /// The row's bm25 among this query's lexical candidates, normalized to
+    /// `[0, 1]` against the corpus anchor; 0 for a row the lexical channel
+    /// did not bring.
+    pub bm25_norm: f64,
     /// Who saved the row: the reader, or an agent it was granted.
     pub agent_id: Option<String>,
     /// The key a save revises the row under, if it has one.
@@ -107,6 +111,15 @@ pub(crate) struct ScoringConfig {
     /// embedder reads `resolveLedger4182` and `resolveLedger4812` as nearly
     /// the same text; this is the term that tells them apart.
     pub lexical_bonus: f64,
+    /// The share of relevance the normalized bm25 takes from the re-scaled
+    /// cosine: `(1 - w)·cos' + w·bm25'`. A convex sum keeps relevance in
+    /// `[0, 1]`, the scale the relative cut and the floor were calibrated on.
+    pub bm25_weight: f64,
+    /// The share of indexed rows past which a query term no longer proposes
+    /// lexical candidates (see `lexical_match_expression`); 1 keeps every
+    /// term. It decides which rows the lexical channel brings, and so which
+    /// rows earn a bm25.
+    pub common_term_ratio: f64,
 }
 
 impl ScoringConfig {
@@ -179,6 +192,12 @@ impl ScoringConfig {
         // exact identifier always ranks above a row that only reads alike,
         // while decay and importance keep multiplying both.
         lexical_bonus: 1.0,
+        // Both measured together, on synthetic golden sets and on real agent
+        // searches graded blind: the bm25 term lifts rows that share the
+        // query's rarer words, and leaving the common words out of the
+        // lexical channel keeps it from lifting rows that only share grammar.
+        bm25_weight: 0.1,
+        common_term_ratio: 0.1,
     };
 }
 
@@ -208,6 +227,19 @@ pub(crate) fn cosine_from_l2_unit(distance: f64) -> f64 {
 /// product this feeds; re-scaling spreads that band across `[0,1]`.
 fn rescale_cosine(cosine: f64, floor: f64) -> f64 {
     ((cosine - floor) / (1.0 - floor)).clamp(0.0, 1.0)
+}
+
+/// A row's bm25 magnitude in `[0, 1]`, against the best candidate of its
+/// query and the corpus anchor (the score of a typical term). Dividing by
+/// the best alone would rank a weak best match like a strong one; adding the
+/// anchor puts a best match that is only typical at 0.5, and the `6·anchor`
+/// ceiling keeps a query of many rare terms from flattening the rest.
+pub(crate) fn bm25_norm(magnitude: f64, best: f64, anchor: f64) -> f64 {
+    let max_score = (best + anchor).min(6.0 * anchor);
+    if max_score <= 0.0 {
+        return 0.0;
+    }
+    (magnitude / max_score).clamp(0.0, 1.0)
 }
 
 /// Resolves the decay rate of a row by its `memory_type`.
@@ -254,6 +286,12 @@ pub(crate) fn score(cfg: &ScoringConfig, hit: &RawHit, now: TimestampMs) -> f64 
         Some(floor) => rescale_cosine(cosine, floor),
         None => cosine,
     };
+    // With a zero weight `1.0·cos' + 0.0·bm25'` is exact in IEEE 754, so the
+    // score stays bit-equal to the one before the term existed. The term only
+    // reorders rows the embedding already finds related: a row under the
+    // floor keeps its zero, or words it shares with the query, a `the` in a
+    // small store, would show it where nothing relevant was found.
+    let cosine = if cosine > 0.0 { (1.0 - cfg.bm25_weight) * cosine + cfg.bm25_weight * hit.bm25_norm } else { cosine };
     // Added after the re-scale so a match below the floor still scores. A
     // row without a match runs no arithmetic and keeps its exact score.
     let relevance = if hit.lexical_match { cosine + cfg.lexical_bonus } else { cosine };
@@ -311,6 +349,7 @@ mod tests {
             last_accessed_at,
             importance,
             lexical_match: false,
+            bm25_norm: 0.0,
             topic_key: None,
             agent_id: None,
             project_id: None,
@@ -325,14 +364,12 @@ mod tests {
     /// factor, the same isolation a standalone `importance_factor()` UDF
     /// used to give for free.
     fn neutral_hit_at_importance(importance: f64, status: &str) -> RawHit {
-        make_raw_hit(
-            "chat_message",
-            1,
-            status,
-            0.0,
-            TimestampMs::from_unix_millis(0),
-            importance,
-        )
+        RawHit {
+            // A perfect lexical match as well, so the bm25 share of
+            // relevance is 1 like the cosine's, whatever its weight.
+            bm25_norm: 1.0,
+            ..make_raw_hit("chat_message", 1, status, 0.0, TimestampMs::from_unix_millis(0), importance)
+        }
     }
 
     fn epoch() -> TimestampMs {
@@ -396,6 +433,14 @@ mod tests {
         assert_eq!(
             ScoringConfig::DEFAULT.lexical_bonus, 1.0,
             "ScoringConfig::DEFAULT.lexical_bonus changed from its shipped value: {REEVAL_NOTE}"
+        );
+        assert_eq!(
+            ScoringConfig::DEFAULT.bm25_weight, 0.1,
+            "ScoringConfig::DEFAULT.bm25_weight changed from its shipped value: {REEVAL_NOTE}"
+        );
+        assert_eq!(
+            ScoringConfig::DEFAULT.common_term_ratio, 0.1,
+            "ScoringConfig::DEFAULT.common_term_ratio changed from its shipped value: {REEVAL_NOTE}"
         );
     }
 
@@ -484,6 +529,8 @@ mod tests {
             Some(floor) => rescale_cosine(cosine_raw, floor),
             None => cosine_raw,
         };
+        let cosine =
+            if cosine > 0.0 { (1.0 - cfg.bm25_weight) * cosine + cfg.bm25_weight * raw.bm25_norm } else { cosine };
         let tier_floor = cfg.tier_floors.tier2; // raw.tier == 2
         let lambda = lambda_for(&cfg, &raw.memory_type);
         let age_days = age_secs_from(now, raw.last_accessed_at) as f64 / 86_400.0;
@@ -813,5 +860,103 @@ mod tests {
         matched.lexical_match = true;
         let cfg = ScoringConfig::DEFAULT;
         assert!(score(&cfg, &matched, now) > score(&cfg, &closer, now));
+    }
+
+    // ── bm25 term ──
+
+    fn with_bm25_weight(w: f64) -> ScoringConfig {
+        ScoringConfig { bm25_weight: w, ..ScoringConfig::DEFAULT }
+    }
+
+    #[test]
+    fn the_bm25_term_raises_the_score() {
+        let now = epoch();
+        let mut matched = make_raw_hit("semantic_fact", 1, "active", 0.3, now, 5.0);
+        matched.bm25_norm = 0.8;
+        let unmatched = make_raw_hit("semantic_fact", 1, "active", 0.3, now, 5.0);
+        let cfg = with_bm25_weight(0.3);
+        assert!(score(&cfg, &matched, now) > score(&cfg, &unmatched, now));
+    }
+
+    #[test]
+    fn a_row_below_the_cosine_floor_gets_no_bm25_term() {
+        let now = epoch();
+        // Distance 1.0 is a cosine of 0.5, under the 0.79 floor: cos' = 0.
+        let mut below = make_raw_hit("semantic_fact", 1, "active", 1.0, now, 5.0);
+        below.bm25_norm = 1.0;
+        assert_eq!(score(&with_bm25_weight(0.5), &below, now), 0.0);
+    }
+
+    #[test]
+    fn a_match_below_the_cosine_floor_keeps_only_its_bonus() {
+        let now = epoch();
+        let mut below = make_raw_hit("semantic_fact", 1, "active", 1.0, now, 5.0);
+        below.bm25_norm = 1.0;
+        below.lexical_match = true;
+        let without_bm25 = RawHit { bm25_norm: 0.0, ..below.clone() };
+        let cfg = with_bm25_weight(0.5);
+        assert!(score(&cfg, &below, now) > 0.0);
+        assert_eq!(score(&cfg, &below, now), score(&cfg, &without_bm25, now));
+    }
+
+    #[test]
+    fn a_zero_bm25_weight_scores_exactly_as_before() {
+        let now = TimestampMs::from_unix_millis(1_700_000_000_000);
+        let at = TimestampMs::from_unix_millis(now.as_millis_i64() - 86_400_000);
+        let cfg = with_bm25_weight(0.0);
+        for distance in [0.0, 0.3, 0.6, 1.0] {
+            for exact in [false, true] {
+                let mut plain = make_raw_hit("semantic_fact", 2, "active", distance, at, 5.0);
+                plain.lexical_match = exact;
+                let reference = score(&cfg, &plain, now);
+                for norm in [0.25, 0.5, 1.0] {
+                    let mut hit = plain.clone();
+                    hit.bm25_norm = norm;
+                    assert_eq!(
+                        score(&cfg, &hit, now).to_bits(),
+                        reference.to_bits(),
+                        "distance={distance} exact={exact} norm={norm}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bm25_norm_is_half_when_the_best_match_is_typical() {
+        for anchor in [0.5, 3.9, 9.5] {
+            let v = bm25_norm(anchor, anchor, anchor);
+            assert!((v - 0.5).abs() < 1e-12, "anchor={anchor}: {v}");
+        }
+    }
+
+    #[test]
+    fn bm25_norm_is_capped_at_one() {
+        let anchor = 3.9;
+        assert_eq!(bm25_norm(7.0 * anchor, 7.0 * anchor, anchor), 1.0);
+        assert!(bm25_norm(5.0 * anchor, 7.0 * anchor, anchor) < 1.0);
+    }
+
+    #[test]
+    fn bm25_norm_is_zero_without_an_anchor() {
+        assert_eq!(bm25_norm(4.0, 4.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn relevance_without_an_identifier_stays_within_one() {
+        // Importance at its clamp ceiling, tier 1 and zero age make every
+        // factor but relevance exactly 1.0, so the score is the relevance.
+        let now = epoch();
+        for step in 0..=10 {
+            let cfg = with_bm25_weight(step as f64 / 10.0);
+            for distance in [0.0, 0.3, 1.0] {
+                for norm_step in 0..=10 {
+                    let mut hit = make_raw_hit("semantic_fact", 1, "active", distance, now, 10.0);
+                    hit.bm25_norm = norm_step as f64 / 10.0;
+                    let s = score(&cfg, &hit, now);
+                    assert!(s <= 1.0 + 1e-12, "w={} distance={distance} norm={}: {s}", cfg.bm25_weight, hit.bm25_norm);
+                }
+            }
+        }
     }
 }

@@ -400,6 +400,27 @@ Sin `metrics.db` MUST salir con 1 diciendo que el daemon lo escribe salvo con `C
 
 **Tests:** `a_review_runs_the_cursor_cli_and_records_its_session`, `a_review_whose_cursor_fails_ends_its_session_as_error`, `a_resumed_review_starts_as_resume` en `crates/clawg-cli/tests/binary.rs`.
 
+## SU14. El uso diario por semana
+
+El cálculo MUST ser una función pura, `report` de `crates/clawg-core/src/metrics/health.rs`: recibe lo leído (`Inputs`), cuántas semanas y la hora, y devuelve un `HealthReport` serializable. No lee archivos, así que cualquier lector de las mismas fuentes la usa igual. Una semana `k` es `[now − 7·(k+1) días, now − 7·k días)`, la más reciente primero, y un dato cae en la semana de su hora de inicio (el minuto o la hora del gauge, el `at_ms` del evento o del arranque, el `started_at_ms` de la fila). Cada semana trae:
+
+- `whole_summary`: de los contextos de arranque (`context.retrieval_state` con `state=recent`, R14), los que no recortaron el bloque de la sesión anterior (`context.cut` con `block=last_session` y `state=recent`). Cumple con 95 % o más. Un recorte con otro `state`, o sin él, no cuenta.
+- `failed_saves`: los `ingest.outcome` con `outcome=failed` (R15) y los eventos `outbox_failed` (R18). Cumple con 0 y 0.
+- `summaries`: de las sesiones que guardaron algo, cada una contada una vez aunque tenga varias filas, las que guardaron un `session_summary` en alguna de ellas. Cumple con más del 50 %.
+- `starts`, cuántos `session-start` registró el hook, y `starts_without_context`, los que no recibieron contexto por clawg (`no_daemon`, `daemon_error`, `timed_out`, `project_refused`), del más viejo al más nuevo, cada uno con su hora, su motivo y su carpeta. Los arranques no entran en `whole_summary`.
+- `verdict`: `not_met` si un criterio que tiene algo que juzgar no se cumple, aunque otro no tenga datos; si no, `no_data` sin contextos de arranque o sin sesiones que guardaron; y si no, `met`.
+
+El reporte trae `doctor` tal como se le da: `{ "errors": N }` o `{ "unknown": motivo }`. Trae también `hook_record_from_ms`, el arranque más viejo que guarda el registro del hook (que rota a los 64 KiB), y un `verdict` de todo junto: `not_met` si alguna semana no cumple o `doctor` tiene errores; si no, `no_data` si alguna semana no tiene datos o `doctor` es `unknown`; y `met` si no pasa nada de eso.
+
+`clawg metrics health [--weeks N] [--profile P]` (`health`, `crates/clawg-cli/src/metrics.rs`) MUST leer `metrics.db` en sólo lectura y sin daemon, sin las sesiones de `clawg review` (como SU11), y los `session-start` de `hook-runs.jsonl` y de su archivo rotado. MUST correr `clawg doctor` con el mismo perfil, ningún otro reporte de `metrics` lo corre, e imprimir el reporte en JSON. `--weeks` va de 1 a 57 (lo que guardan las horas, R4), con 2 por defecto. Sin `metrics.db` MUST salir con 1 con el mismo mensaje que SU11.
+
+#### Escenario: 19 de 20 arranques con el resumen entero
+- GIVEN una semana con 20 contextos de arranque, 1 recorte de `last_session` en un arranque, ningún guardado fallido y una sesión que guardó su resumen
+- WHEN se calcula el reporte de una semana con `doctor` en 0 errores
+- THEN `whole_summary` es 19 de 20 (95 %) y cumple, la semana es `met` y el reporte también
+
+**Tests:** `nineteen_of_twenty_whole_meets`, `eighteen_of_twenty_whole_does_not_meet`, `a_cut_of_a_query_is_not_a_cut_of_a_start`, `half_of_the_saving_sessions_does_not_meet`, `only_saving_sessions_count_once_each`, `a_failed_save_fails_the_week`, `an_outbox_failure_fails_the_week`, `two_good_weeks_are_met`, `one_bad_week_is_not_met`, `a_week_without_starts_has_no_data`, `a_cut_fails_a_week_without_saves`, `a_failed_save_fails_a_week_without_saves`, `too_few_summaries_fail_a_week_without_starts`, `a_week_without_saves_and_nothing_failed_has_no_data`, `a_doctor_error_is_not_met`, `doctor_unknown_is_not_met`, `starts_without_context_are_listed_with_their_reason`, `the_edge_belongs_to_the_newer_week` y `the_report_says_where_the_hook_record_starts` en `health.rs`; `health_reads_the_data_dir`, `health_without_metrics_db_says_so` y `the_health_action_asks_doctor_once` en `crates/clawg-cli/src/metrics.rs`; `metrics_health_parses_weeks` en `cli.rs`; `metrics_health_prints_the_weeks` en `crates/clawg-cli/tests/binary.rs`.
+
 ## Invariantes
 
 - Nada de esto sale de la máquina.

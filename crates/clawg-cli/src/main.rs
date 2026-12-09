@@ -45,6 +45,7 @@ use clawg_cli::update;
 use clawg_cli::usage;
 use clawg_cli::user_path;
 use clawg_core::memory::embedder::keep_one_malloc_arena;
+use clawg_core::metrics::health::Doctor;
 use clawg_core::paths::data_dir;
 use clawg_core::usage::store::UsageError;
 
@@ -294,8 +295,13 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
         }
 
         Command::Metrics { action } => {
-            let base_dir = data_dir(action.profile().resolve()?)?;
-            println!("{}", metrics::command(language(&base_dir), &base_dir, &action, now_ms() as i64)?);
+            let profile = action.profile().resolve()?;
+            let base_dir = data_dir(profile)?;
+            let doctor = || match doctor::run(profile) {
+                Ok(report) => Doctor::Errors(report.summary.error as u64),
+                Err(e) => Doctor::Unknown(e.to_string()),
+            };
+            println!("{}", metrics::command(language(&base_dir), &base_dir, &action, now_ms() as i64, doctor)?);
             Ok(ExitCode::SUCCESS)
         }
 

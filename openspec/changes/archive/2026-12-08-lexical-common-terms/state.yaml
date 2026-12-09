@@ -1,0 +1,11 @@
+change: lexical-common-terms
+objective: "1"
+depends_on: []
+phase: archive  # reabierto el 2026-12-08, después de memory-score-fusion (136); antes cerrado sin código el 2026-11-22
+artifacts:
+  exploration: done
+  plan: done  # aprobado por la persona el 2026-12-08, con tres añadidos después de medir
+  apply: done  # umbral de términos comunes 0,10 y peso BM25 0,1 por defecto, por decisión de la persona
+  verify: done  # dos rondas de revisión, WARNINGS y después CLEAN en las dos; suite y dos clippy en 528c3e20
+  archive: done  # 2026-12-08
+updated: 2026-12-08

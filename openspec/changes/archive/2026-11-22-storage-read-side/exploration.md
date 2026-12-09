@@ -11,7 +11,7 @@
 Aproximación estática sobre el código de producción de `clawg-core`, sin `eval_api` ni lo que está bajo `#[cfg(test)]`: una función cuenta como escritura si ella o lo que llama, resuelto por nombre, escribe alguna tabla.
 
 - **54 funciones con `.call(` sólo leen; 40 escriben.** Las que leen se reparten en `project_docs/mod.rs` (5), `registry.rs` (5), `admin.rs` (4), `db.rs` (4), `maintenance.rs` (4), `search.rs` (4), `synthesis.rs` (4), `prompt_builder.rs` (3) y otras.
-- La clasificación de rutas de [read-connections](../../read-connections/exploration.md) coincide: `POST /v1/search`, `POST /v1/context`, `GET /v1/memories`, `GET /v1/stats` y otras son de pura lectura.
+- La clasificación de rutas de [read-connections](../2026-12-08-read-connections/exploration.md) coincide: `POST /v1/search`, `POST /v1/context`, `GET /v1/memories`, `GET /v1/stats` y otras son de pura lectura.
 
 ## Problema (verificado contra el código)
 

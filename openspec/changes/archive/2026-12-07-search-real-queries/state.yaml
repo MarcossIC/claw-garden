@@ -1,0 +1,10 @@
+change: search-real-queries
+objective: "1"
+depends_on: []
+phase: archive
+artifacts:
+  plan: done  # aprobado por la persona el 2026-12-07
+  apply: done  # sin código de producto: los scripts y los datos quedaron en docs/eval/real-queries/, ignorado por git
+  verify: done  # la calibración dio 23 de 30 contra Fable, con el juez más estricto; la persona aceptó los veredictos
+  archive: done  # 2026-12-07
+updated: 2026-12-07

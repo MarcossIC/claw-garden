@@ -4,14 +4,18 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::memory::store::error::{ClosedAs, failed_call};
 use crate::memory::domain::clock::TimestampMs;
 use crate::memory::retrieval::pieces::SaveLink;
 use crate::memory::domain::provenance::preference_mark;
 use crate::memory::domain::record::{StoredStatus, StoredType};
-use crate::memory::retrieval::score::{score as compute_score, RawHit, ScoringConfig};
+use crate::memory::retrieval::score::{bm25_norm as normalize_bm25, score as compute_score, RawHit, ScoringConfig};
 use crate::memory::domain::sharing::{Reach, Reader};
 use crate::memory::domain::vector::to_unit;
+use crate::memory::retrieval::language;
+use crate::memory::store::fts_vocabulary::{document_frequencies, indexed_rows, rows_written_in};
 use crate::memory::{store::error::MemoryError, store::db::MemoryStore};
 use crate::metrics::{Recorder, Unit};
 
@@ -473,9 +477,11 @@ async fn knn_one(
     scoring: &ScoringConfig,
     now: TimestampMs,
     lexical_matches: &HashSet<i64>,
+    bm25_norm: &HashMap<i64, f64>,
 ) -> Result<KnnOutcome, MemoryError> {
     let q = q_bytes.to_vec();
     let lexical_matches = lexical_matches.clone();
+    let bm25_norm = bm25_norm.clone();
     let agent = agents.to_string();
     let proj = projects.map(str::to_owned);
     let scoring = *scoring;
@@ -522,6 +528,7 @@ async fn knn_one(
                             last_accessed_at: row.get(7)?,
                             importance: row.get(8)?,
                             lexical_match: lexical_matches.contains(&id),
+                            bm25_norm: 0.0,
                             agent_id: row.get(9)?,
                             topic_key: row.get(10)?,
                             project_id: row.get(11)?,
@@ -570,6 +577,12 @@ async fn knn_one(
             }
             let mut hits: Vec<RankedHit> = raw
                 .into_iter()
+                .map(|mut r| {
+                    // In the score before the sort below, like the bonus: the
+                    // widened window is cut back to k by score.
+                    r.bm25_norm = bm25_norm.get(&r.id).copied().unwrap_or(0.0);
+                    r
+                })
                 .map(|r| RankedHit {
                     id: r.id,
                     score: compute_score(&scoring, &r, now),
@@ -618,7 +631,7 @@ fn format_pool_line(scope: &SearchScope, mem: &KnnOutcome) -> String {
 
 // ── lexical (FTS5) candidate channel ──
 //
-// Wired into search_all_memories_inner as the arm after the KNN.
+// Wired into search_all_memories_inner as the arm before the KNN.
 
 /// Maximum number of OR-ed terms an FTS5 MATCH expression may carry, taken
 /// from the front of the token list. Bounds the expression so a pasted
@@ -654,6 +667,109 @@ pub(crate) fn fts_match_expression(query_text: &str, max_tokens: usize) -> Optio
     }
 
     Some(tokens.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" OR "))
+}
+
+/// The MATCH expression of the memory lexical channel: the query's terms
+/// minus the common ones, a common term being one held by more than
+/// `ratio` of `rows` (see [`reference_rows`]). A function word shares nothing
+/// with a row but its grammar, yet it widens the OR to most of the index and
+/// earns those rows a bm25. The rare terms come from the whole query, up to
+/// [`MAX_LEXICAL_TOKENS`], since the word naming the thing often comes last.
+///
+/// Never common: an identifier, whose own channel would not take it back
+/// when many rows share it; a piece of a name written with a hyphen or a
+/// dot ([`name_pieces`]); a term in a single row, so that a small index
+/// keeps its words; and a term `df` lacks. With no `df` (it could not be
+/// read), a `ratio` of 1 or a query of only common terms, the expression is
+/// [`fts_match_expression`]'s.
+pub(crate) fn lexical_match_expression(
+    query_text: &str,
+    df: Option<&HashMap<String, i64>>,
+    rows: i64,
+    ratio: f64,
+) -> Option<String> {
+    let todays = || fts_match_expression(query_text, MAX_LEXICAL_TOKENS);
+    let Some(df) = df.filter(|_| ratio < 1.0) else {
+        return todays();
+    };
+    // The share itself against the ratio: `ratio × rows` can round under a
+    // count exactly at it (0.29 × 100 is 28.999…).
+    let within_ratio = |rows_with: i64| rows > 0 && rows_with as f64 / rows as f64 <= ratio;
+    let pieces = name_pieces(query_text);
+    let mut seen: HashSet<String> = HashSet::new();
+    let rare: Vec<&str> = fts_tokens(query_text)
+        .filter(|token| {
+            is_identifier(token)
+                || pieces.contains(token)
+                || df.get(&fold_term(token)).is_none_or(|&rows_with| rows_with <= 1 || within_ratio(rows_with))
+        })
+        .filter(|token| seen.insert(fold_term(token)))
+        .take(MAX_LEXICAL_TOKENS)
+        .collect();
+    if rare.is_empty() {
+        return todays();
+    }
+    Some(rare.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" OR "))
+}
+
+/// The terms of `query_text` whose document frequency
+/// [`lexical_match_expression`] needs, each once and folded the way the
+/// index stores it. Identifiers and the pieces of a name are left out: they
+/// are never common.
+pub(crate) fn df_terms(query_text: &str) -> Vec<String> {
+    let pieces = name_pieces(query_text);
+    let mut seen: HashSet<String> = HashSet::new();
+    fts_tokens(query_text)
+        .filter(|t| !is_identifier(t) && !pieces.contains(t))
+        .map(fold_term)
+        .filter(|term| seen.insert(term.clone()))
+        .collect()
+}
+
+/// The tokens of `query_text` that are pieces of a name written with
+/// hyphens or dots (`claw-garden`, `memory-score-fusion`, `main.rs`). The
+/// tokenizer splits such a name into words that may each be common in the
+/// store, yet together they name one thing, and dropping a piece would
+/// search for another.
+fn name_pieces(query_text: &str) -> HashSet<&str> {
+    query_text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'))
+        .map(|chunk| chunk.trim_matches(|c: char| c == '-' || c == '.'))
+        .filter(|chunk| chunk.split(['-', '.']).filter(|part| !part.is_empty()).count() > 1)
+        .flat_map(fts_tokens)
+        .collect()
+}
+
+/// The rows a term's share is measured against: those written in the
+/// query's language. A function word of the store's smaller language is in
+/// few of all the rows, yet in many of its own, and it is there that it
+/// shares nothing but grammar with the query. With no language for the
+/// query, or no row in it, every row.
+pub(crate) fn reference_rows(rows_in_query_language: Option<i64>, all_rows: i64) -> i64 {
+    rows_in_query_language.filter(|&rows| rows > 0).unwrap_or(all_rows)
+}
+
+/// `token` as the `unicode61 remove_diacritics 2` tokenizer of `memory_fts`
+/// indexes it: lowercase, and a letter whose base is an ASCII letter without
+/// its diacritics. The tokenizer drops them from no other letter, so `чай`
+/// keeps its `й`. A fold that misses finds no df, and a term without one is
+/// kept, as it is today.
+fn fold_term(token: &str) -> String {
+    token.chars().flat_map(char::to_lowercase).filter_map(without_latin_diacritic).collect()
+}
+
+/// `c` as its ASCII letter when it is one with diacritics, nothing when it is
+/// a combining diacritic of its own (the `i` of a lowercased `İ` carries
+/// one), and `c` otherwise.
+fn without_latin_diacritic(c: char) -> Option<char> {
+    if ('\u{300}'..='\u{36f}').contains(&c) {
+        return None;
+    }
+    let mut parts = std::iter::once(c).nfd();
+    match parts.next() {
+        Some(base) if base.is_ascii_alphabetic() && parts.all(unicode_normalization::char::is_combining_mark) => Some(base),
+        _ => Some(c),
+    }
 }
 
 /// Splits `query_text` into the runs of `char::is_alphanumeric() || '_'` that
@@ -695,7 +811,7 @@ pub(crate) fn viewer_match_expression(query_text: &str) -> Option<String> {
 // those versions read almost like the current one.
 const LEXICAL_CANDIDATE_SQL: &str = concat!(
     "
-    SELECT memory_fts.rowid FROM memory_fts
+    SELECT memory_fts.rowid, bm25(memory_fts) FROM memory_fts
     JOIN memory m ON m.id = memory_fts.rowid
     WHERE memory_fts MATCH ?1
       AND m.status IN ('active', 'disputed')
@@ -769,9 +885,25 @@ async fn run_fail_soft<R: Default + Send + 'static>(
     }
 }
 
+/// What the lexical channel proposes for one query.
+#[derive(Debug, Default)]
+struct LexicalCandidates {
+    /// Rowids best-first by bm25.
+    ids: Vec<i64>,
+    /// Each candidate's bm25 normalized against the best one and the corpus
+    /// anchor; empty when the score gives the term no weight.
+    bm25_norm: HashMap<i64, f64>,
+}
+
 /// Candidate rowids for `query_text`, best-first by bm25, restricted to what
 /// `agent_id` may see in `projects`, and how long their query ran on the
-/// connection's thread. Never fails by contract — the return type carries
+/// connection's thread. With `with_bm25` each also carries its normalized
+/// bm25; without it the anchor is never read, so a score that gives the term
+/// no weight costs what it did before the term existed. A `common_term_ratio`
+/// under 1 leaves the query's common terms out of the MATCH
+/// ([`lexical_match_expression`]); at 1 no term's frequency is looked up,
+/// though `with_bm25` still reads the vocabulary for the anchor, so the
+/// filter turns off without turning off the bm25 term. Never fails by contract — the return type carries
 /// no `Result` — because a missing table, a MATCH the parser rejects, or a
 /// dead connection all mean "this channel contributed nothing", which is
 /// strictly weaker than what the dense channel already produced, not a
@@ -782,25 +914,60 @@ async fn lexical_candidates(
     agents: &str,
     projects: Option<&str>,
     k: usize,
-) -> (Vec<i64>, Duration) {
-    let Some(match_expr) = fts_match_expression(query_text, MAX_LEXICAL_TOKENS) else {
-        return (Vec::new(), Duration::ZERO);
-    };
+    with_bm25: bool,
+    common_term_ratio: f64,
+) -> (LexicalCandidates, Duration) {
+    if fts_match_expression(query_text, MAX_LEXICAL_TOKENS).is_none() {
+        return (LexicalCandidates::default(), Duration::ZERO);
+    }
+    let query = query_text.to_string();
     let k = lexical_budget(k);
     let agent = agents.to_string();
     let proj = projects.map(str::to_owned);
+    let anchor = with_bm25.then(|| std::sync::Arc::clone(store.bm25_anchor()));
 
-    run_fail_soft(store, "lexical_candidates", move |c| -> Result<Vec<i64>, rusqlite::Error> {
+    run_fail_soft(store, "lexical_candidates", move |c| -> Result<LexicalCandidates, rusqlite::Error> {
+        let match_expr = if common_term_ratio < 1.0 {
+            let rows = |c: &rusqlite::Connection| -> rusqlite::Result<i64> {
+                let in_language = match language::detect(&query) {
+                    Some(lang) => Some(rows_written_in(c, lang.as_str())?),
+                    None => None,
+                };
+                Ok(reference_rows(in_language, indexed_rows(c)?))
+            };
+            match rows(c).and_then(|rows| Ok((rows, document_frequencies(c, &df_terms(&query))?))) {
+                Ok((rows, df)) => lexical_match_expression(&query, Some(&df), rows, common_term_ratio),
+                Err(e) => {
+                    log::warn!("lexical_candidates: the document frequencies could not be read, every term stays: {e}");
+                    lexical_match_expression(&query, None, 0, common_term_ratio)
+                }
+            }
+        } else {
+            fts_match_expression(&query, MAX_LEXICAL_TOKENS)
+        };
         let mut stmt = c.prepare(LEXICAL_CANDIDATE_SQL)?;
         let rows = stmt.query_map(
             rusqlite::params![match_expr, agent, proj, k as i64],
-            |row| row.get::<_, i64>(0),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?)),
         )?;
-        let mut ids = Vec::new();
+        let mut ranked = Vec::new();
         for row in rows {
-            ids.push(row?);
+            ranked.push(row?);
         }
-        Ok(ids)
+        // bm25() is negative, more relevant more negative: its magnitude is
+        // what the score adds, and the first candidate holds the largest.
+        let bm25_norm = match anchor.map(|a| a.current(c)) {
+            Some(Ok(anchor)) => {
+                let best = ranked.first().map_or(0.0, |&(_, bm25)| -bm25);
+                ranked.iter().map(|&(id, bm25)| (id, normalize_bm25(-bm25, best, anchor))).collect()
+            }
+            Some(Err(e)) => {
+                log::warn!("lexical_candidates: the bm25 anchor could not be read, the term adds nothing: {e}");
+                HashMap::new()
+            }
+            None => HashMap::new(),
+        };
+        Ok(LexicalCandidates { ids: ranked.into_iter().map(|(id, _)| id).collect(), bm25_norm })
     })
     .await
 }
@@ -1088,6 +1255,7 @@ async fn score_lexical_candidates(
     scoring: &ScoringConfig,
     now: TimestampMs,
     lexical_matches: &HashSet<i64>,
+    bm25_norm: &HashMap<i64, f64>,
 ) -> (Vec<RankedHit>, Duration) {
     // A round-trip skipped, not a correctness fix: `m.id IN ()` is always
     // false on its own, so this guard exists only to avoid paying for a DB
@@ -1101,6 +1269,7 @@ async fn score_lexical_candidates(
     let ids = ids.to_vec();
     let scoring = *scoring;
     let lexical_matches = lexical_matches.clone();
+    let bm25_norm = bm25_norm.clone();
 
     run_fail_soft(store, "score_lexical_candidates", move |c| -> Result<Vec<RankedHit>, rusqlite::Error> {
         let sql = lexical_score_sql(ids.len());
@@ -1129,6 +1298,7 @@ async fn score_lexical_candidates(
                 last_accessed_at: row.get(7)?,
                 importance: row.get(8)?,
                 lexical_match: lexical_matches.contains(&id),
+                bm25_norm: bm25_norm.get(&id).copied().unwrap_or(0.0),
                 agent_id: row.get(9)?,
                 topic_key: row.get(10)?,
                 project_id: row.get(11)?,
@@ -1220,32 +1390,37 @@ async fn search_all_memories_inner(
         }
         _ => HashSet::new(),
     };
-    // One arm after another, in the order they always reached the
-    // connection: it runs one call at a time, so joining them ran nothing in
-    // parallel. Each call goes in once the one before came back.
-    let mem = match scope.memory {
-        Some(k) => {
-            let outcome = knn_one(store, &q_bytes, agents, projects, k, scoring, now, &lexical_matches).await?;
-            record_arm(metrics, "knn_memory", outcome.ran);
-            outcome
-        }
-        None => KnnOutcome::skipped(),
-    };
+    // One arm after another: the connection runs one call at a time, so
+    // joining them would run nothing in parallel. The lexical candidates go
+    // before the KNN because their bm25, like the bonus, has to be in each
+    // row's score before `knn_one` trims a widened window back to k.
+    //
     // Infallible by construction: `lexical_candidates` never returns `Result`
     // at all, so nothing here can bubble an FTS5-specific failure into the
     // rest of the search. `(None, _)` and `(_, None)` both mean "the channel
     // has nothing to spend its budget on" — off, or on with no query text to
     // match — and collapse into the same empty result as a sanitizer that
     // yielded zero tokens.
-    let lex_ids = match (scope.lexical, query_text) {
-        (Some(k), Some(q)) => Some(lexical_candidates(store, q, agents, projects, k).await),
+    let lexical = match (scope.lexical, query_text) {
+        (Some(k), Some(q)) => {
+            Some(lexical_candidates(store, q, agents, projects, k, scoring.bm25_weight > 0.0, scoring.common_term_ratio).await)
+        }
         _ => None,
+    };
+    let (lexical, lexical_took) = lexical.unzip();
+    let LexicalCandidates { ids: lex_ids, bm25_norm } = lexical.unwrap_or_default();
+    let mem = match scope.memory {
+        Some(k) => {
+            let outcome =
+                knn_one(store, &q_bytes, agents, projects, k, scoring, now, &lexical_matches, &bm25_norm).await?;
+            record_arm(metrics, "knn_memory", outcome.ran);
+            outcome
+        }
+        None => KnnOutcome::skipped(),
     };
     if mem.retried() {
         metrics.gauge("search.knn_retry", &[("table", "memory")], 1.0);
     }
-    let (lex_ids, lexical_took) = lex_ids.unzip();
-    let lex_ids = lex_ids.unwrap_or_default();
 
     let dense_ids: HashSet<i64> = mem.hits.iter().map(|h| h.id).collect();
     // An identifier match is a candidate even when the OR query left it out
@@ -1269,7 +1444,8 @@ async fn search_all_memories_inner(
     let (lex_hits, scoring_ran) = if leftover.is_empty() {
         (Vec::new(), Duration::ZERO)
     } else {
-        score_lexical_candidates(store, &q_bytes, agents, projects, &leftover, scoring, now, &lexical_matches).await
+        score_lexical_candidates(store, &q_bytes, agents, projects, &leftover, scoring, now, &lexical_matches, &bm25_norm)
+            .await
     };
     // The arm is its candidates and the scoring of those the dense arm missed.
     if let Some(candidates_ran) = lexical_took {
@@ -1360,10 +1536,17 @@ pub async fn search_all_memories(
 
 /// The lexical channel on its own: `agent_id`'s rowids best-first by bm25,
 /// with no vector read and nothing scored. A floor to compare the full
-/// ranking against, so it uses the same `MATCH` expression and order.
+/// ranking against, so it uses the same `MATCH` expression and order, with
+/// the same `common_term_ratio`.
 #[cfg(feature = "eval")]
-pub(crate) async fn lexical_channel_only(store: &MemoryStore, query_text: &str, agent_id: &str, k: usize) -> Vec<i64> {
-    lexical_candidates(store, query_text, &reach_bind(agent_id, &Reach::Own), None, k).await.0
+pub(crate) async fn lexical_channel_only(
+    store: &MemoryStore,
+    query_text: &str,
+    agent_id: &str,
+    k: usize,
+    common_term_ratio: f64,
+) -> Vec<i64> {
+    lexical_candidates(store, query_text, &reach_bind(agent_id, &Reach::Own), None, k, false, common_term_ratio).await.0.ids
 }
 
 /// Same orchestration as [`search_all_memories`], with the scoring config
@@ -1613,7 +1796,7 @@ mod tests {
         // coincidentally landed on 4". Calling the pool query directly, before
         // any merge or truncation, tests the scan set in isolation.
         assert_eq!(
-            knn_one(&store, &emb, &only("agent-test"), None, 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new()).await.unwrap().hits.len(),
+            knn_one(&store, &emb, &only("agent-test"), None, 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new()).await.unwrap().hits.len(),
             4,
             "the tier-1 row must survive inside the query, before any merge or truncation"
         );
@@ -1982,7 +2165,7 @@ mod tests {
         // pre-truncation pool size directly proves k_final is what cuts the
         // result, not a starved pool.
         assert_eq!(
-            knn_one(&store, &emb, &only(agent), None, 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new()).await.unwrap().hits.len(),
+            knn_one(&store, &emb, &only(agent), None, 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new()).await.unwrap().hits.len(),
             5,
             "all five must survive the query; k_final is what cuts the result, not the pool"
         );
@@ -2177,7 +2360,7 @@ mod tests {
             .iter()
             .map(|h| h.id)
             .collect();
-        let lexical = lexical_candidates(&store, "grouptok", &only("agent-group"), projects_bind(Some(&["P", "Q"])).as_deref(), 20).await.0;
+        let lexical = lexical_candidates(&store, "grouptok", &only("agent-group"), projects_bind(Some(&["P", "Q"])).as_deref(), 20, false, 1.0).await.0.ids;
 
         assert_eq!(memories, HashSet::from([in_p, in_q, unscoped, preference]), "not {in_r} of R");
         assert_eq!(lexical.into_iter().collect::<HashSet<i64>>(), HashSet::from([in_p, in_q, unscoped, preference]));
@@ -2245,7 +2428,7 @@ mod tests {
             &store, agent, Some("P2"), "user_preference", "pref content", far,
         ).await;
 
-        let outcome = knn_one(&store, &near, &only(agent), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new())
+        let outcome = knn_one(&store, &near, &only(agent), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
             .await
             .unwrap();
 
@@ -2425,7 +2608,7 @@ mod tests {
         let emb = unit_basis_embedding();
         bulk_insert_memory_rows(&store, "agent-full", Some("P1"), 10, emb.clone()).await;
 
-        let outcome = knn_one(&store, &emb, &only("agent-full"), Some(bound("P1").as_str()), 5, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new())
+        let outcome = knn_one(&store, &emb, &only("agent-full"), Some(bound("P1").as_str()), 5, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
             .await
             .unwrap();
 
@@ -2447,7 +2630,7 @@ mod tests {
         let emb = unit_basis_embedding();
         bulk_insert_memory_rows(&store, "agent-small", Some("P1"), 8, emb.clone()).await;
 
-        let outcome = knn_one(&store, &emb, &only("agent-small"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new())
+        let outcome = knn_one(&store, &emb, &only("agent-small"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
             .await
             .unwrap();
 
@@ -2469,7 +2652,7 @@ mod tests {
         bulk_insert_memory_rows(&store, "agent-starved", Some("P2"), 100, near.clone()).await;
         let own = bulk_insert_memory_rows(&store, "agent-starved", Some("P1"), 5, far).await;
 
-        let outcome = knn_one(&store, &near, &only("agent-starved"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new())
+        let outcome = knn_one(&store, &near, &only("agent-starved"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
             .await
             .unwrap();
 
@@ -2503,7 +2686,7 @@ mod tests {
         bulk_insert_memory_rows(&store, "agent-trunc", Some("P2"), 10, near.clone()).await;
         bulk_insert_memory_rows(&store, "agent-trunc", Some("P1"), 50, far).await;
 
-        let outcome = knn_one(&store, &near, &only("agent-trunc"), Some(bound("P1").as_str()), 10, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new())
+        let outcome = knn_one(&store, &near, &only("agent-trunc"), Some(bound("P1").as_str()), 10, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
             .await
             .unwrap();
 
@@ -2539,7 +2722,7 @@ mod tests {
         bulk_insert_memory_rows(&store, "agent-telemetry", Some("P2"), 30, near.clone()).await;
         bulk_insert_memory_rows(&store, "agent-telemetry", Some("P1"), 40, far).await;
 
-        let mem = knn_one(&store, &near, &only("agent-telemetry"), Some(bound("P1").as_str()), k, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new())
+        let mem = knn_one(&store, &near, &only("agent-telemetry"), Some(bound("P1").as_str()), k, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
             .await
             .unwrap();
         assert_eq!(mem.passes, 2, "test setup: the window has to have been starved");
@@ -2633,7 +2816,7 @@ mod tests {
             soft_delete_keeping_vector(&store, *id).await;
         }
 
-        let outcome = knn_one(&store, &near, &only("agent-deleted"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new())
+        let outcome = knn_one(&store, &near, &only("agent-deleted"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
             .await
             .unwrap();
 
@@ -2673,7 +2856,7 @@ mod tests {
         let own = bulk_insert_memory_rows(&store, "agent-shared", Some("P1"), 3, near.clone()).await;
         bulk_insert_memory_rows(&store, "agent-shared", Some("P2"), 1000, far).await;
 
-        let outcome = knn_one(&store, &near, &only("agent-shared"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new())
+        let outcome = knn_one(&store, &near, &only("agent-shared"), Some(bound("P1").as_str()), 30, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
             .await
             .unwrap();
 
@@ -2751,7 +2934,7 @@ mod tests {
         ).await;
 
         let q_bytes = serialize_embedding(&unit_basis_vec());
-        let outcome = knn_one(&store, &q_bytes, &only(agent), Some(bound("P1").as_str()), 1, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new())
+        let outcome = knn_one(&store, &q_bytes, &only(agent), Some(bound("P1").as_str()), 1, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
             .await
             .unwrap();
 
@@ -2777,7 +2960,7 @@ mod tests {
         bulk_insert_memory_rows(&store, "agent-ceiling", Some("P2"), k, near.clone()).await;
         let own = bulk_insert_memory_rows(&store, "agent-ceiling", Some("P1"), 5, far).await;
 
-        let outcome = knn_one(&store, &near, &only("agent-ceiling"), Some(bound("P1").as_str()), k, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new())
+        let outcome = knn_one(&store, &near, &only("agent-ceiling"), Some(bound("P1").as_str()), k, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
             .await
             .expect("the widened window must stay bindable");
 
@@ -2909,6 +3092,138 @@ mod tests {
         );
     }
 
+    fn df_of(pairs: &[(&str, i64)]) -> HashMap<String, i64> {
+        pairs.iter().map(|&(term, df)| (term.to_string(), df)).collect()
+    }
+
+    #[test]
+    fn a_term_in_more_rows_than_the_ratio_is_left_out() {
+        let df = df_of(&[("de", 31), ("framework", 2)]);
+        assert_eq!(lexical_match_expression("de framework", Some(&df), 100, 0.10), Some("\"framework\"".to_string()));
+    }
+
+    #[test]
+    fn a_term_at_the_ratio_stays() {
+        let df = df_of(&[("de", 31), ("portal", 10)]);
+        assert_eq!(lexical_match_expression("de portal", Some(&df), 100, 0.10), Some("\"portal\"".to_string()));
+    }
+
+    #[test]
+    fn a_term_at_a_ratio_that_rounds_down_stays() {
+        // 0.29 × 100 is 28.999…, under the 29 rows that hold the term.
+        let df = df_of(&[("de", 31), ("portal", 29)]);
+        assert_eq!(lexical_match_expression("de portal", Some(&df), 100, 0.29), Some("\"portal\"".to_string()));
+    }
+
+    #[test]
+    fn a_term_in_one_row_is_never_common() {
+        let df = df_of(&[("de", 3), ("solo", 1)]);
+        assert_eq!(lexical_match_expression("de solo", Some(&df), 4, 0.10), Some("\"solo\"".to_string()));
+    }
+
+    #[test]
+    fn an_identifier_is_never_common() {
+        let df = df_of(&[("de", 31), ("user_id", 90), ("getuser4821", 90)]);
+        assert_eq!(
+            lexical_match_expression("de user_id getUser4821", Some(&df), 100, 0.10),
+            Some("\"user_id\" OR \"getUser4821\"".to_string())
+        );
+    }
+
+    #[test]
+    fn the_pieces_of_a_hyphenated_name_are_never_common() {
+        let df = df_of(&[("who", 50), ("runs", 50), ("scarlet", 50), ("heron", 50), ("claw", 50), ("garden", 50)]);
+        assert_eq!(
+            lexical_match_expression("who runs scarlet-heron in claw-garden", Some(&df), 100, 0.10),
+            Some("\"scarlet\" OR \"heron\" OR \"in\" OR \"claw\" OR \"garden\"".to_string())
+        );
+    }
+
+    #[test]
+    fn the_pieces_of_a_dotted_name_are_never_common() {
+        let df = df_of(&[("de", 50), ("main", 50), ("rs", 50)]);
+        assert_eq!(lexical_match_expression("de main.rs", Some(&df), 100, 0.10), Some("\"main\" OR \"rs\"".to_string()));
+    }
+
+    #[test]
+    fn a_word_out_of_a_name_can_still_be_common() {
+        let df = df_of(&[("garden", 50), ("raro", 1)]);
+        assert_eq!(lexical_match_expression("garden raro", Some(&df), 100, 0.10), Some("\"raro\"".to_string()));
+    }
+
+    #[test]
+    fn a_term_the_index_lacks_stays() {
+        let df = df_of(&[("de", 31)]);
+        assert_eq!(lexical_match_expression("de nuevo", Some(&df), 100, 0.10), Some("\"nuevo\"".to_string()));
+    }
+
+    #[test]
+    fn a_query_of_only_common_terms_keeps_todays_expression() {
+        let df = df_of(&[("de", 31), ("el", 40)]);
+        assert_eq!(
+            lexical_match_expression("de el", Some(&df), 100, 0.10),
+            fts_match_expression("de el", MAX_LEXICAL_TOKENS)
+        );
+    }
+
+    #[test]
+    fn a_rare_term_past_the_sixteenth_token_enters() {
+        let common: Vec<String> = ('a'..='p').map(|c| format!("comun{c}")).collect();
+        let pairs: Vec<(&str, i64)> = common.iter().map(|t| (t.as_str(), 50)).collect();
+        let df = df_of(&pairs);
+        let query = format!("{} raro", common.join(" "));
+        assert_eq!(lexical_match_expression(&query, Some(&df), 100, 0.10), Some("\"raro\"".to_string()));
+    }
+
+    #[test]
+    fn at_most_sixteen_rare_terms_enter() {
+        let query = (1..=20).map(|i| format!("raro{i}")).collect::<Vec<_>>().join(" ");
+        let expr = lexical_match_expression(&query, Some(&HashMap::new()), 100, 0.10).unwrap();
+        assert_eq!(expr, fts_match_expression(&query, MAX_LEXICAL_TOKENS).unwrap());
+    }
+
+    #[test]
+    fn a_repeated_rare_term_enters_once() {
+        let df = df_of(&[("de", 31)]);
+        assert_eq!(
+            lexical_match_expression("raro de Raro rARO", Some(&df), 100, 0.10),
+            Some("\"raro\"".to_string())
+        );
+    }
+
+    #[test]
+    fn a_common_term_is_found_with_accents_and_capitals() {
+        let df = df_of(&[("configuracion", 50), ("nandu", 50)]);
+        assert_eq!(
+            lexical_match_expression("Configuración ÑANDÚ núcleo", Some(&df), 100, 0.10),
+            Some("\"núcleo\"".to_string())
+        );
+    }
+
+    #[test]
+    fn a_ratio_of_one_keeps_todays_expression() {
+        let df = df_of(&[("de", 99), ("framework", 2)]);
+        let query = "de framework de";
+        assert_eq!(lexical_match_expression(query, Some(&df), 100, 1.0), fts_match_expression(query, MAX_LEXICAL_TOKENS));
+    }
+
+    #[test]
+    fn an_unreadable_df_keeps_todays_expression() {
+        let query = "de framework";
+        assert_eq!(lexical_match_expression(query, None, 100, 0.10), fts_match_expression(query, MAX_LEXICAL_TOKENS));
+    }
+
+    #[test]
+    fn the_terms_whose_df_is_read_are_the_folded_non_identifiers_once_each() {
+        assert_eq!(df_terms("Configuración de user_id DE núcleo"), vec!["configuracion", "de", "nucleo"]);
+        assert_eq!(df_terms("de claw-garden y main.rs"), vec!["de", "y"]);
+    }
+
+    #[test]
+    fn a_letter_outside_the_latin_script_keeps_its_diacritic() {
+        assert_eq!(df_terms("Чай ЧАЙ чай ÁRBOL"), vec!["чай", "arbol"]);
+    }
+
     // `LEXICAL_SCORE_SQL_PREFIX` claims ?1-?3, so the generated list must
     // start at ?4 and number every hole explicitly — pinned as a string
     // equality so a regression to bare `?` is caught here. Verified
@@ -2953,7 +3268,7 @@ mod tests {
         let count = MAX_LEXICAL_CANDIDATES + 88;
         insert_rows_at_increasing_distance(&store, agent, "ceiling_shared_token row", count).await;
 
-        let ids = lexical_candidates(&store, "ceiling_shared_token", &only(agent), None, usize::MAX).await.0;
+        let ids = lexical_candidates(&store, "ceiling_shared_token", &only(agent), None, usize::MAX, false, 1.0).await.0.ids;
         assert_eq!(
             ids.len(),
             MAX_LEXICAL_CANDIDATES,
@@ -2968,6 +3283,7 @@ mod tests {
             &ids,
             &ScoringConfig::DEFAULT,
             TimestampMs::now(), &HashSet::new(),
+            &HashMap::new(),
         )
         .await.0;
         assert_eq!(
@@ -3012,7 +3328,7 @@ mod tests {
             );
         }
 
-        let ids = lexical_candidates(&store, "shared_tok", &only("agent-a"), None, 20).await.0;
+        let ids = lexical_candidates(&store, "shared_tok", &only("agent-a"), None, 20, false, 1.0).await.0.ids;
 
         assert_eq!(
             ids.len(),
@@ -3052,7 +3368,7 @@ mod tests {
             &store, agent, "unique_tok", "chat_message", 3, 5.0, "active", emb.clone(),
         ).await;
 
-        let ids = lexical_candidates(&store, "unique_tok", &only(agent), None, 20).await.0;
+        let ids = lexical_candidates(&store, "unique_tok", &only(agent), None, 20, false, 1.0).await.0.ids;
 
         assert!(
             ids.contains(&best_id),
@@ -3082,7 +3398,7 @@ mod tests {
         )
         .await;
 
-        let ids = lexical_candidates(&store, "revtok", &only(agent), None, 2).await.0;
+        let ids = lexical_candidates(&store, "revtok", &only(agent), None, 2, false, 1.0).await.0.ids;
 
         assert_eq!(ids, vec![current]);
     }
@@ -3129,7 +3445,7 @@ mod tests {
             emb,
         ).await;
 
-        let ids = lexical_candidates(&store, "configuracion", &only("agent-accent"), None, 20).await.0;
+        let ids = lexical_candidates(&store, "configuracion", &only("agent-accent"), None, 20, false, 1.0).await.0.ids;
 
         assert!(
             ids.contains(&id),
@@ -3146,7 +3462,7 @@ mod tests {
             &store, "agent-pref-lex", Some("P2"), "user_preference", "pref_tok content", emb,
         ).await;
 
-        let ids = lexical_candidates(&store, "pref_tok", &only("agent-pref-lex"), Some(bound("P1").as_str()), 20).await.0;
+        let ids = lexical_candidates(&store, "pref_tok", &only("agent-pref-lex"), Some(bound("P1").as_str()), 20, false, 1.0).await.0.ids;
 
         assert!(
             ids.contains(&id),
@@ -3160,7 +3476,7 @@ mod tests {
         let store = MemoryStore::new_for_test().await.unwrap();
         store.conn.call(|c| c.execute("DROP TABLE memory_fts", [])).await.unwrap();
 
-        let ids = lexical_candidates(&store, "anything", &only("agent-x"), None, 20).await.0;
+        let ids = lexical_candidates(&store, "anything", &only("agent-x"), None, 20, false, 1.0).await.0.ids;
 
         assert!(
             ids.is_empty(),
@@ -3184,12 +3500,12 @@ mod tests {
         let lexical_id = insert_memory_row(&store, agent, "lexical row", "chat_message", 3, 5.0, "active", emb.clone()).await;
 
         let now = TimestampMs::now();
-        let dense_hits = knn_one(&store, &emb, &only(agent), None, 30, &ScoringConfig::DEFAULT, now, &HashSet::new())
+        let dense_hits = knn_one(&store, &emb, &only(agent), None, 30, &ScoringConfig::DEFAULT, now, &HashSet::new(), &HashMap::new())
             .await
             .unwrap();
         let dense_score = dense_hits.hits.iter().find(|h| h.id == dense_id).unwrap().score;
 
-        let lexical_hits = score_lexical_candidates(&store, &emb, &only(agent), None, &[lexical_id], &ScoringConfig::DEFAULT, now, &HashSet::new())
+        let lexical_hits = score_lexical_candidates(&store, &emb, &only(agent), None, &[lexical_id], &ScoringConfig::DEFAULT, now, &HashSet::new(), &HashMap::new())
             .await.0;
         let lexical_score = lexical_hits.iter().find(|h| h.id == lexical_id).unwrap().score;
 
@@ -3213,7 +3529,7 @@ mod tests {
         }
         let requested = vec![ids[0], ids[2], ids[4]];
 
-        let hits = score_lexical_candidates(&store, &emb, &only(agent), None, &requested, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new())
+        let hits = score_lexical_candidates(&store, &emb, &only(agent), None, &requested, &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
             .await.0;
 
         let mut returned: Vec<i64> = hits.iter().map(|h| h.id).collect();
@@ -3235,7 +3551,7 @@ mod tests {
         let id = insert_memory_row(&store, agent, "will be deleted", "chat_message", 3, 5.0, "active", emb.clone()).await;
         soft_delete_keeping_vector(&store, id).await;
 
-        let hits = score_lexical_candidates(&store, &emb, &only(agent), None, &[id], &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new())
+        let hits = score_lexical_candidates(&store, &emb, &only(agent), None, &[id], &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
             .await.0;
 
         assert!(hits.is_empty(), "a soft-deleted memory must never be scored, even if its id reaches this query directly");
@@ -3259,6 +3575,7 @@ mod tests {
 
         let hits = score_lexical_candidates(
             &store, &emb, &only("agent-intruder"), None, &[other], &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(),
+            &HashMap::new(),
         )
         .await.0;
 
@@ -3277,6 +3594,7 @@ mod tests {
 
         let hits = score_lexical_candidates(
             &store, &emb, &only(agent), None, &[superseded], &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(),
+            &HashMap::new(),
         )
         .await.0;
 
@@ -3300,6 +3618,7 @@ mod tests {
 
         let hits = score_lexical_candidates(
             &store, &emb, &only(agent), Some(bound("project-current").as_str()), &[pref], &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(),
+            &HashMap::new(),
         )
         .await.0;
 
@@ -3314,7 +3633,7 @@ mod tests {
     async fn score_lexical_candidates_returns_empty_for_an_empty_id_list() {
         let store = MemoryStore::new_for_test().await.unwrap();
         let emb = unit_basis_embedding();
-        let hits = score_lexical_candidates(&store, &emb, &only("agent-empty"), None, &[], &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new())
+        let hits = score_lexical_candidates(&store, &emb, &only("agent-empty"), None, &[], &ScoringConfig::DEFAULT, TimestampMs::now(), &HashSet::new(), &HashMap::new())
             .await.0;
         assert!(hits.is_empty());
     }
@@ -3464,6 +3783,7 @@ mod tests {
                         &batch,
                         &ScoringConfig::DEFAULT,
                         TimestampMs::now(), &HashSet::new(),
+                        &HashMap::new(),
                     )
                     .await.0;
                     best = best.min(t.elapsed());
@@ -3598,6 +3918,7 @@ mod tests {
             &[farthest],
             &ScoringConfig::DEFAULT,
             TimestampMs::now(), &HashSet::new(),
+            &HashMap::new(),
         )
         .await.0;
 
@@ -3663,6 +3984,7 @@ mod tests {
             &ids,
             &ScoringConfig::DEFAULT,
             TimestampMs::now(), &HashSet::new(),
+            &HashMap::new(),
         )
         .await.0;
 
@@ -3770,7 +4092,7 @@ mod tests {
 
         // Asserted, not assumed: if the token ever stopped matching both rows
         // the test below would still pass while measuring nothing.
-        let proposed = lexical_candidates(&store, "dedupattr_tok", &only(agent), None, 20).await.0;
+        let proposed = lexical_candidates(&store, "dedupattr_tok", &only(agent), None, 20, false, 1.0).await.0.ids;
         assert_eq!(
             proposed.len(),
             2,
@@ -4070,7 +4392,7 @@ mod tests {
         )
         .await;
 
-        let ids_before = lexical_candidates(&store, "unique_trigger_removal_token", &only(agent), None, 20).await.0;
+        let ids_before = lexical_candidates(&store, "unique_trigger_removal_token", &only(agent), None, 20, false, 1.0).await.0.ids;
         assert_eq!(ids_before.len(), 1, "test setup: the row must be lexically reachable before deletion");
         let id = ids_before[0];
 
@@ -4131,7 +4453,7 @@ mod tests {
             .await
             .unwrap();
 
-        let ids = lexical_candidates(&store, "survivor_token", &only(agent), None, 20).await.0;
+        let ids = lexical_candidates(&store, "survivor_token", &only(agent), None, 20, false, 1.0).await.0.ids;
         assert!(
             ids.contains(&survivor),
             "the index must remain intact for an unrelated row after a soft-then-hard delete sequence"
@@ -5164,5 +5486,299 @@ mod tests {
         .unwrap();
 
         assert_eq!(ids_and_pieces(&hits), save.iter().map(|&id| (id, None)).collect::<Vec<_>>());
+    }
+
+    // ── bm25 term ──
+
+    fn with_bm25_weight(w: f64) -> ScoringConfig {
+        ScoringConfig { bm25_weight: w, ..ScoringConfig::DEFAULT }
+    }
+
+    #[tokio::test]
+    async fn lexical_candidates_carry_their_bm25_in_bm25_order() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let emb = unit_basis_embedding();
+        let agent = "agent-bm25-order";
+        for content in [
+            "bmtok",
+            "bmtok bmtok with a few more words",
+            "bmtok among a much longer row of words that dilutes how much the one match counts here",
+        ] {
+            insert_memory_row(&store, agent, content, "semantic_fact", 3, 5.0, "active", emb.clone()).await;
+        }
+        // Rows without the token keep it rare: in most rows its idf would
+        // floor at 1e-6 and every candidate would normalize alike.
+        for i in 0..12 {
+            insert_memory_row(&store, agent, &format!("a row without the token {i}"), "semantic_fact", 3, 5.0, "active", emb.clone())
+                .await;
+        }
+
+        let (with, _) = lexical_candidates(&store, "bmtok", &only(agent), None, 20, true, 1.0).await;
+        let (without, _) = lexical_candidates(&store, "bmtok", &only(agent), None, 20, false, 1.0).await;
+
+        assert_eq!(with.ids.len(), 3);
+        assert_eq!(with.ids, without.ids, "the bm25 never changes which rows come or in what order");
+        assert!(without.bm25_norm.is_empty(), "without the term nothing reads the anchor");
+        let norms: Vec<f64> = with.ids.iter().map(|id| with.bm25_norm[id]).collect();
+        assert!(norms[0] > 0.0 && norms[0] <= 1.0, "{norms:?}");
+        assert!(norms.windows(2).all(|w| w[0] >= w[1]), "best-first by bm25: {norms:?}");
+        assert!(norms[0] > norms[2], "a longer row with one match normalizes lower: {norms:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dense_only_row_has_no_bm25_term() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let emb = unit_basis_embedding();
+        let agent = "agent-bm25-dense";
+        let id = insert_memory_row(&store, agent, "dense row", "semantic_fact", 3, 5.0, "active", emb.clone()).await;
+        let now = TimestampMs::now();
+        let elsewhere: HashMap<i64, f64> = HashMap::from([(id + 1, 1.0)]);
+
+        let scored = |cfg: ScoringConfig, bm25: HashMap<i64, f64>| {
+            let (store, emb, agent) = (store.clone(), emb.clone(), only(agent));
+            async move {
+                let outcome = knn_one(&store, &emb, &agent, None, 30, &cfg, now, &HashSet::new(), &bm25).await.unwrap();
+                outcome.hits.iter().find(|h| h.id == id).unwrap().score
+            }
+        };
+
+        // Relevance (1 − w)·cos' + w·0: half the weight-0 score at w = 0.5.
+        let off = scored(with_bm25_weight(0.0), HashMap::new()).await;
+        let on = scored(with_bm25_weight(0.5), elsewhere).await;
+        assert!(off > 0.0);
+        assert!((on - 0.5 * off).abs() < 1e-12, "{on} vs half of {off}");
+    }
+
+    #[tokio::test]
+    async fn clones_share_one_bm25_anchor() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let clone = store.clone();
+        assert!(std::sync::Arc::ptr_eq(store.bm25_anchor(), clone.bm25_anchor()));
+    }
+
+    #[tokio::test]
+    async fn a_zero_bm25_weight_never_reads_the_anchor() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-bm25-unread";
+        insert_memory_row(&store, agent, "anchortok row", "semantic_fact", 3, 5.0, "active", unit_basis_embedding()).await;
+        let search = |cfg: ScoringConfig| {
+            let store = store.clone();
+            async move {
+                search_all_memories_inner(&store, &unit_basis_vec(), Some("anchortok"), agent, SearchScope::all_default(), 10, &cfg)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        search(with_bm25_weight(0.0)).await;
+        assert!(!store.bm25_anchor().was_read());
+        search(with_bm25_weight(0.5)).await;
+        assert!(store.bm25_anchor().was_read());
+    }
+
+    // ── common terms ──
+
+    /// Eleven rows sharing `comun` and one holding `raroword`: at a ratio of
+    /// 0.10, `comun` (11 of 12 rows) is common and `raroword` is not.
+    async fn seed_common_and_rare(store: &MemoryStore, agent: &str) -> (Vec<i64>, i64) {
+        let emb = unit_basis_embedding();
+        let mut common = Vec::new();
+        for filler in ["alfa", "beta", "gama", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda"] {
+            common.push(insert_memory_row(store, agent, &format!("comun {filler}"), "semantic_fact", 3, 5.0, "active", emb.clone()).await);
+        }
+        let rare = insert_memory_row(store, agent, "raroword otra cosa", "semantic_fact", 3, 5.0, "active", emb).await;
+        (common, rare)
+    }
+
+    #[tokio::test]
+    async fn a_row_sharing_only_common_terms_is_not_proposed() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-common-terms";
+        let (common, rare) = seed_common_and_rare(&store, agent).await;
+
+        let (all_terms, _) = lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 1.0).await;
+        let (rare_terms, _) = lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 0.10).await;
+
+        assert_eq!(all_terms.ids.len(), common.len() + 1, "with every term each row is proposed");
+        assert_eq!(rare_terms.ids, vec![rare]);
+    }
+
+    #[test]
+    fn a_term_is_measured_against_the_rows_in_the_query_language() {
+        assert_eq!(reference_rows(Some(22), 48), 22);
+    }
+
+    #[test]
+    fn without_a_query_language_a_term_is_measured_against_every_row() {
+        assert_eq!(reference_rows(None, 48), 48);
+    }
+
+    #[test]
+    fn without_rows_in_the_query_language_a_term_is_measured_against_every_row() {
+        assert_eq!(reference_rows(Some(0), 48), 48);
+    }
+
+    #[tokio::test]
+    async fn a_word_common_only_in_the_query_language_proposes_nothing() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-common-language";
+        let emb = unit_basis_embedding();
+        for i in 0..36 {
+            let id = insert_memory_row(&store, agent, &format!("an english row number {i}"), "semantic_fact", 3, 5.0, "active", emb.clone()).await;
+            set_lang(&store, id, "en").await;
+        }
+        let raro = insert_memory_row(&store, agent, "raroword handles the retry", "semantic_fact", 3, 5.0, "active", emb.clone()).await;
+        set_lang(&store, raro, "en").await;
+        let mut spanish = Vec::new();
+        for content in ["se cayó alfa", "se cayó beta", "se cayó gama"] {
+            let id = insert_memory_row(&store, agent, content, "semantic_fact", 3, 5.0, "active", emb.clone()).await;
+            set_lang(&store, id, "es").await;
+            spanish.push(id);
+        }
+
+        // `se` is in 3 of 40 rows, under a tenth of the index, but in 3 of
+        // the 3 Spanish ones.
+        let (ids, _) = lexical_candidates(&store, "¿Qué se rompió en raroword?", &only(agent), None, 20, false, 0.10).await;
+
+        assert_eq!(ids.ids, vec![raro]);
+    }
+
+    async fn set_lang(store: &MemoryStore, id: i64, lang: &'static str) {
+        store.conn.call(move |c| c.execute("UPDATE memory SET lang = ?2 WHERE id = ?1", rusqlite::params![id, lang])).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_df_of_an_accented_query_term_is_found() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-common-accent";
+        for content in ["la configuración del núcleo", "otra configuracion", "nada que ver"] {
+            insert_memory_row(&store, agent, content, "semantic_fact", 3, 5.0, "active", unit_basis_embedding()).await;
+        }
+
+        let df = store
+            .conn
+            .call(|c| -> Result<_, rusqlite::Error> { document_frequencies(c, &df_terms("CONFIGURACIÓN del Núcleo")) })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            df,
+            HashMap::from([("configuracion".to_string(), 2), ("del".to_string(), 1), ("nucleo".to_string(), 1)])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_df_of_a_cyrillic_query_term_is_found() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-common-cyrillic";
+        for content in ["чай с лимоном", "Чай", "nada que ver"] {
+            insert_memory_row(&store, agent, content, "semantic_fact", 3, 5.0, "active", unit_basis_embedding()).await;
+        }
+
+        let df = store.conn.call(|c| -> Result<_, rusqlite::Error> { document_frequencies(c, &df_terms("ЧАЙ")) }).await.unwrap();
+
+        assert_eq!(df, HashMap::from([("чай".to_string(), 2)]));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_vocabulary_keeps_todays_candidates() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-common-unreadable";
+        seed_common_and_rare(&store, agent).await;
+        // A table of the vocabulary's name without its columns: the `CREATE
+        // ... IF NOT EXISTS` keeps it, and reading a term's `doc` fails.
+        store.conn.call(|c| c.execute_batch("CREATE TEMP TABLE memory_fts_terms (unrelated)")).await.unwrap();
+
+        let (every_term, _) = lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 1.0).await;
+        let (unreadable, _) = lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 0.10).await;
+
+        assert_eq!(unreadable.ids.len(), 12);
+        assert_eq!(unreadable.ids, every_term.ids);
+    }
+
+    #[tokio::test]
+    async fn a_ratio_of_one_never_reads_the_vocabulary() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-common-unread";
+        seed_common_and_rare(&store, agent).await;
+        let vocabulary_open = || {
+            store.conn.call(|c| -> Result<i64, rusqlite::Error> {
+                c.query_row("SELECT count(*) FROM sqlite_temp_master WHERE name = 'memory_fts_terms'", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            })
+        };
+
+        lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 1.0).await;
+        assert_eq!(vocabulary_open().await.unwrap(), 0);
+        lexical_candidates(&store, "comun raroword", &only(agent), None, 20, false, 0.10).await;
+        assert_eq!(vocabulary_open().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lexical_only_row_keeps_its_cosine_and_adds_its_bm25() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let emb = off_axis_embedding();
+        let agent = "agent-bm25-lexical";
+        let id = insert_memory_row(&store, agent, "lexical row", "semantic_fact", 3, 5.0, "active", emb).await;
+        let query = unit_basis_embedding();
+        let cfg = with_bm25_weight(0.5);
+        let now = TimestampMs::now();
+
+        let (plain, _) =
+            score_lexical_candidates(&store, &query, &only(agent), None, &[id], &cfg, now, &HashSet::new(), &HashMap::new()).await;
+        let bm25 = HashMap::from([(id, 0.6)]);
+        let (with_bm25, _) = score_lexical_candidates(&store, &query, &only(agent), None, &[id], &cfg, now, &HashSet::new(), &bm25).await;
+
+        assert_eq!(with_bm25[0].distance.to_bits(), plain[0].distance.to_bits());
+        assert!(with_bm25[0].score > plain[0].score, "{} vs {}", with_bm25[0].score, plain[0].score);
+    }
+
+    #[tokio::test]
+    async fn knn_one_orders_its_window_with_the_bm25_term() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-bm25-knn";
+        let closer = insert_memory_row(&store, agent, "closer", "semantic_fact", 3, 5.0, "active", unit_basis_embedding()).await;
+        let worded = insert_memory_row(&store, agent, "worded", "semantic_fact", 3, 5.0, "active", off_axis_embedding()).await;
+        let now = TimestampMs::now();
+        let bm25 = HashMap::from([(worded, 1.0)]);
+
+        let without = knn_one(&store, &unit_basis_embedding(), &only(agent), None, 2, &ScoringConfig::DEFAULT, now, &HashSet::new(), &bm25)
+            .await
+            .unwrap();
+        let with = knn_one(&store, &unit_basis_embedding(), &only(agent), None, 2, &with_bm25_weight(0.9), now, &HashSet::new(), &bm25)
+            .await
+            .unwrap();
+
+        assert_eq!(without.hits[0].id, closer);
+        assert_eq!(with.hits[0].id, worded);
+    }
+
+    #[tokio::test]
+    async fn no_bm25_term_without_query_text_or_lexical_channel() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let agent = "agent-bm25-off";
+        for (content, emb) in [("nearest offtok", unit_basis_embedding()), ("further offtok", off_axis_embedding())] {
+            insert_memory_row(&store, agent, content, "semantic_fact", 3, 5.0, "active", emb).await;
+        }
+        let w = 0.5;
+        let search = |text: Option<&'static str>, scope: SearchScope, cfg: ScoringConfig| {
+            let store = store.clone();
+            async move {
+                search_all_memories_inner(&store, &unit_basis_vec(), text, agent, scope, 10, &cfg).await.unwrap().0
+            }
+        };
+
+        for (text, scope) in [
+            (None, SearchScope::all_default()),
+            (Some("offtok"), SearchScope { lexical: None, ..SearchScope::all_default() }),
+        ] {
+            let off = search(text, scope.clone(), with_bm25_weight(0.0)).await;
+            let on = search(text, scope, with_bm25_weight(w)).await;
+            assert_eq!(on.iter().map(|h| h.id).collect::<Vec<_>>(), off.iter().map(|h| h.id).collect::<Vec<_>>());
+            for (a, b) in on.iter().zip(&off) {
+                assert!((a.score - (1.0 - w) * b.score).abs() < 1e-12, "{} vs (1-w)·{}", a.score, b.score);
+            }
+        }
     }
 }

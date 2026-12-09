@@ -1301,6 +1301,27 @@ async fn a_daemon_keeps_each_session_across_a_restart_and_reports_them() {
 }
 
 #[tokio::test]
+async fn metrics_health_prints_the_weeks() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.home.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let daemon = sandbox.serve().await;
+    daemon.wait_until_ready().await;
+    session_hook(&sandbox, "session-start", json!({ "session_id": "session-h", "cwd": root, "source": "startup" }));
+    stop(&sandbox, &daemon).await;
+
+    let out = sandbox.run(&["metrics", "health", "--profile", "dev", "--weeks", "1"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).expect("the health report prints JSON");
+    let weeks = report["weeks"].as_array().expect("weeks");
+    assert_eq!(weeks.len(), 1, "{report}");
+    assert_eq!(weeks[0]["whole_summary"]["of"], 1, "the start asked for its context: {report}");
+    assert_eq!(weeks[0]["starts"], 1, "the hook recorded the start: {report}");
+    assert!(report["doctor"].get("errors").is_some() || report["doctor"].get("unknown").is_some(), "{report}");
+}
+
+#[tokio::test]
 async fn a_session_end_closes_the_session_and_what_follows_opens_another() {
     let sandbox = Sandbox::new();
     let root = sandbox.home.join("repo");

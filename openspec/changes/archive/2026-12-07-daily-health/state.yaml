@@ -1,0 +1,10 @@
+change: daily-health
+objective: "1"
+depends_on: []
+phase: archive
+artifacts:
+  plan: done  # aprobado por la persona el 2026-12-06
+  apply: done  # pasos 1 a 3, el arreglo de la ronda 1 y los tests que pidió la revisión
+  verify: done  # cierre en Windows; clawg review BLOCKED y después WARNINGS, cerrados; la copia de prod da los mismos números que un SQL propio
+  archive: done  # 2026-12-07
+updated: 2026-12-07

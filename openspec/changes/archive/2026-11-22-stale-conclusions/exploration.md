@@ -40,7 +40,7 @@ Lo que hace que esa señal funcione sobre documentos curados, cada uno con su di
 | El aviso cuenta pendientes, no atraso | `synthesis_nudge` (`crates/clawg-cli/src/mcp/tools.rs:730`), `SYNTHESIS_NUDGE_THRESHOLD = 20` (`:728`); `unreviewed_count` (`synthesis.rs:290`) | Cuenta lo que llegó tras la última revisión y no es import; no distingue lo que atrasa una conclusión |
 | El aviso de revisión cuenta pérdidas de fuente | `review_nudge` (`tools.rs:745`), `conclusions_to_review_count` (`synthesis.rs:315`): borrada en `deleted_at`, reemplazada en `last_modified_at`, y una purgada sólo antes de la primera revisión | Es el lugar natural de una razón nueva |
 | `synthesize` lista hasta 10 a revisar y 20 conclusiones | `REVIEW_LIMIT` (`synthesis.rs:60`), `CONCLUSIONS_LIMIT` (`:31`); `format_synthesis` (`tools.rs:643`) | Una razón nueva cabe en una línea de `review_line` (`tools.rs:634`) |
-| Los dos conteos corren en **cada** `recall_context` y cada `session-start` | `crates/clawg-cli/src/daemon/api/memories.rs:1086-1095`; las dos líneas salen en `crates/clawg-cli/src/hook.rs:259-260` | Un trabajo por conclusión ahí compite con todo lo demás en una sola conexión de SQLite (ver [read-connections](../../read-connections/exploration.md)) y con el plazo de 3 s de un hook |
+| Los dos conteos corren en **cada** `recall_context` y cada `session-start` | `crates/clawg-cli/src/daemon/api/memories.rs:1086-1095`; las dos líneas salen en `crates/clawg-cli/src/hook.rs:259-260` | Un trabajo por conclusión ahí compite con todo lo demás en una sola conexión de SQLite (ver [read-connections](../2026-12-08-read-connections/exploration.md)) y con el plazo de 3 s de un hook |
 
 ### Lo que el detector ya cubre
 

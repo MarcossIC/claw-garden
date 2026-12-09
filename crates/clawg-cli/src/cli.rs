@@ -337,8 +337,8 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         path: Option<PathBuf>,
         /// Claude Code only: how much of the memory protocol the block in the
-        /// user's `CLAUDE.md` holds, `full` (what setup writes unless told
-        /// otherwise), `short`, `lean` or `off`. Without it, setup keeps the
+        /// user's `CLAUDE.md` holds, `full`, `short`, `lean` (what setup
+        /// writes unless told otherwise) or `off`. Without it, setup keeps the
         /// variant chosen before.
         #[arg(long, value_name = "VARIANT", value_parser = parse_protocol, conflicts_with_all = ["remove", "local", "path"])]
         protocol: Option<Variant>,
@@ -783,12 +783,24 @@ pub enum MetricsAction {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Say whether clawg worked well every day, week by week: whether the
+    /// session before arrived whole when a session started, whether any save
+    /// failed, whether most sessions that saved left their summary, which
+    /// starts got no context, and what `clawg doctor` says now; as JSON.
+    Health {
+        /// How many weeks back, the newest first; each is the 7 days before
+        /// the next. `metrics.db` keeps 57 weeks.
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=57))]
+        weeks: u32,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 impl MetricsAction {
     pub fn profile(&self) -> &ProfileArg {
         match self {
-            MetricsAction::Report { profile, .. } | MetricsAction::Sessions { profile, .. } => profile,
+            MetricsAction::Report { profile, .. } | MetricsAction::Sessions { profile, .. } | MetricsAction::Health { profile, .. } => profile,
         }
     }
 }
@@ -2068,6 +2080,23 @@ mod tests {
         assert!(with_reviews);
         for refused in [&["--session", "s", "--by", "agent"][..], &["--by", "version"], &["--since", "soon"], &["--session", "s", "--with-reviews"]] {
             let args = [&["clawg", "metrics", "sessions"][..], refused].concat();
+            assert!(Cli::try_parse_from(args).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn metrics_health_parses_weeks() {
+        let Command::Metrics { action: MetricsAction::Health { weeks, .. } } = parse(&["clawg", "metrics", "health"]).command else {
+            panic!("metrics health")
+        };
+        assert_eq!(weeks, 2);
+        let Command::Metrics { action } = parse(&["clawg", "metrics", "health", "--weeks", "4", "--profile", "dev"]).command else {
+            panic!("metrics health")
+        };
+        assert_eq!(action.profile(), &ProfileArg { profile: Some("dev".into()) });
+        assert_eq!(action, MetricsAction::Health { weeks: 4, profile: ProfileArg { profile: Some("dev".into()) } });
+        for refused in [&["--weeks", "0"][..], &["--weeks", "58"], &["--weeks", "two"], &["--by", "day"]] {
+            let args = [&["clawg", "metrics", "health"][..], refused].concat();
             assert!(Cli::try_parse_from(args).is_err(), "{refused:?}");
         }
     }

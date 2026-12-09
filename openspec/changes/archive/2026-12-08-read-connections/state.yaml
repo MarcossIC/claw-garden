@@ -1,0 +1,11 @@
+change: read-connections
+objective: "transversal"
+depends_on: [knn-prefilter]
+phase: archive  # cerrado sin código el 2026-12-08: la espera venía de una consulta que recorría la tabla memory en cada registro, no de compartir la conexión
+artifacts:
+  exploration: done
+  plan: done  # la medición y la decisión de cerrar con D
+  apply: done  # sin código; la consulta se arregló aparte en 98bfce40 (0.109.1)
+  verify: done  # medición sobre el store real en sólo lectura, en Medición del plan
+  archive: done  # 2026-12-08
+updated: 2026-12-08

@@ -997,6 +997,10 @@ pub struct SweepIndex {
     pub mode: Mode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    /// The arm the run ranked with, apart from `tag`: a tag is the operator's
+    /// text and could spell the arm's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arm: Option<String>,
     pub model_id: String,
     pub git_sha: String,
     pub points: Vec<SweepPoint>,
@@ -1025,22 +1029,27 @@ pub fn sort_sweep_points(points: &mut [SweepPoint]) {
     });
 }
 
-/// Writes a sweep's curve index to `{out_dir}/{date}-{mode}[-{tag}]-sweep.json`
+/// `{date}-{mode}[-{tag}]-sweep[-{arm}].json`. The arm goes after `sweep`,
+/// where no tag reaches, so a full sweep's index ends in `-sweep.json`
+/// whatever it is tagged and an arm's never does.
+fn sweep_index_filename(index: &SweepIndex) -> String {
+    let config = match index.mode {
+        Mode::Fake => "fake",
+        Mode::Real => "real",
+    };
+    let tag = index.tag.as_deref().map(|tag| format!("-{tag}")).unwrap_or_default();
+    let arm = index.arm.as_deref().map(|arm| format!("-{arm}")).unwrap_or_default();
+    format!("{}-{config}{tag}-sweep{arm}.json", index.date)
+}
+
+/// Writes a sweep's curve index to `{out_dir}/`[`sweep_index_filename`]
 /// — the same no-clobber-unless-`--force` discipline [`write_json`] applies,
 /// for the same reason: this file is also a measurement artifact someone
 /// will read later, not a scratch file.
 pub fn write_sweep_index(index: &SweepIndex, out_dir: &Path, force: bool) -> Result<PathBuf, ReportError> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| ReportError::CreateDir { path: out_dir.to_path_buf(), source: e })?;
-    let config = match index.mode {
-        Mode::Fake => "fake",
-        Mode::Real => "real",
-    };
-    let filename = match &index.tag {
-        Some(tag) => format!("{}-{config}-{tag}-sweep.json", index.date),
-        None => format!("{}-{config}-sweep.json", index.date),
-    };
-    let path = out_dir.join(filename);
+    let path = out_dir.join(sweep_index_filename(index));
     if path.exists() && !force {
         return Err(ReportError::AlreadyExists { path });
     }
@@ -1963,6 +1972,8 @@ mod tests {
             importance_clamp_lo: 1.0,
             importance_clamp_hi: 10.0,
             cosine_floor: Some(0.8625),
+            bm25_weight: 0.3,
+            common_term_ratio: 0.1,
         };
         let path = write_json(&results, &out_dir, false).expect("write must succeed");
         let written = std::fs::read_to_string(&path).expect("must read back");
@@ -1975,6 +1986,8 @@ mod tests {
         assert_eq!(json["scoring_config"]["importance_clamp_lo"], 1.0);
         assert_eq!(json["scoring_config"]["importance_clamp_hi"], 10.0);
         assert_eq!(json["scoring_config"]["cosine_floor"], 0.8625);
+        assert_eq!(json["scoring_config"]["bm25_weight"], 0.3);
+        assert_eq!(json["scoring_config"]["common_term_ratio"], 0.1);
         std::fs::remove_dir_all(&out_dir).ok();
     }
 
@@ -2080,6 +2093,7 @@ mod tests {
             date: "2026-08-16".to_string(),
             mode: Mode::Real,
             tag: Some("floor-sweep".to_string()),
+            arm: None,
             model_id: "fake-embedder".to_string(),
             git_sha: "deadbee".to_string(),
             points: vec![sweep_point(0.55, Some(0.8625))],
@@ -2121,12 +2135,38 @@ mod tests {
     }
 
     #[test]
+    fn a_sweep_arm_is_named_apart_from_any_tag() {
+        let index = |tag: Option<&str>, arm: Option<&str>| SweepIndex {
+            date: "2026-08-16".to_string(),
+            mode: Mode::Real,
+            tag: tag.map(str::to_string),
+            arm: arm.map(str::to_string),
+            model_id: "fake-embedder".to_string(),
+            git_sha: "deadbee".to_string(),
+            points: Vec::new(),
+        };
+        assert_eq!(sweep_index_filename(&index(None, None)), "2026-08-16-real-sweep.json");
+        assert_eq!(sweep_index_filename(&index(Some("t"), None)), "2026-08-16-real-t-sweep.json");
+        assert_eq!(sweep_index_filename(&index(None, Some("lexical-only"))), "2026-08-16-real-sweep-lexical-only.json");
+        assert_eq!(sweep_index_filename(&index(Some("t"), Some("lexical-only"))), "2026-08-16-real-t-sweep-lexical-only.json");
+        assert_ne!(
+            sweep_index_filename(&index(Some("lexical-only"), None)),
+            sweep_index_filename(&index(None, Some("lexical-only"))),
+            "a full sweep tagged with the arm's name keeps its own index"
+        );
+        let json = serde_json::to_value(index(None, Some("lexical-only"))).expect("must serialize");
+        assert_eq!(json["arm"], "lexical-only");
+        assert!(serde_json::to_value(index(None, None)).expect("must serialize").get("arm").is_none());
+    }
+
+    #[test]
     fn write_sweep_index_writes_the_expected_filename() {
         let out_dir = crate::test_temp::temp_path("sweep");
         let index = SweepIndex {
             date: "2026-08-16".to_string(),
             mode: Mode::Real,
             tag: Some("floor-sweep".to_string()),
+            arm: None,
             model_id: "fake-embedder".to_string(),
             git_sha: "deadbee".to_string(),
             points: vec![sweep_point(0.55, Some(0.8625))],

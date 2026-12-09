@@ -355,7 +355,7 @@ Las migraciones pendientes de un arranque MUST aplicarse en una sola transacció
 
 ### Checksums fijados
 
-Los checksums de las migraciones publicadas (hoy V1–V34) MUST coincidir con una lista fija en el código (`PINNED`, `crates/clawg-core/src/memory/store/migrations.rs:44`). Cambiar una migración publicada MUST romper un test. Una migración nueva agrega su fila a la lista en el mismo commit.
+Los checksums de las migraciones publicadas (hoy V1–V35) MUST coincidir con una lista fija en el código (`PINNED`, `crates/clawg-core/src/memory/store/migrations.rs:44`). Cambiar una migración publicada MUST romper un test. Una migración nueva agrega su fila a la lista en el mismo commit.
 
 **Test:** `published_migration_checksums_are_pinned` (`migrations.rs`).
 
@@ -490,7 +490,7 @@ Un binario anterior a V25 MUST NOT abrir una base en V25: la rechaza sin tocarla
 La decisión es pura (`schema_plan`, `backup.rs:93`). `MemoryStore::open` MUST calcularla antes de cualquier pragma y antes del runner (`check_schema`, `crates/clawg-core/src/memory/store/db.rs:418`, llamada en `db.rs:186`). Con `Newer` o `Diverged`, `open` MUST devolver `MemoryError::SchemaNewer` o `MemoryError::SchemaDiverged` (`crates/clawg-core/src/memory/store/error.rs:58` y `:64`) y MUST NOT escribir nada en `memory.db`. Los mensajes MUST decir las versiones, que nada cambió, y qué hacer: instalar la versión que la escribió o `clawg restore` de un backup anterior.
 
 #### Escenario: base más nueva
-- GIVEN una base en la última versión del binario, N (hoy V34), con una fila N + 1 agregada en `refinery_schema_history`
+- GIVEN una base en la última versión del binario, N (hoy V35), con una fila N + 1 agregada en `refinery_schema_history`
 - WHEN se abre
 - THEN el error es `SchemaNewer { db: N + 1, binary: N }`, nombra `clawg restore`, y `memory.db` es byte a byte igual
 
@@ -1333,6 +1333,8 @@ Un binario anterior a V31 MUST NOT abrir una base en V31: la rechaza sin tocarla
 
 V22 (`crates/clawg-core/migrations/V22__memory_lang.sql`) MUST agregar a `memory` la columna `lang` (NULL o `en`, `es`, `und`, con un `CHECK`), el índice parcial `idx_memory_lang` sobre las filas vivas y `idx_memory_lang_unset` sobre las filas sin clasificar, sin cambiar ninguna fila. Ningún trigger de `memory` lee la columna. Cada fila que inserten el save (`PreparedRow`) y la importación MUST llevar el idioma que `detect` da sobre su propio texto ya enmascarado (`und` si indeciso; `column_value`, `language.rs:119`). El mantenimiento MUST clasificar las filas con `lang` NULL, borradas incluidas, por tandas de a lo sumo 500 (`LANG_BATCH`, `crates/clawg-core/src/memory/upkeep/maintenance.rs:160`), cada una en su transacción, sin cambiar `content`, `content_hash`, `last_modified_at`, `update_count` ni `memory_fts`, hasta que no quede ninguna (`classify_languages`, `maintenance.rs:168`). MUST NOT tocar `episodic_trajectory` ni `procedural_skill`.
 
+V35 (`crates/clawg-core/migrations/V35__memory_lang_every_status.sql`) MUST rehacer `idx_memory_lang` sobre `(lang, deleted_at)` y todas las filas no borradas, con cualquier `status`, sin cambiar ninguna fila. La cuenta de filas de un idioma con la que el filtro de términos comunes mide cada término (`rows_written_in`, `crates/clawg-core/src/memory/store/fts_vocabulary.rs`) cuenta también las versiones `superseded`, como las guarda `memory_fts`, y MUST leerse sólo del índice, sin recorrer `memory`; la cuenta de saves de `count_saves_in` MUST seguir leyendo el índice. La vuelta atrás es la definición de V22: `DROP INDEX idx_memory_lang; CREATE INDEX idx_memory_lang ON memory (lang) WHERE deleted_at IS NULL AND status IN ('active', 'disputed'); DELETE FROM refinery_schema_history WHERE version = 35;`.
+
 #### Escenario: una base anterior
 - GIVEN una base en V21 con filas en los dos idiomas, sin autor, con claves, borradas y reemplazadas
 - WHEN la abre `MemoryStore::open`
@@ -1346,7 +1348,7 @@ V22 (`crates/clawg-core/migrations/V22__memory_lang.sql`) MUST agregar a `memory
 - WHEN se guarda un texto en español de tres piezas
 - THEN cada pieza tiene `lang = 'es'`
 
-**Test:** `a_store_from_before_the_language_column_keeps_its_rows_and_gains_it` (`db.rs`); `published_migration_checksums_are_pinned` con V22 (`migrations.rs`); `a_save_records_the_language_of_each_row` (`store_insert.rs`); `the_maintenance_pass_classifies_rows_without_a_language` y `classifying_leaves_content_and_modification_alone` (`maintenance.rs`); `counting_by_language_uses_its_index` (`language.rs`, el plan de consulta sin `TEMP B-TREE` ni `SCAN memory`). La migración por `clawg update` la recorren los escenarios de `tests/binary.rs` sobre un store con migraciones pendientes, que ahora llegan a V22; no hay uno propio desde V21.
+**Test:** `a_store_from_before_the_language_column_keeps_its_rows_and_gains_it` (`db.rs`); `published_migration_checksums_are_pinned` con V22 (`migrations.rs`); `a_save_records_the_language_of_each_row` (`store_insert.rs`); `the_maintenance_pass_classifies_rows_without_a_language` y `classifying_leaves_content_and_modification_alone` (`maintenance.rs`); `counting_by_language_uses_its_index` (`language.rs`, el plan de consulta sin `TEMP B-TREE` ni `SCAN memory`); `the_rows_in_a_language_are_counted_from_an_index` (`fts_vocabulary.rs`, el índice de cobertura) y la fila de V35 en `published_migration_checksums_are_pinned`. La migración por `clawg update` la recorren los escenarios de `tests/binary.rs` sobre un store con migraciones pendientes, que ahora llegan a V22; no hay uno propio desde V21.
 
 #### Vuelta atrás de V22
 

@@ -5518,20 +5518,20 @@ mod tests {
                     })
                     .await;
             });
-            crate::daemon::lifecycle::write_state(
-                data_dir,
-                &crate::daemon::lifecycle::DaemonState {
-                    pid: std::process::id(),
-                    port: Some(port),
-                    unix_socket: false,
-                    profile: "dev".into(),
-                    version: env!("CARGO_PKG_VERSION").into(),
-                    started_at_ms: 0,
-                },
-            )
-            .expect("write state");
-            crate::daemon::lifecycle::write_token(data_dir, token).expect("write token");
+            publish(data_dir, port, token);
             Self { _store: tempfile::tempdir().expect("tempdir"), stop: Some(stop), served }
+        }
+
+        /// Publishes a daemon that is gone: its port stays bound by the
+        /// returned socket, which takes no connections. A port merely closed
+        /// could be handed to another test's listener, and a bridge would
+        /// reach that daemon instead and be refused its token.
+        fn stopped(data_dir: &std::path::Path, token: &str) -> tokio::net::TcpSocket {
+            let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+            socket.bind(([127, 0, 0, 1], 0).into()).expect("bind");
+            let port = socket.local_addr().expect("addr").port();
+            publish(data_dir, port, token);
+            socket
         }
 
         fn with_store(mut self, store: tempfile::TempDir) -> Self {
@@ -5546,6 +5546,23 @@ mod tests {
             }
             let _ = (&mut self.served).await;
         }
+    }
+
+    /// Writes the state and token files `clawg serve` leaves in `data_dir`.
+    fn publish(data_dir: &std::path::Path, port: u16, token: &str) {
+        crate::daemon::lifecycle::write_state(
+            data_dir,
+            &crate::daemon::lifecycle::DaemonState {
+                pid: std::process::id(),
+                port: Some(port),
+                unix_socket: false,
+                profile: "dev".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                started_at_ms: 0,
+            },
+        )
+        .expect("write state");
+        crate::daemon::lifecycle::write_token(data_dir, token).expect("write token");
     }
 
     /// A bridge that found its daemon through the files in `data_dir`.
@@ -5656,9 +5673,8 @@ mod tests {
     #[tokio::test]
     async fn a_daemon_stopped_mid_session_is_reported_without_starting_one() {
         let data = tempfile::tempdir().expect("tempdir");
-        let a = Published::start(data.path(), "token-of-a").await;
+        let _gone = Published::stopped(data.path(), "token-of-a");
         let b = bridge_from(data.path());
-        a.stop().await;
 
         let saved = b.save_here("agent", save_args("nobody hears this")).await.unwrap();
         assert!(is_error(&saved));

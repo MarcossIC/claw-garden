@@ -10,6 +10,8 @@ Fuente de verdad del comportamiento actual de la recuperación: el corte relativ
 - [agent-sharing](../../changes/archive/2026-10-14-agent-sharing/proposal.md), archivado el 2026-10-14 (sólo "Hits de otros agentes" y los cambios de agente en "El bono respeta el scope" y en "Línea de hit en `recall_context`").
 - [project-indexing](../../changes/archive/2026-10-15-project-indexing/proposal.md), archivado el 2026-10-15 (sólo "El piso de coseno", "Indexar un proyecto no cambia la búsqueda de memorias", el valor de `RELEVANCE_RATIO` y la medición con pooling mean en "Medición del contexto").
 - [memory-rank-fusion](../../changes/archive/2026-10-17-memory-rank-fusion/proposal.md), archivado el 2026-10-17 (sólo "Definiciones", "Corte relativo en `POST /v1/search`" y "Cliente HTTP y herramienta `search_memory`").
+- [memory-score-fusion](../../changes/archive/2026-12-07-memory-score-fusion/plan.md) (sólo "El BM25 del canal léxico entra al score", las definiciones de peso BM25, BM25 normalizado y ancla BM25, y el cambio en «Fila de score 0»).
+- [lexical-common-terms](../../changes/archive/2026-12-08-lexical-common-terms/plan.md), archivado el 2026-12-08 (sólo "El canal léxico de memorias deja fuera los términos comunes", la definición de término común, el valor por defecto del peso BM25 y que el término no sume bajo el piso de coseno).
 - [context-budget](../../changes/archive/2026-10-17-context-budget/proposal.md), archivado el 2026-10-17 (desde "El prompt cumple el presupuesto" hasta "Un workspace más grande que el presupuesto se entrega y se dice", hoy «SC5. Lo que escribió la persona no se corta», y lo que esos apartados cambian en "Definiciones", "`recall_context` deja afuera los ceros", los conflictos, "Medición del contexto" e "Invariantes").
 - [memory-protocol](../../changes/archive/2026-10-17-memory-protocol/proposal.md), archivado el 2026-10-17 (sólo el texto en inglés de "Una NOTE por bloque de conflictos" y de la línea de omitidos en "Orden y tope de los conflictos").
 - [conflict-candidates](../../changes/archive/2026-10-18-conflict-candidates/proposal.md), archivado el 2026-10-18 (sólo el texto de "Una NOTE por bloque de conflictos" y qué es un "Par de conflicto").
@@ -31,7 +33,8 @@ Fuente de verdad del comportamiento actual de la recuperación: el corte relativ
 ## Definiciones
 
 - **Hit exacto:** hit cuya fila recibió el bono léxico en esta búsqueda, es decir, `RawHit.lexical_match` (`crates/clawg-core/src/memory/retrieval/score.rs:28-30`), una fila de `memory` que está en los matches de identificador de la consulta. Viaja en cada hit como `exact`.
-- **Fila de score 0:** hit no exacto cuyo score es 0, porque su coseno queda bajo el piso (`rescale_cosine`, `crates/clawg-core/src/memory/retrieval/score.rs:219`) y no tiene el identificador de la consulta. Vuelve sólo porque el pool tenía lugar. Un hit exacto lleva el bono y nunca vale 0 mientras esté vivo.
+- **Fila de score 0:** hit no exacto cuyo score es 0, porque su coseno queda bajo el piso (`rescale_cosine`, `crates/clawg-core/src/memory/retrieval/score.rs`), no tiene el identificador de la consulta. El término BM25 no la saca de 0: sólo suma cuando el coseno re-escalado es mayor que 0. Vuelve sólo porque el pool tenía lugar. Un hit exacto lleva el bono y nunca vale 0 mientras esté vivo.
+- **Término común:** un término de la consulta que está en más de `r × N` filas de `memory_fts`, con `N` las filas vivas de `memory` escritas en el idioma de la consulta (`memory.lang`; `language::detect` para la consulta), o todas las filas del índice si la consulta no tiene idioma o ninguna fila lo tiene (`reference_rows`), y `r` el umbral de términos comunes (`ScoringConfig.common_term_ratio`, `crates/clawg-core/src/memory/retrieval/score.rs`). Nunca es común un identificador (`is_identifier`, `crates/clawg-core/src/memory/retrieval/search.rs`), una pieza de un nombre escrito con guiones o puntos, como `claw-garden` o `main.rs` (`name_pieces`), un término que está en una sola fila ni uno que el índice no tiene. Las filas se cuentan en todo el índice, de todos los agentes y proyectos y con las versiones `superseded`: es una estadística, no muestra contenido.
 - **Frase de abstención:** `no relevant memories for this query: N searched, none close enough to show` (`NO_RELEVANT_MEMORIES` y `nothing_relevant`, `crates/clawg-cli/src/mcp/tools.rs:78-86`), con `N` el número de hits que la búsqueda trajo y no se muestran. Distingue «hay memorias y ninguna se acerca» de `no memories found`, que es un alcance sin nada.
 - **Corte relativo con ratio r (`shown_hits`, `crates/clawg-cli/src/relevance.rs:36`):** sobre hits ordenados mejor primero, cada uno con su score y su marca de exacto, pasa todo hit exacto, aunque quede detrás de uno cortado. Una fila de score 0 no pasa nunca y no cuenta para `MIN_SHOWN_HITS` (`relevance.rs:44-46`). Un hit no exacto con score mayor que 0 pasa si está entre los `MIN_SHOWN_HITS` primeros no exactos que puntuaron o si su score es `>= r × mejor score no exacto`. Los que pasan conservan su orden. Sin scores, no queda ninguno. Sin hits exactos ni filas de score 0, el resultado es el de cortar por prefijo: los primeros mientras la posición sea menor que `MIN_SHOWN_HITS` o el score sea `>= r × mejor`.
 - **`RELEVANCE_RATIO` (`relevance.rs:19`):** 0,35. El ratio que usa el puente MCP y que pide el cliente HTTP. Medido con `rag-eval --real --agent-view` sobre vectores con pooling mean, cuyo mejor score tiene mediana 0,19: con 0,35 `search_memory` muestra el recuerdo esperado en 36 de 46 consultas con 764 tokens de media; con 0,6 eran 30 con 455 y con 0,2 son 37 con 894. El score del esperado (0,03–0,41) y el del resto (hasta 0,38) se superponen, por eso el corte es relativo.
@@ -50,6 +53,9 @@ Fuente de verdad del comportamiento actual de la recuperación: el corte relativ
 - **Presupuesto léxico:** `SearchScope.lexical`, 20 por defecto (`search.rs:43`).
 - **Candidato léxico:** fila de `memory` que trae el canal léxico: matchea la consulta en `memory_fts`, mejor primero por bm25, y cumple antes del `LIMIT` del presupuesto léxico los mismos predicados de estado (`active` o `disputed`), `deleted_at`, agente y proyecto que el canal denso (`LEXICAL_CANDIDATE_SQL`, `search.rs:743`). `memory_fts` pierde una fila sólo cuando se borra, así que sin el filtro de estado las versiones `superseded` de un tema, casi el texto de la vigente, gastarían el presupuesto y la dejarían afuera. La consulta MUST recorrer los matches de `memory_fts` y leer `memory` por rowid, no al revés. **Tests:** `superseded_versions_do_not_spend_the_lexical_budget` y `the_lexical_candidate_query_is_driven_by_the_match` (`search.rs`).
 - **Bono léxico:** `ScoringConfig.lexical_bonus`, 1,0 por defecto (`crates/clawg-core/src/memory/retrieval/score.rs:190`).
+- **Peso BM25 (`w`):** `ScoringConfig.bm25_weight`, 0,1 por defecto (`score.rs`), elegido junto con el umbral de términos comunes midiendo los golden sintéticos y las búsquedas reales ([lexical-common-terms](../../changes/archive/2026-12-08-lexical-common-terms/plan.md)). La parte de la relevancia que el BM25 normalizado le toma al coseno re-escalado.
+- **Ancla BM25:** el idf medio de `memory_fts` ponderado por apariciones, con el idf de FTS5 (`ln((N − n + 0,5) / (n + 0,5))`, con piso en 1e-6) y `N` las filas del índice. Es lo que gana un término típico que aparece una vez en una fila de largo medio. Se lee de `fts5vocab` la primera vez que se busca con peso BM25 mayor que 0, se guarda para todos los clones del store y se vuelve a leer cuando el número de filas del índice cambió más del 10 % (`Bm25Anchor`, `crates/clawg-core/src/memory/store/bm25_anchor.rs`).
+- **BM25 normalizado (`bm25'`):** para un candidato léxico, `min(m / min(mejor + ancla, 6 × ancla), 1)`, con `m` la magnitud de su bm25 y `mejor` la del primer candidato de la consulta (`bm25_norm`, `score.rs`). Un mejor candidato que sólo es típico queda en 0,5. Sin ancla vale 0, y una fila que no es candidato léxico vale 0.
 - **Presupuesto del contexto:** el `budget` de `POST /v1/context`, en bytes del prompt (unos 4 por token): `DEFAULT_BUDGET` 8.000 y `MAX_BUDGET` 24.000 (`crates/clawg-core/src/memory/retrieval/prompt_builder.rs:64-66`). Cómo llega y se valida está en [`specs/mcp`](../mcp/spec.md).
 - **Hit candidato:** hit que el prompt de `recall_context` llevaría sin presupuesto: los de la búsqueda sin las filas del workspace ni las filas de score 0, cortados en `K_FINAL = 10` (`build_memory_prompt`, `prompt_builder.rs:170`; las filas del workspace salen en `:232`, las de score 0 en `:237` y el corte en `:239`).
 - **Hit mostrado:** hit candidato de `kind = memory` que el presupuesto dejó en RECENT o LONG-TERM, entero o recortado. Sin recorte, los hits mostrados son todos los candidatos de `memory`. El resumen de LAST SESSION ([«La última sesión»](#la-última-sesión)) no es hit candidato ni mostrado.
@@ -202,7 +208,7 @@ Un grupo son dos o más proyectos que una búsqueda lee a la vez; el puente lo a
 
 ## El score de un match suma el bono
 
-Para un hit marcado como match de identificador (`RawHit.lexical_match`, `score.rs:30`), `score()` (`score.rs:264`) MUST valer `(cos' + lexical_bonus) × max(piso_tier, decaimiento) × importancia × estado`, donde `cos'` es el coseno ya re-escalado contra el piso (la suma en `score.rs:277`). Para un hit sin match, MUST valer lo mismo que sin el bono.
+Para un hit marcado como match de identificador (`RawHit.lexical_match`), `score()` (`crates/clawg-core/src/memory/retrieval/score.rs`) MUST valer `(r + lexical_bonus) × max(piso_tier, decaimiento) × importancia × estado`, donde `r` es la relevancia de [«El BM25 del canal léxico entra al score»](#el-bm25-del-canal-léxico-entra-al-score), con `cos'` el coseno ya re-escalado contra el piso: `r = (1 − w) × cos' + w × bm25'` cuando `cos' > 0`, y `r = 0` cuando `cos' = 0`, tenga el `bm25'` que tenga; con `w = 0`, `r` es `cos'`. Para un hit sin match, MUST valer lo mismo que sin el bono.
 
 #### Escenario: el bono se suma después del piso
 - GIVEN un hit match con coseno bajo el piso (cos' = 0), tier 1, edad 0, importancia 1 y estado `active`
@@ -213,6 +219,62 @@ Para un hit marcado como match de identificador (`RawHit.lexical_match`, `score.
 - THEN el score es 0
 
 **Test:** `a_lexical_match_adds_the_bonus_after_the_floor`, `without_a_match_the_score_is_unchanged` y `a_match_outranks_a_closer_row_with_the_same_decay_and_importance` en `score.rs`; el literal, en `scoring_config_default_pins_the_shipped_ranking_literals`.
+
+## El BM25 del canal léxico entra al score
+
+`score()` MUST tomar como coseno de cada hit con `cos' > 0` el valor `(1 − w) × cos' + w × bm25'`, antes de sumar el bono léxico, y MUST dejar en 0 el de un hit con `cos' = 0`, tenga el `bm25'` que tenga: el término reordena lo que el embedder ya encuentra relacionado y nunca muestra una fila que comparte con la consulta sólo palabras, donde no se encontró nada relevante. Para un hit con `cos' > 0`: con el bono, `relevancia = (1 − w) × cos' + w × bm25' + bono`. Sin identificador la relevancia queda en [0, 1] para todo `w` en [0, 1], la escala del corte relativo y del piso. Con texto de consulta y el canal léxico encendido, la búsqueda MUST leer los candidatos léxicos con su bm25 antes del KNN, y MUST llevar el `bm25'` de cada uno al score de la fila, la traiga el canal denso o el léxico, antes de que `knn_one` ordene y recorte su ventana. Con `w = 0` la búsqueda MUST NOT leer el ancla.
+
+#### Escenario: peso 0
+- GIVEN `w = 0`
+- THEN el score de cualquier hit es bit a bit el de antes del término, tenga el `bm25'` que tenga
+
+#### Escenario: una fila sólo densa
+- GIVEN `w > 0` y una fila que el canal léxico no trajo
+- THEN su `bm25'` es 0 y su relevancia es `(1 − w) × cos'`
+
+#### Escenario: una fila sólo léxica
+- GIVEN `w > 0` y una fila que sólo trajo el canal léxico, con su coseno sobre el piso
+- THEN conserva su distancia real y su score suma su `bm25'`
+
+#### Escenario: una fila bajo el piso
+- GIVEN `w > 0` y una fila sin match de identificador, con `cos' = 0` y `bm25' = 1`
+- THEN su score es 0, y una búsqueda donde todas las filas están así dice que no hay nada relevante
+- AND la misma fila con match de identificador vale `lexical_bonus × max(piso_tier, decaimiento) × importancia × estado`, mayor que 0
+
+#### Escenario: sin texto o sin canal léxico
+- GIVEN `0 < w < 1` y una búsqueda sin texto de consulta, o con el canal léxico apagado (con `w = 1` todo hit sin bono vale 0 y el orden queda en el desempate)
+- THEN el orden es el de `w = 0` y cada score es `(1 − w)` veces el de `w = 0`
+
+**Tests:** `the_bm25_term_raises_the_score`, `a_row_below_the_cosine_floor_gets_no_bm25_term`, `a_match_below_the_cosine_floor_keeps_only_its_bonus`, `a_zero_bm25_weight_scores_exactly_as_before`, `relevance_without_an_identifier_stays_within_one`, `bm25_norm_is_half_when_the_best_match_is_typical`, `bm25_norm_is_capped_at_one` y `bm25_norm_is_zero_without_an_anchor` en `score.rs`; `the_bm25_anchor_is_the_occurrence_weighted_mean_idf`, `the_bm25_anchor_refreshes_when_the_index_grows` y `an_empty_index_has_no_anchor` en `bm25_anchor.rs`; `lexical_candidates_carry_their_bm25_in_bm25_order`, `a_dense_only_row_has_no_bm25_term`, `a_lexical_only_row_keeps_its_cosine_and_adds_its_bm25`, `knn_one_orders_its_window_with_the_bm25_term`, `no_bm25_term_without_query_text_or_lexical_channel`, `clones_share_one_bm25_anchor` y `a_zero_bm25_weight_never_reads_the_anchor` en `search.rs`; el literal, en `scoring_config_default_pins_the_shipped_ranking_literals`.
+
+## El canal léxico de memorias deja fuera los términos comunes
+
+Con un umbral `r` menor que 1, `lexical_candidates` (`search.rs`) MUST buscar con el OR de los términos de la consulta que no son comunes, tomados de toda la consulta en orden, cada uno una vez y a lo sumo 16 (`lexical_match_expression`). El término se compara con el índice plegado como lo pliega el tokenizer `unicode61 remove_diacritics 2`: en minúsculas, y sin marcas diacríticas sólo en las letras cuya base es una letra ASCII, así que `чай` conserva su `й`. El número de filas que tienen cada término sale de `fts5vocab` (`crates/clawg-core/src/memory/store/fts_vocabulary.rs`), en cada búsqueda, y se compara con las filas del idioma de la consulta: una palabra funcional del idioma con menos filas en el store está en pocas del total, pero en muchas de las suyas. MUST buscar con la expresión de siempre, los 16 primeros tokens (`fts_match_expression`), cuando `r` es 1, cuando todos los términos son comunes y cuando el número de filas no se pudo leer. Con `r = 1` el canal MUST NOT leer las cuentas del filtro: las filas de cada término, las del idioma ni las del índice. El ancla BM25 lee el vocabulario por su cuenta cuando el peso BM25 es mayor que 0 (ver la definición de ancla BM25). El valor por defecto es 0,10, elegido junto con el peso BM25. La búsqueda de docs, los matches de identificador y el buscador del visor no cambian.
+
+#### Escenario: una fila que sólo comparte palabras comunes
+- GIVEN `r = 0,10`, once filas con `comun` y una con `raroword`
+- WHEN la consulta es `comun raroword`
+- THEN el canal propone sólo la fila con `raroword`
+
+#### Escenario: una palabra común sólo en el idioma de la consulta
+- GIVEN `r = 0,10`, 37 filas en inglés (una con `raroword`) y 3 en español con `se`
+- WHEN la consulta es `¿Qué se rompió en raroword?`
+- THEN `se` es común (3 de 3 filas en español, aunque sean 3 de 40) y el canal propone sólo la fila con `raroword`
+
+#### Escenario: un nombre con guion
+- GIVEN `r = 0,10` y `claw` y `garden` en más del 10 % de las filas
+- WHEN la consulta es `who runs claw-garden`
+- THEN el canal busca por `claw` y `garden`, aunque cada palabra sola sea común
+
+#### Escenario: un término raro al final
+- GIVEN una consulta de 16 términos comunes y uno raro en el puesto 17
+- THEN el canal busca por el raro
+
+#### Escenario: sólo términos comunes
+- GIVEN una consulta cuyos términos son todos comunes
+- THEN el canal busca con los 16 primeros, como con `r = 1`
+
+**Tests:** `a_term_in_more_rows_than_the_ratio_is_left_out`, `a_term_at_the_ratio_stays`, `a_term_at_a_ratio_that_rounds_down_stays`, `a_term_in_one_row_is_never_common`, `an_identifier_is_never_common`, `a_term_the_index_lacks_stays`, `an_unreadable_vocabulary_keeps_todays_candidates`, `a_query_of_only_common_terms_keeps_todays_expression`, `a_rare_term_past_the_sixteenth_token_enters`, `at_most_sixteen_rare_terms_enter`, `a_repeated_rare_term_enters_once`, `a_common_term_is_found_with_accents_and_capitals`, `a_letter_outside_the_latin_script_keeps_its_diacritic`, `a_ratio_of_one_keeps_todays_expression`, `an_unreadable_df_keeps_todays_expression`, `the_terms_whose_df_is_read_are_the_folded_non_identifiers_once_each`, `a_row_sharing_only_common_terms_is_not_proposed`, `the_df_of_an_accented_query_term_is_found`, `the_df_of_a_cyrillic_query_term_is_found`, `a_ratio_of_one_never_reads_the_vocabulary`, `a_term_is_measured_against_the_rows_in_the_query_language`, `without_a_query_language_a_term_is_measured_against_every_row`, `without_rows_in_the_query_language_a_term_is_measured_against_every_row` y `a_word_common_only_in_the_query_language_proposes_nothing`, `the_pieces_of_a_hyphenated_name_are_never_common`, `the_pieces_of_a_dotted_name_are_never_common` y `a_word_out_of_a_name_can_still_be_common` en `search.rs`; `the_rows_holding_each_term_are_counted_once_per_row`, `the_rows_in_a_language_leave_out_the_deleted_ones` y `the_index_stores_an_accented_capitalized_word_folded` en `fts_vocabulary.rs`; el literal, en `scoring_config_default_pins_the_shipped_ranking_literals`.
 
 ## El piso de coseno
 
@@ -226,7 +288,7 @@ El valor está atado a la distribución de cosenos del embedder: al pooling mean
 
 ## La búsqueda premia el identificador exacto
 
-Con el canal léxico encendido y texto de consulta, `search_all_memories` MUST marcar como match de identificador cada fila que lo sea, venga del canal denso (`knn_one`, `search.rs:490`) o del léxico (`score_lexical_candidates`, `search.rs:1095`), y MUST sumar los matches a los candidatos léxicos aunque estén fuera del top denso o pasado el token 16. Los matches se calculan antes del `try_join!` de los canales (`search.rs:1229`).
+Con el canal léxico encendido y texto de consulta, `search_all_memories` MUST marcar como match de identificador cada fila que lo sea, venga del canal denso (`knn_one`, `search.rs:490`) o del léxico (`score_lexical_candidates`, `search.rs:1095`), y MUST sumar los matches a los candidatos léxicos aunque estén fuera del top denso o pasado el token 16. Los matches de identificador y los candidatos léxicos se calculan antes del KNN, uno detrás de otro en la conexión (`search_all_memories_inner`).
 
 #### Escenario: el identificador le gana a los hermanos
 - GIVEN 8 filas: 7 hermanos de coseno alto con `resolveLedger4812`, `resolveLedger4821`… y una fila de coseno más bajo que menciona `resolveLedger4182`
@@ -928,6 +990,7 @@ Con un proyecto indexado ([`specs/project-docs`](../project-docs/spec.md)), `sea
 - El ranking del core (`search_all_memories`, `hit_cmp`) no depende del corte ni de que las herramientas dejen afuera las filas de score 0: los dos sólo deciden cuánto de la lista recibe quien llama.
 - Las corridas de eval no registran accesos (`AccessTracker::inert`, `crates/clawg-core/src/eval_api.rs:503`).
 - Con `lexical_bonus = 0` el ranking es bit a bit el de antes del bono: es la forma de apagarlo sin tocar el canal léxico.
+- Con `bm25_weight = 0` el score de cada hit es bit a bit el de antes del término BM25, y la búsqueda no lee el ancla. Los candidatos léxicos de antes vuelven sólo con `common_term_ratio = 1` también: con un umbral menor el canal deja fuera los términos comunes, así que el ranking de antes pide los dos valores.
 - Los contadores ya guardados no se reescriben. Los accesos que se contaron de más antes de este comportamiento quedan como estaban.
 - El formato del prompt de `recall_context` no toca la búsqueda: la salida de `search_memory` es la misma, y el orden y los separadores de las secciones (`prompt_builder.rs:25-31`) y `K_FINAL` (`:57`) no dependen de él. El separador `=== ACTIVE CONFLICTS (review needed) ===` lo nombran las instrucciones del servidor y la doc de `resolve_conflict`.
 - Ninguna línea de un texto guardado empieza en la columna 0, ni en el prompt (hits, LAST SESSION y lados de ACTIVE CONFLICTS) ni en la sección AUTO de `workspace.md`. El margen sólo cambia cómo se imprime: las filas, sus ids, el ranking y la salida de `search_memory`, que ya aplana el texto en una línea, quedan igual.
