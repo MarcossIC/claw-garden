@@ -1348,10 +1348,12 @@ pub fn usage_telemetry(lang: Lang, files: &[SettingsFile], off_chosen: bool, dae
             let step = with_profile("clawg setup claude-code", profile);
             let message = match lang {
                 Lang::En => format!(
-                    "{path} runs clawg but does not send it Claude Code's usage telemetry: `clawg usage` has no cost and                      misses the requests outside the conversation until `{step}` turns it on"
+                    "{path} runs clawg but does not send it Claude Code's usage telemetry: `clawg usage` has no cost and \
+                     misses the requests outside the conversation until `{step}` turns it on"
                 ),
                 Lang::Es => format!(
-                    "{path} corre clawg pero no le manda la telemetría de uso de Claude Code: `clawg usage` no tiene el                      costo ni ve las peticiones fuera de la conversación hasta que `{step}` la encienda"
+                    "{path} corre clawg pero no le manda la telemetría de uso de Claude Code: `clawg usage` no tiene el \
+                     costo ni ve las peticiones fuera de la conversación hasta que `{step}` la encienda"
                 ),
             };
             vec![Finding::new("usage_telemetry", Severity::Info, "not_installed", message)
@@ -1366,10 +1368,12 @@ pub fn usage_telemetry(lang: Lang, files: &[SettingsFile], off_chosen: bool, dae
             }
             let message = match lang {
                 Lang::En => format!(
-                    "{path} sends Claude Code's usage telemetry to port {port}, and the running daemon is not on it:                      the requests are lost until the daemon starts on the profile's port"
+                    "{path} sends Claude Code's usage telemetry to port {port}, and the running daemon is not on it: \
+                     the requests are lost until the daemon starts on the profile's port"
                 ),
                 Lang::Es => format!(
-                    "{path} manda la telemetría de uso de Claude Code al puerto {port}, y el daemon que corre no está en                      él: las peticiones se pierden hasta que el daemon arranque en el puerto del perfil"
+                    "{path} manda la telemetría de uso de Claude Code al puerto {port}, y el daemon que corre no está en \
+                     él: las peticiones se pierden hasta que el daemon arranque en el puerto del perfil"
                 ),
             };
             vec![Finding::new("usage_telemetry", Severity::Info, "other_port", message)
@@ -2484,6 +2488,12 @@ mod tests {
         assert_eq!(missing[0].safe_next_step.as_deref(), Some("clawg setup claude-code --profile dev"));
         let es = usage_telemetry(Lang::Es, &user(with_telemetry(None)), false, DaemonPort::NotRunning, P);
         assert!(es[0].message.contains("no le manda la telemetría"), "{}", es[0].message);
+        for lang in [L, Lang::Es] {
+            for (endpoint, daemon) in [(None, DaemonPort::NotRunning), (Some(ours), DaemonPort::Running(None))] {
+                let said = &usage_telemetry(lang, &user(with_telemetry(endpoint)), false, daemon, P)[0].message;
+                assert!(!said.contains("  "), "one space between words: {said}");
+            }
+        }
 
         for daemon in [DaemonPort::Running(Some(40000)), DaemonPort::Running(None)] {
             let elsewhere = usage_telemetry(L, &user(with_telemetry(Some(ours))), false, daemon, P);
