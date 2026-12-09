@@ -8,10 +8,14 @@ pub(crate) fn indexed_rows(c: &rusqlite::Connection) -> rusqlite::Result<i64> {
     c.query_row("SELECT count(*) FROM memory_fts_docsize", [], |r| r.get(0))
 }
 
+/// The rows of `memory` not deleted and written in `?1`, `superseded`
+/// versions included, as `memory_fts` holds them.
+const ROWS_WRITTEN_IN_SQL: &str = "SELECT count(*) FROM memory WHERE lang = ?1 AND deleted_at IS NULL";
+
 /// The live rows of `memory` written in `lang` (`en`, `es`), by the
 /// language its save was detected in.
 pub(crate) fn rows_written_in(c: &rusqlite::Connection, lang: &str) -> rusqlite::Result<i64> {
-    c.query_row("SELECT count(*) FROM memory WHERE lang = ?1 AND deleted_at IS NULL", [lang], |r| r.get(0))
+    c.query_row(ROWS_WRITTEN_IN_SQL, [lang], |r| r.get(0))
 }
 
 /// Creates, once per connection, the `fts5vocab` table over `memory_fts`
@@ -74,6 +78,21 @@ mod tests {
         .unwrap();
         assert_eq!(rows_written_in(&c, "es").unwrap(), 2);
         assert_eq!(rows_written_in(&c, "en").unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_rows_in_a_language_are_counted_from_an_index() {
+        let store = crate::memory::MemoryStore::new_for_test().await.unwrap();
+        let plan: Vec<String> = store
+            .conn
+            .call(|c| {
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {ROWS_WRITTEN_IN_SQL}"))?;
+                let rows = stmt.query_map(["es"], |r| r.get::<_, String>(3))?;
+                rows.collect::<rusqlite::Result<_>>()
+            })
+            .await
+            .unwrap();
+        assert!(plan.iter().any(|d| d.contains("COVERING INDEX idx_memory_lang ")), "{plan:?}");
     }
 
     #[test]
