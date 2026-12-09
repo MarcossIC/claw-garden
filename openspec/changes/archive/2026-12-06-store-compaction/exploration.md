@@ -2,7 +2,7 @@
 
 | Objetivo | Tamaño | Depende de | Estado |
 |---|---|---|---|
-| transversal (el store sano a largo plazo, objetivos 1 y 3) | L: reescribe filas guardadas de `memory_vectors` y del índice de docs, aunque no cambie su contenido | el paso 0, abajo; se coordina con [read-connections](../../read-connections/exploration.md) (57) y con [docs-index-footprint](../2026-12-06-docs-index-footprint/exploration.md) (148) | exploración (borrador) |
+| transversal (el store sano a largo plazo, objetivos 1 y 3) | L: reescribe filas guardadas de `memory_vectors` y del índice de docs, aunque no cambie su contenido | el paso 0, abajo; se coordina con [read-connections](../2026-12-08-read-connections/exploration.md) (57) y con [docs-index-footprint](../2026-12-06-docs-index-footprint/exploration.md) (148) | exploración (borrador) |
 
 **Tesis:** el archivo `memory.db` crece aunque lo guardado no crezca, porque una tabla `vec0` de sqlite-vec 0.1.9 nunca reutiliza el lugar de un vector borrado salvo en su último bloque, y el índice de docs borra y reinserta pasajes cada vez que un archivo cambia. El cambio agrega al mantenimiento diario una compactación que se dispara sólo cuando una tabla `vec0` usa menos de la mitad de su capacidad: reinserta los vectores vivos con su mismo `rowid`, y con eso los bloques viejos se liberan y sus páginas vuelven a la lista libre de SQLite, que las reutiliza. No cambia ningún resultado de búsqueda. Devolver al disco lo que ya se acumuló es una decisión aparte (abajo), porque necesita un `VACUUM`.
 

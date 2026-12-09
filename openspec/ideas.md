@@ -65,7 +65,7 @@ Ideas y afirmaciones contrastadas con el código. Las descartadas quedan con su 
 | El re-key une ámbitos sin reconciliar temas ni duplicados | project-clone-identity (30) |
 | El re-embebido de arranque es todo o nada y se repite en cada arranque | model-reembed (17) |
 | LAST SESSION y RECENT recorren todas las filas vivas, o todas las del agente, en cada contexto y en cada `session-start`: ningún índice cubre `memory_type` ni `created_at` | query-plans (56), archivado |
-| Una operación larga en la única conexión de SQLite frena guardados, búsquedas y hooks, y un `/health` que vence deja su consulta en la cola | read-connections (57); el backup corre en su propia conexión desde `b1f22f3` |
+| Una operación larga en la única conexión de SQLite frena guardados, búsquedas y hooks, y un `/health` que vence deja su consulta en la cola | [read-connections](changes/archive/2026-12-08-read-connections/plan.md) (57, archivado sin código el 2026-12-08: los arranques vencidos venían de una consulta del registro que recorría `memory`, arreglada en 0.109.1); el backup corre en su propia conexión desde `b1f22f3` |
 | Una fila `superseded` conserva su vector y ocupa la ventana del KNN en las consultas sobre su tema | knn-prefilter (37) |
 | Un save largo corre un KNN completo del detector por pedazo | save-bounds (54) |
 | El `checkpoint` del apagado puede esperar hasta 5 s si otro proceso tiene una lectura en curso | shutdown-budget (55) |

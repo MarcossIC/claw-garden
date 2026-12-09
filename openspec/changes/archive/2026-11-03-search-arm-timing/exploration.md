@@ -9,7 +9,7 @@
 ## Problema (verificado contra el código)
 
 - `search_all_memories_inner` corre los brazos con `tokio::try_join!` (`crates/clawg-core/src/memory/search.rs:1304-1359`). Cada uno toma `started` antes de su primera espera (`:1308`, `:1320`, `:1332`, `:1351`) y lo cierra al volver (`:1311`, `:1323`, `:1335`, `:1353`).
-- Todos van a la misma cola: `knn_one` llama a `store.conn.call` (`search.rs:564-566`), y `tokio-rusqlite` atiende en orden con un solo hilo (ver [read-connections](../../read-connections/exploration.md), primera tabla de premisas).
+- Todos van a la misma cola: `knn_one` llama a `store.conn.call` (`search.rs:564-566`), y `tokio-rusqlite` atiende en orden con un solo hilo (ver [read-connections](../2026-12-08-read-connections/exploration.md), primera tabla de premisas).
 - Por eso `knn_episodic` incluye la ejecución de `knn_memory`, `knn_skill` la de los dos, y `lexical` la de los tres, más el puntaje de sus candidatos (`:1401`). Cada brazo suma además lo que otras llamadas tuvieran en la cola.
 - `try_join!` no da paralelismo. El comentario de `:1288-1290` ya lo dice de otro brazo: «All arms share one connection, so nothing ran in parallel to lose».
 - `docs/reference/data-profiles.md:18` y `openspec/specs/metrics/spec.md:164` lo presentan como la duración de cada brazo, sin esa salvedad.
