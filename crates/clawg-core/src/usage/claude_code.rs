@@ -34,6 +34,8 @@ pub struct Response {
     pub subagent_id: Option<String>,
     pub client_version: Option<String>,
     pub tokens: Tokens,
+    /// The request the client made for it, which its telemetry names too.
+    pub request_id: Option<String>,
     /// The folder the session ran in, to find its project; never stored.
     pub cwd: Option<String>,
 }
@@ -179,6 +181,7 @@ fn response_of(
         subagent_id,
         client_version: id_in(line, "version").map(str::to_string),
         tokens: tokens_of(usage),
+        request_id: id_in(line, "requestId").map(str::to_string),
         cwd: line.get("cwd").and_then(Value::as_str).map(str::to_string),
     })
 }
@@ -345,6 +348,20 @@ mod tests {
         assert_eq!(response.client_version.as_deref(), Some("2.1.330"));
         assert_eq!(response.tokens.output, Some(120));
         assert_eq!(response.cwd.as_deref(), Some("/work/app"));
+    }
+
+    #[test]
+    fn a_response_keeps_its_request_id() {
+        let mut line = assistant("msg_9", text("hi"), usage());
+        line["requestId"] = json!("req_011ChrtWFxARC9ostG1tHchR");
+        let mut odd = assistant("msg_10", text("hi"), usage());
+        odd["requestId"] = json!("two words");
+
+        let read = read(&lines(&[line, odd]), SOURCE, 0);
+
+        let ids: Vec<Option<&str>> =
+            read.responses.iter().map(|r| r.request_id.as_deref()).collect();
+        assert_eq!(ids, [Some("req_011ChrtWFxARC9ostG1tHchR"), None]);
     }
 
     #[test]

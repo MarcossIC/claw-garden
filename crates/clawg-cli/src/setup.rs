@@ -28,6 +28,7 @@ use crate::update::plan::stamp;
 
 pub mod cursor;
 pub mod local;
+pub mod telemetry;
 
 /// The agent id the bridge and the hooks are pinned to: the name Claude Code
 /// reports of itself, so a user who never pinned it keeps their memories.
@@ -101,6 +102,8 @@ pub struct State {
     /// The variant of the block the person asked for; `None` keeps the one
     /// chosen before, or the default.
     pub protocol: Option<Variant>,
+    /// What the usage telemetry is decided from.
+    pub telemetry: telemetry::Telemetry,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -132,6 +135,8 @@ pub enum SetupError {
     HomeFolder(PathBuf),
     #[error("--protocol chooses the block of Claude Code's CLAUDE.md, and Cursor has no protocol block")]
     ProtocolForCursor,
+    #[error("--telemetry turns on Claude Code's usage telemetry, and Cursor reports no usage")]
+    TelemetryForCursor,
     #[error("--local and --path put Claude Code's hooks in one folder; `clawg setup cursor` installs Cursor's for the user")]
     FolderForCursor,
 }
@@ -231,6 +236,7 @@ pub struct Plan {
     /// The variant the block holds once installed; `None` when removing.
     pub variant: Option<Variant>,
     pub instructions: FileStep,
+    pub telemetry: telemetry::TelemetryPlan,
 }
 
 /// Decides every step from what was read. Fails, so that nothing is written,
@@ -250,8 +256,17 @@ pub fn plan(state: &State, mode: Mode) -> Result<Plan, SetupError> {
         (_, Some(entry)) => ServerStep::Conflict(describe_command(entry)),
     };
 
-    let (hooks, changed) = plan_hooks(&state.settings, exe, state.profile, mode)?;
-    let settings_step = changed.map_or(FileStep::Unchanged, |settings| FileStep::Write(settings_text(settings)));
+    let (hooks, settings, hooks_changed) = hooks_in(&state.settings, exe, state.profile, mode)?;
+    let (telemetry, settings_step) = match settings {
+        None => (telemetry::TelemetryPlan { step: telemetry::TelemetryStep::Absent, secret: None, remember_off: None }, FileStep::Unchanged),
+        Some(mut settings) => {
+            let before = settings.clone();
+            let install = mode == Mode::Install;
+            let telemetry = telemetry::plan(&mut settings, &state.telemetry, state.profile, install, &state.settings.path)?;
+            let changed = hooks_changed || settings != before;
+            (telemetry, if changed { FileStep::Write(settings_text(settings)) } else { FileStep::Unchanged })
+        }
+    };
 
     let other = match state.profile {
         Profile::Dev => Profile::Prod,
@@ -273,7 +288,7 @@ pub fn plan(state: &State, mode: Mode) -> Result<Plan, SetupError> {
         }
     };
 
-    Ok(Plan { mode, server, server_step, hooks, settings: settings_step, block, variant, instructions })
+    Ok(Plan { mode, server, server_step, hooks, settings: settings_step, block, variant, instructions, telemetry })
 }
 
 /// The binary's path as the server and the hooks name it: absolute, and
@@ -288,6 +303,17 @@ fn exe_text(exe: &Path) -> Result<&str, SetupError> {
 /// What `mode` does to `profile`'s clawg hooks in one settings file: the
 /// step of each event, and the file's settings when the steps change them.
 fn plan_hooks(file: &File, exe: &str, profile: Profile, mode: Mode) -> Result<(HooksStep, Option<Map<String, Value>>), SetupError> {
+    let (hooks, settings, changed) = hooks_in(file, exe, profile, mode)?;
+    Ok((hooks, settings.filter(|_| changed)))
+}
+
+/// The hooks' steps, the file's settings whether or not the steps change
+/// them (`None` when removing from a missing file), and whether they do.
+type HooksPlanned = (HooksStep, Option<Map<String, Value>>, bool);
+
+/// [`plan_hooks`] with the file's settings whether or not the steps change
+/// them, and whether they do.
+fn hooks_in(file: &File, exe: &str, profile: Profile, mode: Mode) -> Result<HooksPlanned, SetupError> {
     let mut settings = parse_object(file, CLAUDE_LAYOUT)?;
     if mode == Mode::Install && settings.is_none() {
         settings = Some(Map::new());
@@ -298,7 +324,7 @@ fn plan_hooks(file: &File, exe: &str, profile: Profile, mode: Mode) -> Result<(H
         (Mode::Remove, Some(s)) => remove_hooks(s, profile, &file.path)?,
     };
     let changed = !(hooks.added.is_empty() && hooks.removed.is_empty() && hooks.migrated.is_empty());
-    Ok((hooks, settings.filter(|_| changed)))
+    Ok((hooks, settings, changed))
 }
 
 /// A settings file's text, as setup writes it.
@@ -506,6 +532,17 @@ pub(crate) fn missing_stop_hook(text: &str, profile: Profile) -> bool {
             .is_some_and(|groups| hooks_run_for(groups, None).any(|hook| is_clawg_hook(hook, arg, profile)))
     };
     has("SessionStart", "session-start") && !has("Stop", "stop")
+}
+
+/// Whether `text`, a `settings.json`, runs clawg at session start for
+/// `profile`: an install of clawg.
+pub(crate) fn runs_clawg_at_start(text: &str, profile: Profile) -> bool {
+    let Ok(Value::Object(settings)) = serde_json::from_str::<Value>(text) else { return false };
+    settings
+        .get("hooks")
+        .and_then(|hooks| hooks.get("SessionStart"))
+        .and_then(Value::as_array)
+        .is_some_and(|groups| hooks_run_for(groups, None).any(|hook| is_clawg_hook(hook, "session-start", profile)))
 }
 
 /// Whether a command's words run `clawg hook <event_arg>` for `profile`. One
@@ -907,7 +944,8 @@ fn read(path: PathBuf) -> Result<File, SetupError> {
 }
 
 /// Reads what [`plan`] decides from, the preferred language from `data_dir`;
-/// `protocol` is the variant the person asked for, if any.
+/// `protocol` is the variant the person asked for, if any, and `telemetry`
+/// whether they asked for the usage telemetry on or off.
 pub fn read_state(
     exe: PathBuf,
     profile: Profile,
@@ -915,6 +953,7 @@ pub fn read_state(
     config_dir: Option<OsString>,
     data_dir: &Path,
     protocol: Option<Variant>,
+    telemetry: Option<bool>,
 ) -> Result<State, SetupError> {
     let (servers, settings, instructions) = locations(home, config_dir)?;
     Ok(State {
@@ -926,6 +965,7 @@ pub fn read_state(
         language: preferences::language_in(data_dir),
         version: own_version()?,
         protocol,
+        telemetry: telemetry::Telemetry::read(data_dir, telemetry),
     })
 }
 
@@ -991,7 +1031,10 @@ pub fn apply(plan: &Plan, state: &State, claude: Option<&Path>, base_dir: &Path,
         (&plan.settings, &state.settings, copy_name(&state.settings.path)),
         (&plan.instructions, &state.instructions, copy_name(&state.instructions.path)),
     ];
-    let Written { backups, pruned, failures } = write_files(&files, base_dir, now_ms);
+    // The secret goes first: the settings written next name it.
+    let mut kept = telemetry::apply(&plan.telemetry, base_dir);
+    let Written { backups, pruned, mut failures } = write_files(&files, base_dir, now_ms);
+    failures.append(&mut kept);
     Applied { server, backups, pruned, failures }
 }
 
@@ -1237,6 +1280,9 @@ pub fn report(plan: &Plan, state: &State, applied: Option<&Applied>) -> (String,
     let (hooks, conflict) = hooks_line(lang, dry, &plan.hooks, &state.settings.path, "clawg setup claude-code --remove");
     incomplete |= conflict;
     lines.push(hooks);
+    let (telemetry, conflict) = telemetry::line(lang, dry, &plan.telemetry.step, state.profile, &state.settings.path);
+    incomplete |= conflict;
+    lines.push(telemetry);
 
     let block = match (plan.block, lang) {
         (BlockStep::Added, _) => will(("added", "add it"), ("agregado", "se agregaría")),
@@ -1382,10 +1428,11 @@ pub fn run_in(
 /// `clawg setup claude-code` for `profile`, reading the process's
 /// environment: the running binary, the home directory, `CLAUDE_CONFIG_DIR`
 /// and the PATH.
-pub fn run(profile: Profile, mode: Mode, dry_run: bool, protocol: Option<Variant>) -> Result<(String, u8), SetupError> {
+pub fn run(profile: Profile, mode: Mode, dry_run: bool, protocol: Option<Variant>, telemetry: Option<bool>) -> Result<(String, u8), SetupError> {
     let base_dir = clawg_core::paths::data_dir(profile).map_err(|_| SetupError::NoHome)?;
     let home = clawg_core::paths::home_dir();
-    let state = read_state(current_exe()?, profile, home.as_deref(), std::env::var_os("CLAUDE_CONFIG_DIR"), &base_dir, protocol)?;
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
+    let state = read_state(current_exe()?, profile, home.as_deref(), config_dir, &base_dir, protocol, telemetry)?;
     let entries: Vec<PathBuf> = std::env::var_os("PATH").map(|raw| std::env::split_paths(&raw).collect()).unwrap_or_default();
     let claude = find_claude(&entries, Path::is_file);
     run_in(state, mode, dry_run, claude.as_deref(), &base_dir, now_ms())
@@ -1433,7 +1480,124 @@ mod tests {
             language: None,
             version: v("0.88.0"),
             protocol: None,
+            telemetry: telemetry::Telemetry { asked: None, off_before: false, secret: None, fresh_secret: SECRET.into() },
         }
+    }
+
+    const SECRET: &str = "0123456789abcdef";
+
+    /// The variables setup writes for the dev profile with [`SECRET`].
+    fn telemetry_env() -> Value {
+        serde_json::json!({
+            "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+            "OTEL_LOGS_EXPORTER": "otlp",
+            "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL": "http/json",
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://127.0.0.1:27381/otlp/v1/logs",
+            "OTEL_EXPORTER_OTLP_LOGS_HEADERS": format!("Authorization=Bearer {SECRET}")
+        })
+    }
+
+    fn settings_of(step: &FileStep) -> Value {
+        serde_json::from_str(written(step)).unwrap()
+    }
+
+    #[test]
+    fn setup_turns_the_usage_telemetry_on() {
+        let before = r#"{"theme":"dark","env":{"EDITOR":"vim"},"model":"opus"}"#;
+
+        let plan = plan(&state(None, Some(before), None), Mode::Install).unwrap();
+
+        assert_eq!(plan.telemetry.step, telemetry::TelemetryStep::Added);
+        assert_eq!(plan.telemetry.secret.as_deref(), Some(SECRET), "written to the data directory");
+        let after = settings_of(&plan.settings);
+        let mut env = serde_json::json!({ "EDITOR": "vim" });
+        env.as_object_mut().unwrap().extend(telemetry_env().as_object().unwrap().clone());
+        assert_eq!(after["env"], env);
+        let keys: Vec<&String> = after.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["theme", "env", "model", "hooks"], "the order and the keys of others stay");
+        let again = state(None, Some(written(&plan.settings)), None);
+        let again = super::plan(&telemetry_kept(again), Mode::Install).unwrap();
+        assert_eq!((again.telemetry.step, &again.settings), (telemetry::TelemetryStep::Unchanged, &FileStep::Unchanged));
+    }
+
+    /// `s` once the secret of a first setup is in the data directory.
+    fn telemetry_kept(mut s: State) -> State {
+        s.telemetry.secret = Some(SECRET.into());
+        s.telemetry.fresh_secret = "another".into();
+        s
+    }
+
+    #[test]
+    fn a_foreign_telemetry_setting_is_a_conflict() {
+        let before = r#"{"env":{"OTEL_LOGS_EXPORTER":"console","CLAUDE_CODE_ENABLE_TELEMETRY":"1"}}"#;
+
+        let plan = plan(&state(None, Some(before), None), Mode::Install).unwrap();
+
+        let conflict = telemetry::TelemetryStep::Conflict(vec![("OTEL_LOGS_EXPORTER", "console".into())]);
+        assert_eq!(plan.telemetry.step, conflict);
+        assert_eq!(plan.telemetry.secret, None);
+        let after = settings_of(&plan.settings);
+        assert_eq!(after["env"], serde_json::json!({"OTEL_LOGS_EXPORTER":"console","CLAUDE_CODE_ENABLE_TELEMETRY":"1"}));
+        let (text, code) = report(&plan, &state(None, Some(before), None), None);
+        assert_eq!(code, 1);
+        assert!(text.contains("(OTEL_LOGS_EXPORTER=console); left as it is"), "{text}");
+    }
+
+    #[test]
+    fn telemetry_off_takes_away_only_its_settings() {
+        let installed = plan(&state(None, Some(r#"{"env":{"EDITOR":"vim"}}"#), None), Mode::Install).unwrap();
+        let mut s = telemetry_kept(state(Some(&planned_server_json()), Some(written(&installed.settings)), None));
+        s.telemetry.asked = Some(false);
+
+        let off = plan(&s, Mode::Install).unwrap();
+
+        assert_eq!(off.telemetry.step, telemetry::TelemetryStep::Removed);
+        assert_eq!(off.telemetry.remember_off, Some(true));
+        let after = settings_of(&off.settings);
+        assert_eq!(after["env"], serde_json::json!({ "EDITOR": "vim" }));
+        assert_eq!(off.hooks.unchanged.len(), HOOK_EVENTS.len(), "the hooks stay");
+        assert_eq!(off.server_step, ServerStep::Unchanged);
+    }
+
+    #[test]
+    fn a_later_setup_keeps_the_telemetry_off() {
+        let mut s = state(None, None, None);
+        s.telemetry.off_before = true;
+
+        let plan = plan(&s, Mode::Install).unwrap();
+
+        assert_eq!(plan.telemetry, telemetry::TelemetryPlan { step: telemetry::TelemetryStep::Off, secret: None, remember_off: None });
+        assert!(settings_of(&plan.settings).get("env").is_none());
+    }
+
+    #[test]
+    fn telemetry_on_turns_it_back_on() {
+        let mut s = state(None, None, None);
+        s.telemetry.off_before = true;
+        s.telemetry.asked = Some(true);
+
+        let plan = plan(&s, Mode::Install).unwrap();
+
+        assert_eq!(plan.telemetry.step, telemetry::TelemetryStep::Added);
+        assert_eq!(plan.telemetry.remember_off, Some(false));
+        assert_eq!(settings_of(&plan.settings)["env"], telemetry_env());
+    }
+
+    #[test]
+    fn the_telemetry_choice_is_kept_apart_from_the_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let off = telemetry::TelemetryPlan { step: telemetry::TelemetryStep::Removed, secret: Some(SECRET.into()), remember_off: Some(true) };
+
+        assert!(telemetry::apply(&off, &data).is_empty());
+
+        let read = telemetry::Telemetry::read(&data, None);
+        assert!(read.off_before);
+        assert_eq!(read.secret.as_deref(), Some(SECRET));
+        assert!(!clawg_core::paths::preferences_file(&data).exists(), "an older clawg reads preferences.json whole");
+        let on = telemetry::TelemetryPlan { remember_off: Some(false), secret: None, ..off };
+        assert!(telemetry::apply(&on, &data).is_empty());
+        assert!(!telemetry::Telemetry::read(&data, None).off_before);
     }
 
     /// The block as this binary writes it, in a file with LF line endings.
@@ -1506,7 +1670,7 @@ mod tests {
                 "PostToolUse": [{ "matcher": "Bash", "hooks": [hook("post-tool-use")] }],
                 "PostToolUseFailure": [{ "matcher": "Bash", "hooks": [hook("post-tool-use-failure")] }],
                 "Stop": [{ "hooks": [hook("stop")] }]
-            }})
+            }, "env": telemetry_env() })
         );
         assert_eq!(plan.block, BlockStep::Added);
         let md = written(&plan.instructions);
@@ -1727,7 +1891,7 @@ mod tests {
         let plan = plan(&state(None, Some(settings), None), Mode::Install).unwrap();
         let value: Value = serde_json::from_str(written(&plan.settings)).unwrap();
         let keys: Vec<&String> = value.as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["theme", "hooks", "model"]);
+        assert_eq!(keys, ["theme", "hooks", "model", "env"]);
         let events: Vec<&String> = value["hooks"].as_object().unwrap().keys().collect();
         assert_eq!(events, ["UserPromptSubmit", "PreToolUse", "SessionStart", "SessionEnd", "PostToolUse", "PostToolUseFailure", "Stop"]);
         let prompt = value["hooks"]["UserPromptSubmit"].as_array().unwrap();
@@ -1800,7 +1964,7 @@ mod tests {
                 "PostToolUse": [{ "matcher": "Bash", "hooks": [hook("post-tool-use")] }],
                 "PostToolUseFailure": [{ "matcher": "Bash", "hooks": [hook("post-tool-use-failure")] }],
                 "Stop": [{ "hooks": [hook("stop")] }]
-            }})
+            }, "env": telemetry_env() })
         );
         let s = state(None, Some(&settings), None);
         let (text, code) = report(&first, &s, None);
@@ -2187,8 +2351,9 @@ mod tests {
                 after(settings, &installed.settings).as_deref(),
                 after(mine, &installed.instructions).as_deref(),
             );
-            let removed = plan(&s, Mode::Remove).unwrap();
+            let removed = plan(&telemetry_kept(s.clone()), Mode::Remove).unwrap();
             assert_eq!(removed.server_step, ServerStep::Remove);
+            assert_eq!(removed.telemetry.step, telemetry::TelemetryStep::Removed);
             assert_eq!(removed.hooks.removed, ["SessionStart", "UserPromptSubmit", "SessionEnd", "PostToolUse", "PostToolUseFailure", "Stop"]);
             let settings_back = after(s.settings.text.as_deref(), &removed.settings);
             let expected_settings = match settings {

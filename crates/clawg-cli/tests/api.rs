@@ -5774,6 +5774,8 @@ async fn a_batch_without_a_selection_or_a_target_is_400() {
 /// until that test checks it.
 const PROJECT_INPUTS: &[(&str, &str, Option<&str>)] = &[
     ("GET", "/health", None),
+    // A request's session finds the project it was registered for.
+    ("POST", "/otlp/v1/logs", None),
     ("POST", "/memories", Some("body.project_id")),
     ("GET", "/memories", Some("query.project")),
     ("POST", "/memories/move", Some("body.to_project")),
@@ -7331,6 +7333,125 @@ fn usage_row(id: &str, project: &str) -> clawg_core::usage::store::ResponseRow {
         client_version: None,
         tokens: Default::default(),
     }
+}
+
+// ── OpenTelemetry of Claude Code ───────────────────────────────────────────
+
+const OTLP_SECRET: &str = "otlp-secret-0123456789abcdef";
+
+/// An OTLP JSON logs body with one `api_request` of `session`, as Claude
+/// Code 2.1.341 sends it, account attributes included.
+fn otlp_body(request_id: &str, session: &str) -> Value {
+    let text = |key: &str, value: &str| json!({ "key": key, "value": { "stringValue": value } });
+    let int = |key: &str, value: u64| json!({ "key": key, "value": { "intValue": value } });
+    json!({ "resourceLogs": [{
+        "resource": { "attributes": [text("service.name", "claude-code")] },
+        "scopeLogs": [{
+            "scope": { "name": "com.anthropic.claude_code.events", "version": "2.1.341" },
+            "logRecords": [{
+                "timeUnixNano": "1796852935254000000",
+                "body": { "stringValue": "claude_code.api_request" },
+                "attributes": [
+                    text("session.id", session),
+                    text("user.email", "someone@example.com"),
+                    text("organization.id", "org-0000"),
+                    text("event.name", "api_request"),
+                    text("event.timestamp", "2026-12-09T21:48:55.254Z"),
+                    text("model", "claude-haiku-5-5"),
+                    int("input_tokens", 2),
+                    int("output_tokens", 4),
+                    int("cache_read_tokens", 28971),
+                    int("cache_creation_tokens", 0),
+                    int("cost_usd_micros", 292),
+                    text("request_id", request_id),
+                    text("query_source", "auxiliary")
+                ]
+            }]
+        }]
+    }]})
+}
+
+/// Sends `body` to the receiver of `h` with `secret`, as `content_type`.
+async fn post_otlp(h: &Harness, body: &Value, secret: Option<&str>, content_type: &str) -> u16 {
+    let mut request = h
+        .http
+        .post(h.url("/otlp/v1/logs"))
+        .header("content-type", content_type)
+        .body(body.to_string());
+    if let Some(secret) = secret {
+        request = request.bearer_auth(secret);
+    }
+    request.send().await.expect("request").status().as_u16()
+}
+
+fn api_requests_of(h: &Harness) -> Vec<clawg_core::usage::store::ApiRequestRow> {
+    use clawg_core::usage::store::{UsageDb, USAGE_FILE};
+    let path = h.ctx.runtime.base_dir.join(USAGE_FILE);
+    UsageDb::open_read_only(&path).expect("usage.db").api_requests_since(0).expect("api requests")
+}
+
+fn with_otlp_secret(h: &Harness) {
+    std::fs::write(clawg_core::paths::otlp_secret_file(&h.ctx.runtime.base_dir), format!("{OTLP_SECRET}\n"))
+        .expect("write the secret");
+}
+
+#[tokio::test]
+async fn otlp_logs_store_the_api_requests() {
+    let h = Harness::start_with_usage().await;
+    with_otlp_secret(&h);
+    let register = json!({ "agent_id": "claude-code", "project_id": "app", "session_id": "sess-otlp" });
+    assert_eq!(h.post_json("/v1/sessions", register).await.0, 204);
+
+    let status = post_otlp(&h, &otlp_body("req_1", "sess-otlp"), Some(OTLP_SECRET), "application/json").await;
+
+    assert_eq!(status, 200);
+    let rows = api_requests_of(&h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!((row.request_id.as_str(), row.session_id.as_str()), ("req_1", "sess-otlp"));
+    assert_eq!(row.project_id.as_deref(), Some("app"));
+    assert_eq!((row.cost_usd_micros, row.tokens.cache_read), (Some(292), Some(28971)));
+    assert_eq!(row.query_source.as_deref(), Some("auxiliary"));
+    let bytes = std::fs::read(h.ctx.runtime.base_dir.join(clawg_core::usage::store::USAGE_FILE)).expect("usage.db");
+    let kept = String::from_utf8_lossy(&bytes);
+    assert!(!kept.contains("someone@example.com") && !kept.contains("org-0000"), "an account reached usage.db");
+}
+
+#[tokio::test]
+async fn otlp_logs_without_the_secret_are_refused() {
+    let h = Harness::start_with_usage().await;
+    let body = otlp_body("req_1", "sess-otlp");
+    assert_eq!(post_otlp(&h, &body, Some(OTLP_SECRET), "application/json").await, 401, "no secret on disk");
+    with_otlp_secret(&h);
+
+    assert_eq!(post_otlp(&h, &body, None, "application/json").await, 401);
+    assert_eq!(post_otlp(&h, &body, Some("otlp-secret-wrong"), "application/json").await, 401);
+    assert_eq!(post_otlp(&h, &body, Some(&h.token), "application/json").await, 401, "the API token is not the secret");
+
+    assert!(api_requests_of(&h).is_empty());
+}
+
+#[tokio::test]
+async fn otlp_logs_refuse_protobuf_and_compression() {
+    let h = Harness::start_with_usage().await;
+    with_otlp_secret(&h);
+    let body = otlp_body("req_1", "sess-otlp");
+
+    assert_eq!(post_otlp(&h, &body, Some(OTLP_SECRET), "application/x-protobuf").await, 415);
+    let gzipped = h
+        .http
+        .post(h.url("/otlp/v1/logs"))
+        .bearer_auth(OTLP_SECRET)
+        .header("content-type", "application/json")
+        .header("content-encoding", "gzip")
+        .body(body.to_string())
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(gzipped.status().as_u16(), 415);
+    assert_eq!(post_otlp(&h, &json!("not logs"), Some(OTLP_SECRET), "application/json").await, 400);
+
+    assert!(api_requests_of(&h).is_empty());
 }
 
 /// Waits until the responses of the usage record of `h` are `want`, by id

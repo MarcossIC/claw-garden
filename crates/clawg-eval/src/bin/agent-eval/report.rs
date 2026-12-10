@@ -36,6 +36,8 @@ pub struct Row {
     pub shape: Shape,
     /// How many rules of other topics the runs were seeded with.
     pub noise: usize,
+    /// The name of the instructions of their own the runs had, when they had some.
+    pub instructions: Option<String>,
     /// The runs the row adds up, those without an artifact.
     pub runs: usize,
     /// The runs of the cell that an artifact left out of the row.
@@ -168,19 +170,24 @@ fn own_sessions(r: &RunResult) -> Vec<&Session> {
 }
 
 pub fn aggregate(results: &[RunResult]) -> Report {
-    let mut keys: Vec<(&str, &str, Shape, usize)> = results.iter().map(|r| (r.task.as_str(), r.arm.as_str(), r.shape, r.noise_rules)).collect();
+    let mut keys: Vec<(&str, &str, Shape, usize, Option<&str>)> =
+        results.iter().map(|r| (r.task.as_str(), r.arm.as_str(), r.shape, r.noise_rules, r.instructions.as_deref())).collect();
     keys.sort_by(|a, b| {
         a.0.cmp(b.0)
             .then_with(|| arm_rank(a.1).cmp(&arm_rank(b.1)))
             .then_with(|| a.1.cmp(b.1))
             .then_with(|| shape_rank(a.2).cmp(&shape_rank(b.2)))
             .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
     });
     keys.dedup();
     let rows = keys
         .into_iter()
-        .map(|(task, arm, shape, noise)| {
-            let cell: Vec<&RunResult> = results.iter().filter(|r| r.task == task && r.arm == arm && r.shape == shape && r.noise_rules == noise).collect();
+        .map(|(task, arm, shape, noise, instructions)| {
+            let cell: Vec<&RunResult> = results
+                .iter()
+                .filter(|r| r.task == task && r.arm == arm && r.shape == shape && r.noise_rules == noise && r.instructions.as_deref() == instructions)
+                .collect();
             let group: Vec<&RunResult> = cell.iter().copied().filter(|r| r.artifacts.is_empty()).collect();
             let n = group.len().max(1) as f64;
             let fates = |f: TracerFate| group.iter().map(|r| r.score.tracers.iter().filter(|(_, x)| *x == f).count()).sum();
@@ -192,6 +199,7 @@ pub fn aggregate(results: &[RunResult]) -> Report {
                 arm: arm.to_owned(),
                 shape,
                 noise,
+                instructions: instructions.map(str::to_owned),
                 runs: group.len(),
                 excluded: cell.len() - group.len(),
                 successes: group.iter().filter(|r| r.score.success).count(),
@@ -260,15 +268,36 @@ pub fn render_excluded(left_out: &[Excluded]) -> String {
     out
 }
 
+/// What a table has after its last column: one more, with the instructions of
+/// each row, when a row has some. A table of runs without them is the table
+/// it was before a run could have any.
+struct Named(bool);
+
+impl Named {
+    fn of<'a>(mut instructions: impl Iterator<Item = &'a Option<String>>) -> Self {
+        Named(instructions.any(Option::is_some))
+    }
+
+    fn header(&self) -> [&'static str; 2] {
+        if self.0 { [" instructions |", " --- |"] } else { ["", ""] }
+    }
+
+    fn cell(&self, instructions: &Option<String>) -> String {
+        if self.0 { format!(" {} |", instructions.as_deref().unwrap_or("-")) } else { String::new() }
+    }
+}
+
 pub fn render(report: &Report) -> String {
     let figure = |v: Option<f64>, places: usize| v.map_or_else(|| "-".to_owned(), |v| format!("{v:.places$}"));
-    let mut out = String::from(
-        "| task | category | arm | shape | noise | runs | excluded | successes | errors | cost USD | turns | seconds | clawg calls | used | retrieved_but_ignored | never_reached | first request tokens | rules by path | sessions | context tokens | relay overhead | rereads | not_saved | saved_not_reached | reached_not_used | facts used |\n\
-         | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+    let named = Named::of(report.rows.iter().map(|r| &r.instructions));
+    let [title, rule] = named.header();
+    let mut out = format!(
+        "| task | category | arm | shape | noise | runs | excluded | successes | errors | cost USD | turns | seconds | clawg calls | used | retrieved_but_ignored | never_reached | first request tokens | rules by path | sessions | context tokens | relay overhead | rereads | not_saved | saved_not_reached | reached_not_used | facts used |{title}\n\
+         | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |{rule}\n",
     );
     for r in &report.rows {
         out.push_str(&format!(
-            "| {}{} | {} | {} | {} | {} | {} | {} | {}/{} | {} | {} | {} | {} | {:.1} | {} | {} | {} | {} | {:.1} | {:.1} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {}{} | {} | {} | {} | {} | {} | {} | {}/{} | {} | {} | {} | {} | {:.1} | {} | {} | {} | {} | {:.1} | {:.1} | {} | {} | {} | {} | {} | {} | {} |{}\n",
             r.task,
             if r.example { " (example)" } else { "" },
             r.category,
@@ -297,6 +326,7 @@ pub fn render(report: &Report) -> String {
             r.saved_not_reached,
             r.reached_not_used,
             r.facts_used,
+            named.cell(&r.instructions),
         ));
     }
     let left_out = if report.excluded > 0 { format!(" ({} left out of the rows)", report.excluded) } else { String::new() };
@@ -320,6 +350,8 @@ pub fn render(report: &Report) -> String {
 pub struct PairRow {
     pub task: String,
     pub arm: String,
+    /// The name of the instructions of their own the forks had, when they had some.
+    pub instructions: Option<String>,
     pub pairs: usize,
     /// The pairs with an artifact in a branch.
     pub excluded: usize,
@@ -362,17 +394,17 @@ const WARM_CACHE: f64 = 0.8;
 /// branch without its partner is no pair.
 pub fn pairs(runs: &[(String, RunResult)]) -> Vec<PairRow> {
     let parent = |name: &str| name.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
-    let mut found: BTreeMap<(String, usize, String), Vec<Pair>> = BTreeMap::new();
+    let mut found: BTreeMap<(String, usize, String, Option<String>), Vec<Pair>> = BTreeMap::new();
     for (name, joined) in runs.iter().filter(|(_, r)| r.paired.is_some() && r.shape == Shape::Joined) {
         let dir = parent(name);
         let partner = runs.iter().find(|(n, r)| r.paired.is_some() && r.shape == Shape::Split && parent(n) == dir && r.task == joined.task && r.arm == joined.arm);
         if let Some((_, split)) = partner {
-            found.entry((joined.task.clone(), arm_rank(&joined.arm), joined.arm.clone())).or_default().push((joined, split));
+            found.entry((joined.task.clone(), arm_rank(&joined.arm), joined.arm.clone(), joined.instructions.clone())).or_default().push((joined, split));
         }
     }
     found
         .into_iter()
-        .map(|((task, _, arm), group)| {
+        .map(|((task, _, arm, instructions), group)| {
             let clean: Vec<&Pair> = group.iter().filter(|(joined, split)| joined.artifacts.is_empty() && split.artifacts.is_empty()).collect();
             let second_cost = |r: &RunResult| r.sessions.get(1).and_then(|s| s.session.outcome.as_ref()?.total_cost_usd);
             let savings: Vec<f64> = clean
@@ -391,6 +423,7 @@ pub fn pairs(runs: &[(String, RunResult)]) -> Vec<PairRow> {
             PairRow {
                 task,
                 arm,
+                instructions,
                 pairs: group.len(),
                 excluded: group.len() - clean.len(),
                 not_continued: group.iter().filter(|(j, _)| j.artifacts.iter().any(|a| a.cause == ArtifactCause::NotContinued)).count(),
@@ -415,13 +448,15 @@ pub fn render_pairs(rows: &[PairRow]) -> String {
         return String::new();
     }
     let figure = |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |v| format!("{v:.0}"));
-    let mut out = String::from(
-        "| task | arm | pairs | with an artifact | not continued | compacted | joined passed | split passed | joined passed and split failed | context at the fork | cost saving | pairs priced | avoidable relay overhead | rereads to edit | rereads of the continued |\n\
-         | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+    let named = Named::of(rows.iter().map(|r| &r.instructions));
+    let [title, rule] = named.header();
+    let mut out = format!(
+        "| task | arm | pairs | with an artifact | not continued | compacted | joined passed | split passed | joined passed and split failed | context at the fork | cost saving | pairs priced | avoidable relay overhead | rereads to edit | rereads of the continued |{title}\n\
+         | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |{rule}\n",
     );
     for r in rows {
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {}/{} | {}/{} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {}/{} | {}/{} | {} | {} | {} | {} | {} | {} | {} |{}\n",
             r.task,
             r.arm,
             r.pairs,
@@ -439,6 +474,7 @@ pub fn render_pairs(rows: &[PairRow]) -> String {
             figure(r.overhead),
             figure(r.to_edit),
             figure(r.again),
+            named.cell(&r.instructions),
         ));
     }
     out
@@ -452,14 +488,19 @@ const COSTS_HEADER: &str = "run,task,arm,started_at,ended_at,api_key_source,mode
 /// by duration are the main loop's, so they go on the line of the session's
 /// model only. A session that printed no result has a line without figures.
 /// The first session of the new branch of a fork is not listed: it is the one
-/// the continued branch lists.
+/// the continued branch lists. When a run has instructions of its own, every
+/// line ends with one more field, theirs, empty in a run without any.
 pub fn costs(runs: &[(String, RunResult)]) -> String {
     let field = |v: Option<&str>| match v {
         Some(s) if s.contains([',', '"', '\n']) => format!("\"{}\"", s.replace('"', "\"\"")),
         Some(s) => s.to_owned(),
         None => String::new(),
     };
+    let named = runs.iter().any(|(_, r)| r.instructions.is_some());
     let mut out = String::from(COSTS_HEADER);
+    if named {
+        out.push_str(",instructions");
+    }
     out.push('\n');
     for (name, r) in runs {
         let skipped = r.records().len() - own_sessions(r).len();
@@ -467,7 +508,11 @@ pub fn costs(runs: &[(String, RunResult)]) -> String {
             let head = [Some(name.as_str()), Some(r.task.as_str()), Some(r.arm.as_str()), s.started_at.as_deref(), s.ended_at.as_deref(), s.api_key_source.as_deref()]
                 .map(field)
                 .join(",");
-            let tail = format!("{},{}", i + 1, r.shape.as_str());
+            let mut tail = format!("{},{}", i + 1, r.shape.as_str());
+            if named {
+                tail.push(',');
+                tail.push_str(&field(r.instructions.as_deref()));
+            }
             let Some(outcome) = &s.outcome else {
                 out.push_str(&format!("{head}{},{tail}\n", ",".repeat(9)));
                 continue;
@@ -729,6 +774,7 @@ mod tests {
             rereads: None,
             artifacts: vec![],
             paired: None,
+            instructions: None,
         }
     }
 
@@ -901,6 +947,30 @@ mod tests {
     }
 
     #[test]
+    fn the_costs_name_the_instructions() {
+        let with = |name: Option<&str>| {
+            let mut r = result(&spec("a-count", "a0"));
+            r.session.model = Some("m".to_owned());
+            r.instructions = name.map(str::to_owned);
+            r
+        };
+        let cut = {
+            let mut r = with(Some("search-list"));
+            r.session.outcome = None;
+            r
+        };
+        let csv = costs(&[("plain".to_owned(), with(None)), ("named".to_owned(), with(Some("search-plain"))), ("cut".to_owned(), cut)]);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], format!("{COSTS_HEADER},instructions"));
+        assert_eq!(lines[1], "plain,a-count,a0,,,,m,0,0,0,0,0,0,0.25,,1,split,", "a run without them has the column empty");
+        assert_eq!(lines[2], "named,a-count,a0,,,,m,0,0,0,0,0,0,0.25,,1,split,search-plain");
+        assert_eq!(lines[3], "cut,a-count,a0,,,,,,,,,,,,,1,split,search-list", "a session cut short names them too");
+
+        let before = costs(&[("plain".to_owned(), with(None))]);
+        assert_eq!(before, format!("{COSTS_HEADER}\nplain,a-count,a0,,,,m,0,0,0,0,0,0,0.25,,1,split\n"), "the costs of runs without instructions are the lines they were");
+    }
+
+    #[test]
     fn a_session_without_a_breakdown_by_model_is_costed_from_its_main_loop() {
         let mut r = result(&spec("a-count", "a0"));
         r.session.model = Some("m".to_owned());
@@ -1038,6 +1108,25 @@ mod tests {
     }
 
     #[test]
+    fn rows_are_split_by_the_instructions_of_the_run() {
+        let with = |name: Option<&str>, success: bool| RunResult { instructions: name.map(str::to_owned), ..result(&Spec { success, ..spec("short", "a3") }) };
+        let runs = [with(Some("search-plain"), true), with(None, false), with(Some("search-list"), true), with(None, false), with(Some("search-plain"), false)];
+        let report = aggregate(&runs);
+        let cells: Vec<(Option<&str>, usize, usize)> = report.rows.iter().map(|r| (r.instructions.as_deref(), r.runs, r.successes)).collect();
+        assert_eq!(cells, [(None, 2, 0), (Some("search-list"), 1, 1), (Some("search-plain"), 2, 1)], "a row for each, the runs without instructions first");
+        let text = render(&report);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].ends_with("| facts used | instructions |"), "{text}");
+        assert!(lines[1].ends_with("| ---: | --- |"), "{text}");
+        assert!(lines[2].starts_with("| short | K1 | a3 | split | 0 | 2 | 0 | 0/2 |") && lines[2].ends_with("| - |"), "{text}");
+        assert!(lines[3].starts_with("| short | K1 | a3 | split | 0 | 1 | 0 | 1/1 |") && lines[3].ends_with("| search-list |"), "{text}");
+        assert!(lines[4].starts_with("| short | K1 | a3 | split | 0 | 2 | 0 | 1/2 |") && lines[4].ends_with("| search-plain |"), "{text}");
+
+        let plain = render(&aggregate(&[with(None, true)]));
+        assert!(!plain.contains("instructions"), "a table of runs without instructions is the table it was: {plain}");
+    }
+
+    #[test]
     fn rows_leave_out_the_runs_with_an_artifact_and_list_them() {
         use ArtifactCause::{CompactedEarly, ReadOutside, SessionFailed};
         let clean = result(&spec("relay", "a3"));
@@ -1134,6 +1223,26 @@ mod tests {
             (format!("{run}/joined"), staged("relay", "a3", Shape::Joined, Some("split"), passes.0, &[first(), continued])),
             (format!("{run}/split"), staged("relay", "a3", Shape::Split, Some("joined"), passes.1, &[first(), part(split_cost, 5, &[20_000])])),
         ]
+    }
+
+    #[test]
+    fn pairs_are_split_by_the_instructions_of_the_run() {
+        let named = |run: &str, name: Option<&str>, passes: (bool, bool)| pair(run, passes, &[1000], (0.35, Some(900)), 0.25).map(|(dir, r)| (dir, RunResult { instructions: name.map(str::to_owned), ..r }));
+        let runs: Vec<(String, RunResult)> =
+            [named("r1", None, (true, false)), named("r2", Some("continuity"), (true, true)), named("r3", None, (true, false)), named("r4", Some("continuity"), (true, true))].into_iter().flatten().collect();
+
+        let found = pairs(&runs);
+
+        let cells: Vec<(Option<&str>, usize, usize, usize)> = found.iter().map(|r| (r.instructions.as_deref(), r.pairs, r.split_passed, r.continued_only)).collect();
+        assert_eq!(cells, [(None, 2, 0, 2), (Some("continuity"), 2, 2, 0)], "the forks of each instructions add up apart");
+        let text = render_pairs(&found);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].ends_with("| rereads of the continued | instructions |"), "{text}");
+        assert!(lines[2].starts_with("| relay | a3 | 2 |") && lines[2].ends_with("| - |"), "{text}");
+        assert!(lines[3].starts_with("| relay | a3 | 2 |") && lines[3].ends_with("| continuity |"), "{text}");
+
+        let plain = render_pairs(&pairs(&named("r1", None, (true, true))));
+        assert!(!plain.contains("instructions"), "a table of forks without instructions is the table it was: {plain}");
     }
 
     #[test]

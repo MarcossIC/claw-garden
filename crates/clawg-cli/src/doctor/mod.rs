@@ -224,6 +224,12 @@ pub fn run(profile: Profile) -> Result<Report, DoctorError> {
     let settings = settings_files();
     found.extend(checks::tool_hooks(lang, &settings, profile));
     found.extend(checks::stop_hook(lang, &settings, profile));
+    let daemon = match owner.as_ref().is_some_and(|o| o.holder == StoreHolder::Daemon) {
+        true => checks::DaemonPort::Running(crate::daemon::lifecycle::read_state(&data_dir).and_then(|s| s.port)),
+        false => checks::DaemonPort::NotRunning,
+    };
+    let off_chosen = clawg_core::paths::usage_telemetry_off_file(&data_dir).is_file();
+    found.extend(checks::usage_telemetry(lang, &settings, off_chosen, daemon, profile));
 
     let summary = Summary::of(&found);
     Ok(Report {

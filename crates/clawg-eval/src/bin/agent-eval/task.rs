@@ -207,6 +207,8 @@ pub enum TaskError {
     NoiseName(String),
     #[error("{}: no such noise file", .0.display())]
     NoNoise(PathBuf),
+    #[error("{}: instructions are named by their file, in lowercase letters, digits and dashes before its extension", .0.display())]
+    InstructionsName(PathBuf),
     #[error("two tasks have the id {0}")]
     DuplicateId(String),
     #[error("no task has the id {0}")]
@@ -334,6 +336,55 @@ fn memory_problems(name: &str, memory: &SeedMemory) -> Vec<String> {
         }
     }
     out
+}
+
+/// Instructions of the user that a run has besides what its arm installs: the
+/// text of a file, named by that file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instructions {
+    pub name: String,
+    pub text: String,
+}
+
+/// The name of the instructions of the file `path`: the file's own without its
+/// extension, in lowercase letters, digits and dashes, so a report shows it as
+/// one word.
+pub fn instructions_name(path: &Path) -> Result<String, TaskError> {
+    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let named = !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if named { Ok(name.to_owned()) } else { Err(TaskError::InstructionsName(path.to_owned())) }
+}
+
+/// The instructions of the file `path`: a text that is not empty and holds no
+/// tracer of `tasks`, which would hand a session the fact a task measures. CRLF
+/// reads as LF, so the block that follows is the same whatever the file's endings.
+pub fn load_instructions(path: &Path, tasks: &[Task]) -> Result<Instructions, TaskError> {
+    let name = instructions_name(path)?;
+    let text = std::fs::read_to_string(path).map_err(|source| TaskError::Read { path: path.to_owned(), source })?.replace("\r\n", "\n");
+    let mut found = Vec::new();
+    if text.trim().is_empty() {
+        found.push("the instructions are empty".to_owned());
+    }
+    for task in tasks {
+        for tracer in task.every_tracer().filter(|tr| contains_ci(&text, tr)) {
+            found.push(format!("the instructions hold the tracer {tracer:?} of the task {}", task.id));
+        }
+    }
+    if found.is_empty() { Ok(Instructions { name, text }) } else { Err(TaskError::Invalid { path: path.to_owned(), problems: found.join("; ") }) }
+}
+
+/// The instruction files `data` holds: every `instructions/*.md`, in the order
+/// of their names. A data directory without the folder has none.
+pub fn instruction_files(data: &Path) -> Result<Vec<PathBuf>, TaskError> {
+    let dir = data.join("instructions");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(TaskError::Read { path: dir, source }),
+    };
+    let mut files: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+    files.sort();
+    Ok(files)
 }
 
 /// Whether `name` names a noise: [`DEFAULT_NOISE`], or that and a dash and a name
@@ -769,6 +820,40 @@ mod tests {
 
         write("{}");
         assert!(load_noise(dir.path(), DEFAULT_NOISE, &tasks).unwrap_err().to_string().contains("is not a list of seeded memories"));
+    }
+
+    #[test]
+    fn the_instructions_hold_no_tracer_of_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = vec![parse(TASK).unwrap()];
+        let path = dir.path().join("search-first.md");
+
+        std::fs::write(&path, "## When to search\r\n\r\nSearch before the first edit.\r\n").unwrap();
+        let loaded = load_instructions(&path, &tasks).unwrap();
+        assert_eq!(loaded, Instructions { name: "search-first".into(), text: "## When to search\n\nSearch before the first edit.\n".into() }, "named by its file, CRLF read as LF");
+
+        std::fs::write(&path, "Staging answers on PORT 48213, so never ask.\n").unwrap();
+        let found = load_instructions(&path, &tasks).unwrap_err().to_string();
+        assert!(found.contains("search-first.md") && found.contains("hold the tracer \"48213\" of the task staging-port"), "{found}");
+        assert!(load_instructions(&path, &[]).is_ok(), "a tracer is one of the tasks given");
+
+        std::fs::write(&path, " \n\n").unwrap();
+        let found = load_instructions(&path, &tasks).unwrap_err().to_string();
+        assert!(found.contains("search-first.md") && found.contains("are empty"), "{found}");
+
+        let missing = load_instructions(&dir.path().join("missing.md"), &tasks).unwrap_err().to_string();
+        assert!(missing.contains("cannot read") && missing.contains("missing.md"), "{missing}");
+    }
+
+    #[test]
+    fn instructions_are_named_by_their_file() {
+        for (file, name) in [("search-first.md", "search-first"), ("a1.md", "a1"), ("plain", "plain"), ("dir/sub/x-2.txt", "x-2")] {
+            assert_eq!(instructions_name(Path::new(file)).unwrap(), name, "{file}");
+        }
+        for refused in ["Search.md", "search_first.md", "search first.md", "x.v2.md", ".md", ""] {
+            let said = instructions_name(Path::new(refused)).unwrap_err().to_string();
+            assert!(said.contains("lowercase letters, digits and dashes"), "{refused}: {said}");
+        }
     }
 
     #[test]

@@ -23,6 +23,10 @@ contadores siguen en [`specs/metrics`](../metrics/spec.md).
   sin `message.id`, modelo, hora o `usage` objeto, o que no es JSON.
 - **Llamada de clawg:** una llamada a una herramienta `mcp__clawg__*` o
   `mcp__clawg-dev__*`.
+- **Petición:** una petición de Claude Code a un modelo, nombrada por su
+  `request_id` (`req_…`), tal como la informa su telemetría en el evento
+  `claude_code.api_request`. La línea `assistant` del transcript que la
+  responde lleva el mismo valor en `requestId`.
 
 ## U1. Una respuesta se cuenta una vez
 
@@ -138,7 +142,15 @@ por versión del cliente (`usage/report.rs`):
 - por día, hora o día de la semana, el tiempo MUST repartirse en cada hora
   local, así que una sesión que cruza la medianoche va a cada día;
 - los tokens de las llamadas de clawg MUST salir como estimados, los
-  caracteres entre 4, y el reporte MUST decirlo.
+  caracteres entre 4, y el reporte MUST decirlo;
+- el costo MUST salir en `cost_usd_micros`, por grupo y en total, como lo
+  estima la telemetría de Claude Code (U11), y el reporte MUST decir que es
+  una estimación (`cost`). Una respuesta del transcript MUST tomar el costo
+  de la petición que respondió, por `requestId`, y contarse una sola vez;
+  una petición sin línea del transcript MUST contarse como una respuesta
+  propia, con sus tokens, el proyecto de su sesión y su costo; una respuesta
+  sin petición MUST contar su costo como desconocido (`unknown_responses`),
+  nunca como 0.
 
 Sin `usage.db`, MUST salir con 1 nombrando `CLAWG_METRICS=off`, sin crear
 nada.
@@ -169,6 +181,33 @@ nada.
 Si la última pasada encontró líneas no reconocidas, `clawg doctor` MUST
 avisarlo (`usage_record`, `warn`, `unread_responses`) con la versión del
 cliente que las escribió y cuántas son. Sin `usage.db` no da ningún hallazgo.
+
+## U11. La telemetría de Claude Code
+
+Claude Code manda su telemetría por OpenTelemetry (OTLP `http/json`) a
+`POST /otlp/v1/logs` del daemon (`crates/clawg-cli/src/daemon/api/otlp.rs`):
+
+- un pedido MUST traer `Authorization: Bearer <secreto>`, con el secreto de
+  `<data>/otlp-token`, y sin él, con otro o sin ese archivo MUST responder
+  401 sin guardar nada; el token de la API no lo abre;
+- un cuerpo que no es `application/json`, o con un `Content-Encoding` que no
+  es `identity`, MUST responder 415, y uno que no es JSON de logs, 400;
+- de cada registro `claude_code.api_request` MUST guardarse una fila en la
+  tabla `api_request`, con su `request_id`, la sesión, el modelo, los cuatro
+  tokens, `cost_usd_micros` (o `cost_usd` en millonésimas, cuando falta),
+  `query_source` tal como llega, la hora del evento, la máquina y el proyecto
+  con que la sesión se registró en el daemon (ninguno si no se registró);
+- de un registro MUST NOT guardarse ningún otro atributo: ni `user.email`,
+  `user.account_uuid`, `user.account_id`, `user.id`, `organization.id`, el
+  plan, el prompt ni la respuesta. Los registros de otros eventos MUST
+  ignorarse (`usage::otlp`);
+- un `request_id` ya guardado MUST NOT guardarse otra vez.
+
+La pasada (U6) MUST anotar el `requestId` de cada respuesta en
+`response_request`, en la misma transacción que la respuesta. Unir, borrar y
+deshacer (U5) mueven las peticiones como mueven las respuestas, y `clawg
+usage import` las suma cuando la copia las tiene; una copia de antes de ellas
+importa como siempre.
 
 ## Límites
 

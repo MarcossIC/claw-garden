@@ -178,6 +178,9 @@ pub struct RunResult {
     /// How many rules of other topics the memory was seeded with.
     #[serde(default)]
     pub noise_rules: usize,
+    /// The name of the instructions of its own the run had, when it had some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     /// Each fact born in a session, followed to the last one.
     #[serde(default)]
     pub facts: Vec<Fact>,
@@ -334,6 +337,7 @@ pub struct RunInfo<'a> {
     pub lang: Option<Lang>,
     pub shape: Shape,
     pub noise_rules: usize,
+    pub instructions: Option<&'a str>,
     /// The working directory the client ran the sessions in, from which a relative path is read.
     pub workdir: &'a Path,
     /// The directories besides it that the plan lets the sessions read.
@@ -469,6 +473,7 @@ pub fn evaluate(task: &Task, info: &RunInfo, played: &[Played], read_file: impl 
         sessions,
         shape: info.shape,
         noise_rules: info.noise_rules,
+        instructions: info.instructions.map(str::to_owned),
         overhead: relay,
         rereads: reread,
         artifacts: unfit,
@@ -935,6 +940,7 @@ pub fn prepare(task: &Task, arm: Arm, fixture: &Path, layout: &Layout, options: 
         "shape": options.shape,
         "noise": options.noise_name,
         "noise_rules": options.noise.len(),
+        "instructions": options.instructions.as_ref().map(|i| i.name.as_str()),
         "plan": plan,
     });
     let path = root.join(RUN_FILE);
@@ -1716,6 +1722,7 @@ fn score_run(root: &Path, record: &Value, branch: Option<Shape>) -> Result<RunRe
         lang,
         shape,
         noise_rules,
+        instructions: record["instructions"].as_str(),
         workdir: &ran_in,
         additional_dirs: &additional,
         native_dir: native_memory_file(&plan).and_then(Path::parent),
@@ -1900,7 +1907,7 @@ mod tests {
 "#;
 
     fn info(arm: &str, profile: Profile) -> RunInfo<'_> {
-        RunInfo { arm, client: "replay", profile, lang: None, shape: Shape::Split, noise_rules: 0, workdir: Path::new(WORKDIR), additional_dirs: &[], native_dir: None }
+        RunInfo { arm, client: "replay", profile, lang: None, shape: Shape::Split, noise_rules: 0, instructions: None, workdir: Path::new(WORKDIR), additional_dirs: &[], native_dir: None }
     }
 
     fn played(stream: &str) -> Played {
@@ -1942,6 +1949,7 @@ mod tests {
             now_ms: 0,
             noise: Vec::new(),
             noise_name: "noise".into(),
+            instructions: None,
             shape: Shape::Split,
             agent_eval: PathBuf::from("/bin/agent-eval"),
         }
@@ -2645,6 +2653,39 @@ mod tests {
         let (second, output) = joined[1].unwrap();
         assert!((second - 0.08).abs() < 1e-9 && output == 400, "the client reports a continued conversation's cost and usage by model from its start: {:?}", joined[1]);
         assert_eq!(cost(Shape::Split), [Some((0.32, 1500)), Some((0.40, 1900))], "a new conversation reports only its own");
+    }
+
+    #[test]
+    fn the_instructions_of_a_run_are_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("fixture");
+        std::fs::create_dir_all(&fixture).unwrap();
+        let record_of = |name: &str, instructions: Option<task::Instructions>| {
+            let layout = Layout { root: dir.path().join(name) };
+            let mut opts = options(dir.path().join("clawg"));
+            opts.instructions = instructions;
+            prepare(&task(), Arm::A0, &fixture, &layout, &opts, &Client::Replay(dir.path().join("stream.jsonl"))).unwrap();
+            std::fs::write(layout.root.join("stream.jsonl"), STREAM).unwrap();
+            (read_record(&layout.root).unwrap(), scored(&layout.root))
+        };
+
+        let (record, result) = record_of("with", Some(task::Instructions { name: "search-first".into(), text: "Search before the first edit.\n".into() }));
+        assert_eq!(record["instructions"], json!("search-first"), "the run file names them");
+        assert_eq!(result.instructions.as_deref(), Some("search-first"), "and so does the result scored from it");
+        assert_eq!(serde_json::to_value(&result).unwrap()["instructions"], json!("search-first"));
+
+        let (record, result) = record_of("without", None);
+        assert_eq!(record["instructions"], Value::Null);
+        assert_eq!(result.instructions, None);
+        assert!(serde_json::to_value(&result).unwrap().get("instructions").is_none(), "a run without them writes the result it wrote before");
+    }
+
+    #[test]
+    fn a_result_written_before_instructions_still_reads() {
+        let r: RunResult = serde_json::from_str(OLD_RESULT).unwrap();
+        assert_eq!(r.instructions, None, "a run without instructions of its own");
+        let named = OLD_RESULT.replacen(r#""arm": "a3""#, r#""arm": "a3", "instructions": "search-first""#, 1);
+        assert_eq!(serde_json::from_str::<RunResult>(&named).unwrap().instructions.as_deref(), Some("search-first"));
     }
 
     const OLD_RESULT: &str = r#"{"task": "t", "category": "K1", "example": false, "arm": "a3", "client": "replay", "lang": null,

@@ -28,6 +28,15 @@ fn parse_protocol(raw: &str) -> Result<Variant, String> {
     Variant::parse(raw).ok_or_else(|| format!("`{raw}` is not a protocol variant; use full, short, lean or off"))
 }
 
+/// Reads a `--telemetry` value: `on` or `off`.
+fn parse_switch(raw: &str) -> Result<bool, String> {
+    match raw {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("`{raw}` is neither on nor off")),
+    }
+}
+
 /// Trims an `--agent` value, refusing one with nothing left: a blank id
 /// would be an agent no client could ever name again.
 fn parse_agent(raw: &str) -> Result<String, String> {
@@ -342,6 +351,12 @@ pub enum Command {
         /// variant chosen before.
         #[arg(long, value_name = "VARIANT", value_parser = parse_protocol, conflicts_with_all = ["remove", "local", "path"])]
         protocol: Option<Variant>,
+        /// Claude Code only: whether its usage telemetry (each request's
+        /// tokens and cost) goes to this profile's daemon, `on` (what setup
+        /// does unless told otherwise) or `off`. Without it, setup keeps
+        /// what was chosen before.
+        #[arg(long, value_name = "on|off", value_parser = parse_switch, conflicts_with_all = ["remove", "local", "path"])]
+        telemetry: Option<bool>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -1680,6 +1695,28 @@ mod tests {
     }
 
     #[test]
+    fn setup_takes_the_telemetry_on_or_off() {
+        let telemetry = |args: &[&str]| {
+            let all: Vec<&str> = ["clawg", "setup", "claude-code"].iter().chain(args).copied().collect();
+            match parse(&all).command {
+                Command::Setup { telemetry, .. } => telemetry,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(telemetry(&[]), None);
+        assert_eq!(telemetry(&["--telemetry", "on"]), Some(true));
+        assert_eq!(telemetry(&["--telemetry=off"]), Some(false));
+        for bad in [&["--telemetry", "yes"][..], &["--telemetry", "OFF"], &["--telemetry"]] {
+            let all: Vec<&str> = ["clawg", "setup", "claude-code"].iter().chain(bad).copied().collect();
+            assert!(Cli::try_parse_from(all).is_err(), "{bad:?}");
+        }
+        for with in ["--remove", "--local"] {
+            assert!(Cli::try_parse_from(["clawg", "setup", "claude-code", "--telemetry", "off", with]).is_err(), "{with}");
+        }
+        assert!(Cli::try_parse_from(["clawg", "setup", "claude-code", "--telemetry", "off", "--path", "x"]).is_err());
+    }
+
+    #[test]
     fn setup_takes_a_client_a_profile_dry_run_and_remove() {
         assert_eq!(
             parse(&["clawg", "setup", "claude-code"]).command,
@@ -1690,6 +1727,7 @@ mod tests {
                 local: false,
                 path: None,
                 protocol: None,
+                telemetry: None,
                 profile: ProfileArg { profile: None }
             }
         );
@@ -1702,6 +1740,7 @@ mod tests {
                 local: false,
                 path: None,
                 protocol: None,
+                telemetry: None,
                 profile: ProfileArg { profile: Some("dev".into()) }
             }
         );
@@ -1714,6 +1753,7 @@ mod tests {
                 local: false,
                 path: None,
                 protocol: None,
+                telemetry: None,
                 profile: ProfileArg { profile: Some("dev".into()) }
             }
         );

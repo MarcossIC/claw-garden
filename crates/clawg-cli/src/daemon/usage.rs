@@ -16,8 +16,8 @@ use clawg_core::memory::db::MemoryStore;
 use clawg_core::usage::claude_code::{self, Read, Source};
 use clawg_core::usage::projects::project_of_folder;
 use clawg_core::usage::store::{
-    Batch, CallRow, ResponseRow, SourceKey, UnreadRow, UsageDb, UsageError,
-    USAGE_FILE,
+    ApiRequestRow, Batch, CallRow, ResponseRequest, ResponseRow, SourceKey,
+    UnreadRow, UsageDb, UsageError, USAGE_FILE,
 };
 use clawg_core::usage::{plain_id, CLAUDE_CODE};
 use tokio::sync::Notify;
@@ -239,6 +239,16 @@ impl Stamp<'_> {
 
     fn batch(&self, file: FileRead) -> Batch {
         let Read { responses, calls, results, unread } = file.read;
+        let requests = responses
+            .iter()
+            .filter_map(|r| {
+                Some(ResponseRequest {
+                    agent: CLAUDE_CODE.to_string(),
+                    response_id: r.response_id.clone(),
+                    request_id: r.request_id.clone()?,
+                })
+            })
+            .collect();
         let response = |r: claude_code::Response| ResponseRow {
             agent: CLAUDE_CODE.to_string(),
             project_id: self.project(r.cwd.as_ref()),
@@ -272,6 +282,7 @@ impl Stamp<'_> {
         };
         Batch {
             responses: responses.into_iter().map(response).collect(),
+            requests,
             calls: calls.into_iter().map(call).collect(),
             results,
             unread: unread.into_iter().map(unread_row).collect(),
@@ -465,6 +476,19 @@ impl UsageLink {
             row.machine_id = db.machine_id().to_string();
             db.write(&Batch { responses: vec![row], ..Batch::default() })
         });
+    }
+
+    /// Keeps the requests a client's telemetry reported, answered once
+    /// they are written; nothing when the record is off.
+    pub async fn record_api_requests(&self, mut rows: Vec<ApiRequestRow>) {
+        self.write_awaited("a client's requests", move |db| {
+            let machine_id = db.machine_id().to_string();
+            for row in &mut rows {
+                row.machine_id.clone_from(&machine_id);
+            }
+            db.write_api_requests(&rows).map(drop)
+        })
+        .await;
     }
 
     /// Asks for a pass now.
@@ -698,6 +722,25 @@ mod tests {
 
         assert_eq!((passed.files, passed.responses), (1, 1));
         assert_eq!(f.ids(), ["msg_1", "msg_2"]);
+    }
+
+    #[test]
+    fn a_pass_keeps_the_request_of_each_response() {
+        let mut f = Fixture::new();
+        let mut line: serde_json::Value =
+            serde_json::from_str(&response_line("msg_1", "/work/app")).unwrap();
+        line["requestId"] = json!("req_1");
+        f.append("s1", &format!("{line}\n"));
+        f.append("s1", &response_line("msg_2", "/work/app"));
+
+        f.pass(PASS_BUDGET);
+
+        let links = f.db.response_requests_since(0).unwrap();
+        let pairs: Vec<(&str, &str)> = links
+            .iter()
+            .map(|l| (l.response_id.as_str(), l.request_id.as_str()))
+            .collect();
+        assert_eq!(pairs, [("msg_1", "req_1")]);
     }
 
     #[test]

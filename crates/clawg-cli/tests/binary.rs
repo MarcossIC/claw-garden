@@ -5008,6 +5008,15 @@ async fn setup_cursor_refuses_a_protocol() {
 }
 
 #[tokio::test]
+async fn setup_cursor_refuses_the_telemetry() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.run(&["setup", "cursor", "--profile", "dev", "--telemetry", "off"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_of(&out));
+    assert!(stderr_of(&out).contains("Cursor reports no usage"), "{}", stderr_of(&out));
+    assert!(!sandbox.home.join(".cursor").exists(), "a refusal writes nothing");
+}
+
+#[tokio::test]
 async fn setup_protocol_short_writes_the_short_block() {
     let sandbox = Sandbox::new();
     let empty = sandbox.home.join("empty-path");
