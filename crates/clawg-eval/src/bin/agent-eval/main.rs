@@ -382,6 +382,7 @@ fn prepare(args: &RunArgs, t: &task::Task, noise: Vec<task::SeedMemory>, client:
         now_ms: now_ms(),
         noise,
         noise_name: args.noise.clone(),
+        instructions: None,
         shape: args.shape,
         agent_eval,
     };

@@ -12,7 +12,7 @@ use clawg_core::preferences::{Lang, Preferences};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::task::{SeedMemory, Task};
+use crate::task::{Instructions, SeedMemory, Task};
 use crate::{rules, seed};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +209,8 @@ pub struct Options {
     pub noise: Vec<SeedMemory>,
     /// The name of that noise, which a run records.
     pub noise_name: String,
+    /// What the user's `CLAUDE.md` of the run says before the arm's own block.
+    pub instructions: Option<Instructions>,
     pub shape: Shape,
     /// The `agent-eval` binary the hooks of the harness run; absolute.
     pub agent_eval: PathBuf,
@@ -308,6 +310,8 @@ pub fn plan(task: &Task, arm: Arm, layout: &Layout, options: &Options) -> Result
     let mut servers = serde_json::Map::new();
     let mut settings = json!({});
     let memories = seed::seeded(&task.memories, &options.noise);
+    let instructions = layout.config_dir().join("CLAUDE.md");
+    let own = options.instructions.as_ref().map(|i| i.text.clone());
 
     if arm.has_clawg() {
         let state = State {
@@ -315,7 +319,8 @@ pub fn plan(task: &Task, arm: Arm, layout: &Layout, options: &Options) -> Result
             profile: options.profile,
             servers: setup::File { path: layout.config_dir().join(".claude.json"), text: None },
             settings: setup::File { path: layout.config_dir().join("settings.json"), text: None },
-            instructions: setup::File { path: layout.config_dir().join("CLAUDE.md"), text: None },
+            // The block goes after the user's text, as `setup` adds it to a file that has some.
+            instructions: setup::File { path: instructions.clone(), text: own.clone() },
             language: options.lang,
             version: setup::own_version()?,
             protocol: match arm {
@@ -342,9 +347,11 @@ pub fn plan(task: &Task, arm: Arm, layout: &Layout, options: &Options) -> Result
                 }
             }
         }
-        if let (true, FileStep::Write(body)) = (arm.has_protocol(), setup_plan.instructions) {
-            files.push((state.instructions.path.clone(), body));
-        }
+        let body = match setup_plan.instructions {
+            FileStep::Write(body) if arm.has_protocol() => Some(body),
+            _ => own,
+        };
+        files.extend(body.map(|body| (instructions, body)));
         let data = layout.data_dir(options.profile);
         // An ephemeral port, so a run never takes the profile's port from a
         // daemon of the user's.
@@ -366,6 +373,8 @@ pub fn plan(task: &Task, arm: Arm, layout: &Layout, options: &Options) -> Result
             });
         }
         after.push(Step { program: clawg, args: ["stop", "--profile", options.profile.as_str()].map(String::from).to_vec() });
+    } else if let Some(text) = own {
+        files.push((instructions, text));
     }
     let native_dir = layout.config_dir().join("projects").join(seed::project_slug(&workdir)).join("memory");
     if arm == Arm::A4 && !memories.is_empty() {
@@ -504,9 +513,14 @@ mod tests {
             now_ms: 1_800_000_000_000,
             noise: Vec::new(),
             noise_name: "noise".into(),
+            instructions: None,
             shape: Shape::Split,
             agent_eval: harness(),
         }
+    }
+
+    fn house_rules() -> Instructions {
+        Instructions { name: "house".into(), text: "## House rules\n\nAnswer in one line.\n".into() }
     }
 
     fn harness() -> PathBuf {
@@ -578,6 +592,42 @@ mod tests {
 
         for arm in [Arm::A3, Arm::A3Short, Arm::A3Full, Arm::A4, Arm::L0] {
             assert!(with(rules(300, "{}"), arm).is_ok(), "{arm:?} has no startup hook of the harness");
+        }
+    }
+
+    #[test]
+    fn the_instructions_go_before_the_protocol_block() {
+        let mut with_rules = options(None);
+        with_rules.instructions = Some(house_rules());
+        for arm in [Arm::A3, Arm::A3Eager, Arm::A3Short, Arm::A3Full, Arm::A3NoTools, Arm::B] {
+            let alone = plan(&task(true), arm, &layout(), &options(None)).unwrap();
+            let both = plan(&task(true), arm, &layout(), &with_rules).unwrap();
+            let block = file(&alone, "CLAUDE.md").unwrap();
+            assert_eq!(file(&both, "CLAUDE.md").unwrap(), format!("{}\n{block}", house_rules().text), "{arm:?}: the block follows as setup adds it to a file that has text");
+            assert_eq!(both.files.len(), alone.files.len(), "{arm:?}: one CLAUDE.md");
+        }
+    }
+
+    #[test]
+    fn an_arm_without_the_block_gets_the_instructions_alone() {
+        let mut with_rules = options(None);
+        with_rules.instructions = Some(house_rules());
+        for arm in [Arm::A0, Arm::A2, Arm::A4, Arm::L0, Arm::L1, Arm::L2] {
+            let plan = plan(&task(true), arm, &layout(), &with_rules).unwrap();
+            assert_eq!(file(&plan, "CLAUDE.md"), Some(house_rules().text.as_str()), "{arm:?}");
+            let path = &plan.files.iter().find(|(p, _)| p.ends_with("CLAUDE.md")).unwrap().0;
+            assert_eq!(*path, layout().config_dir().join("CLAUDE.md"), "{arm:?}: the user's file, in the run's configuration");
+        }
+    }
+
+    #[test]
+    fn a_run_without_instructions_writes_the_block_alone() {
+        for arm in [Arm::A3, Arm::A3Short, Arm::A3Full, Arm::B] {
+            let plan = plan(&task(true), arm, &layout(), &options(None)).unwrap();
+            assert!(file(&plan, "CLAUDE.md").unwrap().starts_with(setup::BEGIN_MARKER), "{arm:?}");
+        }
+        for arm in [Arm::A0, Arm::A2, Arm::A4, Arm::L0] {
+            assert!(file(&plan(&task(true), arm, &layout(), &options(None)).unwrap(), "CLAUDE.md").is_none(), "{arm:?}");
         }
     }
 

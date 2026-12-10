@@ -336,6 +336,14 @@ fn memory_problems(name: &str, memory: &SeedMemory) -> Vec<String> {
     out
 }
 
+/// Instructions of the user that a run has besides what its arm installs: the
+/// text of a file, named by that file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instructions {
+    pub name: String,
+    pub text: String,
+}
+
 /// Whether `name` names a noise: [`DEFAULT_NOISE`], or that and a dash and a name
 /// in lowercase letters, digits and dashes, so it cannot reach another file.
 pub fn check_noise_name(name: &str) -> Result<(), TaskError> {

@@ -1942,6 +1942,7 @@ mod tests {
             now_ms: 0,
             noise: Vec::new(),
             noise_name: "noise".into(),
+            instructions: None,
             shape: Shape::Split,
             agent_eval: PathBuf::from("/bin/agent-eval"),
         }
