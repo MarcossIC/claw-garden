@@ -729,6 +729,7 @@ mod tests {
             rereads: None,
             artifacts: vec![],
             paired: None,
+            instructions: None,
         }
     }
 
