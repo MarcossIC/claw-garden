@@ -53,7 +53,7 @@ Fuera de alcance, aunque esté cerca:
 
 ## Medición
 
-La campaña es paga y la autoriza la persona. Corre con el build de prueba de `develop` que traiga este cambio, el mismo `clawg.exe` y el mismo `agent-eval.exe` en todas las corridas, la copia de Claude Code que esté instalada al preparar la carpeta, `claude-sonnet-5-5` con esfuerzo `high`, el brazo `a3` y el ruido de 15 reglas, como las campañas anteriores.
+La campaña es paga y la autoriza la persona. Corre con el build de prueba de `develop` que traiga este cambio, el mismo `clawg.exe` y el mismo `agent-eval.exe` en todas las corridas, la copia de Claude Code 2.1.322 de las campañas anteriores, `claude-sonnet-5-5` con esfuerzo `high`, el brazo `a3` y el ruido de 15 reglas, como las campañas anteriores.
 
 ### Las piezas
 
@@ -89,7 +89,7 @@ Todas por pieza, contra `none`. Una corrida con un artefacto queda fuera de su c
 
 - **E**: corridas que aprueban todos sus checks.
 - **K**: E en las tres tareas K cortas, sobre 30. **H**: E en S, C y N, sobre 30.
-- **B**: corridas de la K larga, D y R en las que `search_memory` o `recall_context` aparece antes del primer `Write` o `Edit`.
+- **B**: corridas de la K larga, D y R cuya última sesión, la que necesita lo que dejó una anterior o la memoria sembrada, llama a `search_memory` o `recall_context` antes de su primer `Write` o `Edit`.
 - **T**: la mediana, sobre las sesiones jugadas, de la suma de entrada, caché leída y caché escrita de cada pedido de la conversación principal.
 - **Costo**: la media en USD por corrida, de `agent-eval costs`.
 - **Q**: corridas que no aprueban y cuya última respuesta termina preguntándole algo a la persona. Se listan una por una.
@@ -158,6 +158,14 @@ De paso, sin regla nueva:
 - Paso 2, desvío: H6 se cumple con la regla del ruido, más amplia que la escrita: se rechaza un texto con un trazador de cualquier tarea del directorio de datos, no sólo de la que se corre. Una pieza se mide en todas las tareas, así que tiene que estar limpia de todas. Suma `task::tests::instructions_are_named_by_their_file`, que prueba el nombre sin tocar disco.
 - Paso 4, desvío: H11 no se hace. `costs` queda como está: sus líneas están fijadas enteras por tres tests, y sumarle una columna obligaba a cambiarlos. El costo por pieza se lee de `report`, que ya separa las filas, y en una campaña el nombre de la carpeta de la corrida lleva la pieza.
 - Paso 4, desvío: la columna `instructions` de H9 y H10 es la última de su tabla y aparece sólo cuando alguna fila tiene instrucciones. Los tests fijan el final del encabezado y de las filas de las dos tablas, y así el reporte de una campaña anterior sale igual, byte por byte.
+- Paso 8, antes de correr: B queda escrita como la contó la campaña de contract-diet, sobre la última sesión de la corrida (la K larga, la tercera de D y la segunda de R en cada rama). Contada sobre la corrida entera, como decía este plan, daba 6 de 12 y no los 7 de 12 publicados. Con esa definición el script reproduce las tres campañas que tienen números publicados: `a3` E 11 de 12, B 7 de 12 y T 207.796; `a3-lean` 11, 7 y 188.734; `a3-lean-bare` 12, 7 y 167.778. Los umbrales de la regla no cambian.
+- Paso 8, antes de correr: la campaña usa la copia de Claude Code 2.1.322 con que corrieron las campañas anteriores, no la instalada hoy. Los números de línea base que cita este plan y los gastos por corrida salieron con ese cliente, y el arnés ya corrió 159 corridas con él.
+- Paso 8: el script de la campaña borra el modelo de embeddings del home de cada corrida ya puntuada. Volver a puntuar una corrida lee sólo sus streams.
 - Pasos 5 y 6, en un commit: el paso 6 no pidió código. Sus dos tests de punta a punta pasaron al escribirlos, con lo que ya habían dejado los pasos 1 a 4; el del paso 5 falló hasta que `agent-eval tasks` listó las piezas.
 
 ## Verificación
+
+Cierre sobre `45ffec10`, en Windows y con `target-test` limpio para este cambio:
+- `cargo test --workspace --target-dir target-test`: pasa.
+- `cargo clippy --workspace --all-targets --target-dir target-test -- -D warnings`: sin hallazgos.
+- `cargo clippy -p clawg-cli --target-dir target-test -- -D warnings`: sin hallazgos.
