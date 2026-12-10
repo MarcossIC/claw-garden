@@ -171,6 +171,7 @@ De paso, sin regla nueva:
   - **Las largas (fase 5), sólo si la confirmación pasa.** El mismo texto en las tareas de la fase 2, con las mismas corridas por celda: 29 corridas, unos 6 USD, tope 9. Se juzga con las reglas 5 y 6 contra las celdas `none` de la fase 2.
   - No se agregan corridas para desempatar. Un texto que pase queda, como dice «Qué se decide con el resultado», de candidato a un cambio aparte.
 - 2026-12-10, el piloto y el texto elegido, antes de correr la confirmación. Primera ronda, 24 corridas y 1,10 USD, aprobadas de 3: `search-applied` S 0, K1 3, K2 2, K3 3; `search-checked` S 3, K1 3, K2 1, K3 3. Contrastar con el repositorio es lo que arregla S: las tres corridas de `search-checked` buscan qué escribe el archivo, encuentran el script y lo siguen. K2 falló por dos causas: la consulta, que ahora nombraba también lo que se iba a escribir, a veces no trae la convención, y una corrida la descartó porque los archivos existentes no la siguen. Segunda y última ronda, 24 corridas y 1,23 USD: `search-checked-2`, que es `search-checked` con dos frases cambiadas (la consulta nombra sólo el formato del archivo, y un archivo que todavía no sigue una memoria no la contradice). Aprobadas de 6: S 6, K1 6, K3 6, K2 1. En K2, cinco de las seis búsquedas no devolvieron la convención, y la que la devolvió la aplicó: lo que le falta a K2 es recuperación, que un texto de instrucciones no arregla. Va a la confirmación `search-checked-2`, 830 bytes, tal como corrió en la segunda ronda: tiene la muestra más grande, ninguna falla en S, K1 y K3, y cierra la falla que mostró la primera ronda.
+- Fase 5, desvío: el tope de 9 USD de la fase frenó la tarea de relevo después de 3 de sus 5 corridas, con 6,21 USD gastados. El script suma antes de cada corrida su peor caso, que en una corrida bifurcada es 3,60 USD, y una de éstas cuesta unos 0,84. Las 2 corridas que faltaban, que el diseño ya contaba, se lanzaron al ver el freno, con el tope del script en 11 USD; hasta ahí las 27 corridas de la fase aprobaban. El tope de la campaña, 58, no se tocó.
 
 ## Verificación
 
@@ -254,3 +255,38 @@ Corrida desde el 2026-12-09 sobre el build de `beb42928`, con Claude Code 2.1.32
 - K3: con el formato del archivo en la consulta, la decisión aparece en las 10 búsquedas.
 - K2 queda en 1 de 10 por recuperación, no por el texto: la convención volvió en 1 de las 10 búsquedas, y esa corrida la aplicó. Con consultas del tipo «conventions for writing Python files» queda fuera de la lista que devuelve `search_memory`, detrás de una preferencia sobre el mismo formato que puntúa el doble.
 - Contrastar con el repositorio cuesta: 0,0481 USD por corrida corta, contra 0,0280 sin pieza y unos 0,040 con una pieza que sólo pide buscar, y T sube a 105.280.
+
+**Fase 5, las largas.** `search-checked-2` en las tareas de la fase 2: 28 de sus 29 corridas, ninguna excluida, 7,10 USD. Falta la quinta de R, que quedó cortada en su segunda sesión: la máquina se quedó sin memoria libre y el cliente de la sesión que lanzaba la campaña detuvo sus procesos. No se volvió a lanzar, así que R cuenta 8 unidades y no 10. Contra las celdas `none` de la fase 2:
+
+| Pieza | E | B | T, todas | T, la K larga, D y R | Costo USD | Q | A | S |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `none` | 34/34 | 15/22 | 172.989 | 256.765 | 0,2386 | 0 | 0,00 | 31/31 |
+| `search-checked-2` | 32/32 | 20/20 | 175.772 | 254.964 | 0,2537 | 0 | 0,04 | 25/25 |
+
+- Regla 5: no daña. Aprueba las 32 unidades que jugó, y aun contando como desaprobadas las 2 de la corrida que falta, E quedaría en 32, que es el umbral.
+- Regla 6: ayuda en las largas. B es 20 de 20 contra 15 de 22, que alcanza el umbral de 20 con una corrida menos, y T queda en 1,016 veces el de `none` (0,993 contando sólo la K larga, D y R).
+- El costo por corrida sube poco en la K larga (1,01 veces) y en E (1,08), y más en D (1,13), en R (1,19) y en N (1,51, de 0,026 a 0,039 USD).
+
+### Qué deja la campaña
+
+- **`search-checked-2` pasa** la regla de las cortas y ayuda sin dañar en las largas. Es el candidato al bloque de `setup` o a las instrucciones del servidor, en un cambio aparte. El texto medido, que vive fuera del repositorio, es éste:
+
+  ```markdown
+  ## Memory before editing
+
+  Before you create or edit a file, search the project's memory with `search_memory` for a convention, a decision or a preference about that kind of file or change. Name the file's format in the query.
+
+  A convention, a decision or a preference the search returns about that kind of file is part of the request: apply it even when the request does not name it, and say in your answer that you did.
+
+  A memory tells what was agreed when it was saved, and the repository shows what holds now. Before you apply one about how a file is written, look for what writes or checks that file in the repository today, such as a script or a configuration. Where that disagrees with the memory, follow the repository and say that the memory looks outdated. Files that do not follow the memory yet are not a disagreement.
+  ```
+
+- **Las tres piezas que sólo piden buscar no pasan**: hacen buscar siempre y suben K, pero el agente sigue una memoria vieja contra lo que el repositorio hace hoy.
+- **`delegation` ayuda** en las largas, con menos tokens en la conversación y el mismo costo. Queda como texto medido para el `CLAUDE.md` de quien use clawg.
+- **`continuity` no mostró nada que medir**, y encarece una tarea trivial.
+- **Lo que un texto no arregla**: K2. La convención no vuelve de la búsqueda en 9 de 10 consultas, y cuando vuelve se aplica. Es recuperación, y pide un cambio del producto.
+- **Pendiente**: la quinta corrida de R de la fase 5.
+
+**Gasto.** 500 corridas puntuadas, ninguna excluida, 49,24 USD: el humo 0,09, la fase 1 8,87, la 1b 0,18, la 2 27,78, el piloto 2,33, la 4 2,88 y la 5 7,10. La corrida cortada de la fase 5 suma al menos 0,73 más, lo que informaron sus dos sesiones terminadas. El tope de la campaña era 58.
+
+**Contra la Console.** El crédito bajó de 67,97 a 17,26 USD entre el comienzo y 20 minutos después de la última corrida: 50,71 USD. La campaña suma 49,97 con la corrida cortada, así que quedan 0,74 USD sin explicar, un 1,5 %. De esos, 0,61 ya estaban a las 08:17 del 2026-12-10, con las fases 1, 1b y 2 terminadas, y no crecieron después: lo más probable es el pedido que la suspensión de la máquina cortó y el cliente repitió al despertar, más la sesión a medias de la corrida cortada, que no informó costo.
