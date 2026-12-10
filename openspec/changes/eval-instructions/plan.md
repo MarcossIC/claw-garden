@@ -155,5 +155,8 @@ De paso, sin regla nueva:
 ## Registro
 
 - 2026-12-09: plan aprobado en la conversación, tal como está: el tope de 58 USD, la línea base `a3` y sin el archivo entero de la referencia como brazo. Con el pedido de hacer varias pruebas hasta encontrar la mejor configuración: lo que sobre del tope después de la fase 3 queda para una hipótesis más, con su regla escrita acá antes de correr.
+- Paso 2, desvío: H6 se cumple con la regla del ruido, más amplia que la escrita: se rechaza un texto con un trazador de cualquier tarea del directorio de datos, no sólo de la que se corre. Una pieza se mide en todas las tareas, así que tiene que estar limpia de todas. Suma `task::tests::instructions_are_named_by_their_file`, que prueba el nombre sin tocar disco.
+- Paso 4, desvío: H11 no se hace. `costs` queda como está: sus líneas están fijadas enteras por tres tests, y sumarle una columna obligaba a cambiarlos. El costo por pieza se lee de `report`, que ya separa las filas, y en una campaña el nombre de la carpeta de la corrida lleva la pieza.
+- Paso 4, desvío: la columna `instructions` de H9 y H10 es la última de su tabla y aparece sólo cuando alguna fila tiene instrucciones. Los tests fijan el final del encabezado y de las filas de las dos tablas, y así el reporte de una campaña anterior sale igual, byte por byte.
 
 ## Verificación
