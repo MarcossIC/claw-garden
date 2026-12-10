@@ -488,14 +488,19 @@ const COSTS_HEADER: &str = "run,task,arm,started_at,ended_at,api_key_source,mode
 /// by duration are the main loop's, so they go on the line of the session's
 /// model only. A session that printed no result has a line without figures.
 /// The first session of the new branch of a fork is not listed: it is the one
-/// the continued branch lists.
+/// the continued branch lists. When a run has instructions of its own, every
+/// line ends with one more field, theirs, empty in a run without any.
 pub fn costs(runs: &[(String, RunResult)]) -> String {
     let field = |v: Option<&str>| match v {
         Some(s) if s.contains([',', '"', '\n']) => format!("\"{}\"", s.replace('"', "\"\"")),
         Some(s) => s.to_owned(),
         None => String::new(),
     };
+    let named = runs.iter().any(|(_, r)| r.instructions.is_some());
     let mut out = String::from(COSTS_HEADER);
+    if named {
+        out.push_str(",instructions");
+    }
     out.push('\n');
     for (name, r) in runs {
         let skipped = r.records().len() - own_sessions(r).len();
@@ -503,7 +508,11 @@ pub fn costs(runs: &[(String, RunResult)]) -> String {
             let head = [Some(name.as_str()), Some(r.task.as_str()), Some(r.arm.as_str()), s.started_at.as_deref(), s.ended_at.as_deref(), s.api_key_source.as_deref()]
                 .map(field)
                 .join(",");
-            let tail = format!("{},{}", i + 1, r.shape.as_str());
+            let mut tail = format!("{},{}", i + 1, r.shape.as_str());
+            if named {
+                tail.push(',');
+                tail.push_str(&field(r.instructions.as_deref()));
+            }
             let Some(outcome) = &s.outcome else {
                 out.push_str(&format!("{head}{},{tail}\n", ",".repeat(9)));
                 continue;
@@ -935,6 +944,30 @@ mod tests {
         );
         assert_eq!(lines[3], "humo/b-port.a4.1,b-port,a4,,,,,,,,,,,,,1,split", "a session cut short is listed without figures");
         assert_eq!(lines.len(), 4);
+    }
+
+    #[test]
+    fn the_costs_name_the_instructions() {
+        let with = |name: Option<&str>| {
+            let mut r = result(&spec("a-count", "a0"));
+            r.session.model = Some("m".to_owned());
+            r.instructions = name.map(str::to_owned);
+            r
+        };
+        let cut = {
+            let mut r = with(Some("search-list"));
+            r.session.outcome = None;
+            r
+        };
+        let csv = costs(&[("plain".to_owned(), with(None)), ("named".to_owned(), with(Some("search-plain"))), ("cut".to_owned(), cut)]);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], format!("{COSTS_HEADER},instructions"));
+        assert_eq!(lines[1], "plain,a-count,a0,,,,m,0,0,0,0,0,0,0.25,,1,split,", "a run without them has the column empty");
+        assert_eq!(lines[2], "named,a-count,a0,,,,m,0,0,0,0,0,0,0.25,,1,split,search-plain");
+        assert_eq!(lines[3], "cut,a-count,a0,,,,,,,,,,,,,1,split,search-list", "a session cut short names them too");
+
+        let before = costs(&[("plain".to_owned(), with(None))]);
+        assert_eq!(before, format!("{COSTS_HEADER}\nplain,a-count,a0,,,,m,0,0,0,0,0,0,0.25,,1,split\n"), "the costs of runs without instructions are the lines they were");
     }
 
     #[test]

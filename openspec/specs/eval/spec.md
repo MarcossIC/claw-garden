@@ -2014,11 +2014,11 @@ Las instrucciones se nombran por su archivo, sin la extensión. Un nombre que no
 
 `run.json` y `result.json` MUST registrar el nombre de las instrucciones en `instructions`. Una corrida sin ellas escribe `null` en `run.json` y ningún campo en `result.json`, y un resultado escrito antes de este parámetro MUST leerse como una corrida sin instrucciones.
 
-`agent-eval report` MUST dar una fila aparte a las corridas de cada nombre (modifica AS22), después de las que no tienen, y la tabla de pares MUST sumar aparte las bifurcaciones de cada nombre. Las dos tablas llevan el nombre en una última columna `instructions`, que aparece sólo cuando alguna fila tiene instrucciones: el reporte de corridas sin ellas es el que era. `agent-eval costs` no cambia.
+`agent-eval report` MUST dar una fila aparte a las corridas de cada nombre (modifica AS22), después de las que no tienen, y la tabla de pares MUST sumar aparte las bifurcaciones de cada nombre. Las dos tablas llevan el nombre en una última columna `instructions`, que aparece sólo cuando alguna fila tiene instrucciones: el reporte de corridas sin ellas es el que era. `agent-eval costs` MUST sumar, con la misma condición, un último campo `instructions` a cada línea, vacío en una corrida sin instrucciones.
 
 ##### Escenario
 - GIVEN cinco corridas de una tarea bajo `a3`, dos sin instrucciones y tres con dos nombres
 - WHEN se reportan
 - THEN hay tres filas, la primera sin nombre, cada una con sus corridas y sus aprobadas
 
-**Tests:** `the_instructions_of_a_run_are_recorded`, `a_result_written_before_instructions_still_reads` (`run.rs`); `rows_are_split_by_the_instructions_of_the_run`, `pairs_are_split_by_the_instructions_of_the_run` (`report.rs`).
+**Tests:** `the_instructions_of_a_run_are_recorded`, `a_result_written_before_instructions_still_reads` (`run.rs`); `rows_are_split_by_the_instructions_of_the_run`, `pairs_are_split_by_the_instructions_of_the_run`, `the_costs_name_the_instructions` (`report.rs`).
