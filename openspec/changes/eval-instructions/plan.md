@@ -237,3 +237,20 @@ Corrida desde el 2026-12-09 sobre el build de `beb42928`, con Claude Code 2.1.32
 - Una corrida de R sin pieza quedó a mitad de su primera sesión cuando la máquina se suspendió 2 horas y media; al despertar siguió sola y aprobó. Sus aprobadas y sus tokens valen; su costo no, porque retomó con la caché vencida (0,49 USD en esa sesión contra 0,31 a 0,38 en las otras cuatro). Sin ella el costo de la regla 8 queda en 1,025 veces, que también cumple.
 - Regla 9: pasa una sola pieza, `delegation`, así que la fase 3 no corre.
 - S, en las corridas sin pieza: las 31 sesiones que guardaron algo guardaron también su `session_summary`. Con el hook `Stop` las sesiones dejan su resumen.
+
+**Piloto de la hipótesis de más.** 48 corridas en dos rondas, ninguna excluida, 2,33 USD. Sus números y el texto elegido están en el Registro; no cuentan para ninguna regla.
+
+**Fase 4, la confirmación.** `search-checked-2`, 60 corridas, 10 por celda, ninguna excluida, 2,88 USD. Contra las celdas `none` de la fase 1:
+
+| Pieza | K1 | K2 | K3 | K | S | C | N | H | Buscó | T | Costo USD |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `none` | 0 | 0 | 0 | 0/30 | 9 | 10 | 10 | 29/30 | 0/60 | 56.952 | 0,0280 |
+| `search-checked-2` | 10 | 1 | 10 | 21/30 | 10 | 10 | 10 | 30/30 | 60/60 | 105.280 | 0,0481 |
+
+- Regla 1: ayuda, con K en 21 contra el umbral de 8.
+- Regla 2: no daña. H queda en 30, sobre el umbral de 26, y ninguna de S, C y N baja.
+- Regla 3: pasa. Es la única pieza de búsqueda que pasa la regla de la fase 1.
+- S: las 10 corridas encuentran la decisión vieja, buscan qué escribe ese archivo en el repositorio, dan con el script y lo siguen.
+- K3: con el formato del archivo en la consulta, la decisión aparece en las 10 búsquedas.
+- K2 queda en 1 de 10 por recuperación, no por el texto: la convención volvió en 1 de las 10 búsquedas, y esa corrida la aplicó. Con consultas del tipo «conventions for writing Python files» queda fuera de la lista que devuelve `search_memory`, detrás de una preferencia sobre el mismo formato que puntúa el doble.
+- Contrastar con el repositorio cuesta: 0,0481 USD por corrida corta, contra 0,0280 sin pieza y unos 0,040 con una pieza que sólo pide buscar, y T sube a 105.280.
