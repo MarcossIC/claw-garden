@@ -169,3 +169,13 @@ Cierre sobre `45ffec10`, en Windows y con `target-test` limpio para este cambio:
 - `cargo test --workspace --target-dir target-test`: pasa.
 - `cargo clippy --workspace --all-targets --target-dir target-test -- -D warnings`: sin hallazgos.
 - `cargo clippy -p clawg-cli --target-dir target-test -- -D warnings`: sin hallazgos.
+
+Revisión, primera ronda, sobre `2c29c422..11e64e92`: `clawg review` (con `grok-4.7-high`, porque `gemini-4-carbon-high` llegó a su límite de uso; sesión `a21691dd-aaa2-4f33-89de-3e4b6249fd49`) y `change-reviewer`, sin ver uno el informe del otro. Los dos terminaron en BLOCKED.
+- **H11 sin hacer, crítico, los dos.** El motivo anotado no valía. Hecho en `ca8d71af`, con `the_costs_name_the_instructions`.
+- **`continuity.md` tenía dos párrafos y la tabla de Medición dice uno, los dos.** Es un párrafo desde `6ba6fe93`.
+- **Las dos piezas de lista decían una frase que `search-plain` no dice** (una sola búsqueda alcanza, y `read_memory` para un resultado cortado), sólo `clawg review`. Comprobado contra los archivos: la comparación de formas habría medido también esa frase. Salió de las dos en `9927ad97`, y ahora `search-triggers` y `search-mandatory` difieren sólo en el tono, el encabezado y la pregunta de control.
+- **La definición de B y la versión de Claude Code cambiaron en Medición después de aprobado el plan**, sólo `change-reviewer`. Las dos están en el Registro y son anteriores a la campaña; la regla de una campaña paga la aprueba la persona, así que la campaña no empieza sin ese visto bueno.
+- **`openspec/README.md`, `openspec/ROADMAP.md` y `openspec/ideas.md` no están en la lista de lo que cambia**, sólo `clawg review`. Son las filas que registran el cambio en los índices de openspec; quedan.
+- **Los asuntos de los commits `docs(openspec)` nombran el cambio**, sólo `clawg review`. Así nombra el repositorio esos commits (`docs(openspec): archive otel-usage …`), y cambiarlos pide reescribir el historial; quedan.
+- Sugerencias de `change-reviewer`. Hecha: la referencia nombra los tests nuevos de `tests/agent_eval.rs`. Sin hacer: registrar un hash del texto de las instrucciones, porque dos textos con el mismo nombre de archivo se ven como la misma pieza (en esta campaña la copia de datos no se reemplaza y `combined` es un nombre nuevo); un texto con los marcadores del bloque, que `setup` rechaza con su propio error; y que `agent-eval tasks` corta en el primer archivo inválido, que es anterior a este cambio.
+- El informe de `clawg review` no quedó guardado en la memoria: el daemon lo dejó en cola (`unconfirmed`).
