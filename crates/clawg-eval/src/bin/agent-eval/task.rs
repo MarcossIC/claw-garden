@@ -373,6 +373,20 @@ pub fn load_instructions(path: &Path, tasks: &[Task]) -> Result<Instructions, Ta
     if found.is_empty() { Ok(Instructions { name, text }) } else { Err(TaskError::Invalid { path: path.to_owned(), problems: found.join("; ") }) }
 }
 
+/// The instruction files `data` holds: every `instructions/*.md`, in the order
+/// of their names. A data directory without the folder has none.
+pub fn instruction_files(data: &Path) -> Result<Vec<PathBuf>, TaskError> {
+    let dir = data.join("instructions");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(TaskError::Read { path: dir, source }),
+    };
+    let mut files: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+    files.sort();
+    Ok(files)
+}
+
 /// Whether `name` names a noise: [`DEFAULT_NOISE`], or that and a dash and a name
 /// in lowercase letters, digits and dashes, so it cannot reach another file.
 pub fn check_noise_name(name: &str) -> Result<(), TaskError> {

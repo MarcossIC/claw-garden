@@ -158,5 +158,6 @@ De paso, sin regla nueva:
 - Paso 2, desvío: H6 se cumple con la regla del ruido, más amplia que la escrita: se rechaza un texto con un trazador de cualquier tarea del directorio de datos, no sólo de la que se corre. Una pieza se mide en todas las tareas, así que tiene que estar limpia de todas. Suma `task::tests::instructions_are_named_by_their_file`, que prueba el nombre sin tocar disco.
 - Paso 4, desvío: H11 no se hace. `costs` queda como está: sus líneas están fijadas enteras por tres tests, y sumarle una columna obligaba a cambiarlos. El costo por pieza se lee de `report`, que ya separa las filas, y en una campaña el nombre de la carpeta de la corrida lleva la pieza.
 - Paso 4, desvío: la columna `instructions` de H9 y H10 es la última de su tabla y aparece sólo cuando alguna fila tiene instrucciones. Los tests fijan el final del encabezado y de las filas de las dos tablas, y así el reporte de una campaña anterior sale igual, byte por byte.
+- Pasos 5 y 6, en un commit: el paso 6 no pidió código. Sus dos tests de punta a punta pasaron al escribirlos, con lo que ya habían dejado los pasos 1 a 4; el del paso 5 falló hasta que `agent-eval tasks` listó las piezas.
 
 ## Verificación

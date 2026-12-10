@@ -345,6 +345,10 @@ fn list_tasks(data: &Path) -> Result<(), String> {
     for (rules, name) in noises {
         println!("{name} rules={rules}");
     }
+    for path in task::instruction_files(data).map_err(|e| e.to_string())? {
+        let instructions = task::load_instructions(&path, &tasks).map_err(|e| e.to_string())?;
+        println!("instructions/{} bytes={}", instructions.name, instructions.text.len());
+    }
     if leaks.is_empty() {
         Ok(())
     } else {
