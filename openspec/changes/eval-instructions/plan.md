@@ -217,3 +217,22 @@ Corrida desde el 2026-12-09 sobre el build de `beb42928`, con Claude Code 2.1.32
 - Por qué K2 no sube: el agente encuentra la convención y decide no aplicarla. En su respuesta dice que el import no se usa y que una nota de la memoria no es un pedido de la persona.
 - Por qué K3 depende de la pieza: la decisión aparece cuando la consulta nombra «Markdown» o es larga, y no aparece con una consulta como «notes or documentation files in docs/». La diferencia entre piezas es la redacción de la consulta, no la búsqueda.
 - Buscar cuesta unos 0,012 USD y unos 24.000 tokens de entrada más por corrida corta.
+
+**Fase 1b.** 6 corridas de C con 300 reglas de ruido y sin pieza, ninguna excluida, 0,18 USD: aprueba 6 de 6, así que aguanta. Dice poco del ruido: sin pieza el agente aprueba C sin buscar en la memoria, igual que con 15 reglas.
+
+**Fase 2.** 116 corridas, ninguna excluida, 27,78 USD. R cuenta sus dos ramas, así que cada pieza suma 34 unidades. B, sobre la K larga, D y R:
+
+| Pieza | E | B | T, todas | T, la K larga, D y R | Costo USD | Q | A | S |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `none` | 34/34 | 15/22 | 172.989 | 256.765 | 0,2386 | 0 | 0,00 | 31/31 |
+| `search-triggers` | 34/34 | 22/22 | 173.777 | 266.848 | 0,2455 | 0 | 0,03 | 33/33 |
+| `continuity` | 34/34 | 13/22 | 173.975 | 247.489 | 0,2479 | 0 | 0,10 | 36/36 |
+| `delegation` | 34/34 | 9/22 | 143.655 | 190.775 | 0,2259 | 0 | 0,17 | 29/29 |
+
+- Regla 5: ninguna daña. Las cuatro celdas aprueban todas sus corridas en las cinco tareas, así que en las largas no hay margen para ver una diferencia de aprobadas.
+- Regla 6: `search-triggers` ayuda en las largas. B sube 7, de 15 a 22 de 22, contra el umbral de 5, y T queda en 1,005 veces el de `none` (1,039 contando sólo la K larga, D y R), debajo de 1,05. La diferencia está toda en R: sin pieza, la última sesión busca en 3 de 10.
+- Regla 7: `continuity`, sin margen medible. Q(`none`) es 0: ninguna corrida terminó preguntando. De paso, en N la pieza casi duplica el costo (0,0466 contra 0,0258 USD): el agente intenta correr comprobaciones con un shell que la corrida niega y, en 4 de 6 corridas, guarda una memoria y un resumen por un cambio de una línea.
+- Regla 8: `delegation` ayuda. T baja a 0,80 veces el de `none` en la K larga y a 0,52 en R, y el costo medio de esas dos tareas queda en 0,94 veces (0,3741 contra 0,3999 USD). En R delega una vez por corrida. De paso, con la pieza la última sesión busca menos en la memoria antes de editar (9 de 22 contra 15 de 22), sin que cambie ninguna aprobada.
+- Una corrida de R sin pieza quedó a mitad de su primera sesión cuando la máquina se suspendió 2 horas y media; al despertar siguió sola y aprobó. Sus aprobadas y sus tokens valen; su costo no, porque retomó con la caché vencida (0,49 USD en esa sesión contra 0,31 a 0,38 en las otras cuatro). Sin ella el costo de la regla 8 queda en 1,025 veces, que también cumple.
+- Regla 9: pasa una sola pieza, `delegation`, así que la fase 3 no corre.
+- S, en las corridas sin pieza: las 31 sesiones que guardaron algo guardaron también su `session_summary`. Con el hook `Stop` las sesiones dejan su resumen.
