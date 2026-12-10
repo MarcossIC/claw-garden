@@ -1986,3 +1986,39 @@ El brazo que mide `a3` sin los dos hooks de Bash que aprenden los programas ause
 - THEN difieren sólo en que `a3-notools` no tiene los grupos de `PostToolUse` y `PostToolUseFailure`
 
 **Tests:** `a3_notools_is_a3_without_the_tool_hooks`, `a3_notools_reads_and_prints_by_its_name` (`crates/clawg-eval/src/bin/agent-eval/arm.rs`).
+
+## `agent-eval`: las instrucciones de una corrida
+
+El parámetro que le da a una corrida un texto de instrucciones propio, para medir si un texto cambia lo que hace el agente sin escribir un brazo por texto. Sus tests corren con la suite, como los de las secciones anteriores. Origen: [eval-instructions](../../changes/eval-instructions/plan.md).
+
+### EI1. Las instrucciones de una corrida
+
+`--instructions FILE` MUST poner el texto del archivo como instrucciones de usuario de la corrida, en el `CLAUDE.md` de su configuración: antes del bloque del protocolo en un brazo que lo tiene, tal como `setup` suma su bloque a un archivo que ya tiene texto, y solo en un brazo sin bloque. Sin el parámetro, el `CLAUDE.md` de un brazo con bloque MUST ser el bloque solo, y un brazo sin bloque no tiene ninguno. Un archivo con CRLF se lee con LF.
+
+##### Escenario
+- GIVEN una tarea y un archivo de instrucciones
+- WHEN se planean `a3` y `a0` con él
+- THEN el `CLAUDE.md` de `a3` es el texto, una línea en blanco y el bloque de `a3` sin instrucciones, y el de `a0` es el texto
+
+**Tests:** `the_instructions_go_before_the_protocol_block`, `an_arm_without_the_block_gets_the_instructions_alone`, `a_run_without_instructions_writes_the_block_alone` (`arm.rs`); `a_replayed_run_carries_its_instructions` (`tests/agent_eval.rs`).
+
+### EI2. El nombre y el texto
+
+Las instrucciones se nombran por su archivo, sin la extensión. Un nombre que no es de letras minúsculas, dígitos y guiones MUST rechazarse como argumento inválido, nombrando `--instructions`. Un archivo que no se puede leer, uno vacío o uno cuyo texto contiene un trazador de cualquier tarea del directorio de datos MUST rechazarse antes de escribir nada de la corrida: el texto le daría a la sesión el hecho que una tarea mide.
+
+`agent-eval tasks` MUST validar igual cada `instructions/*.md` del directorio de datos y listar su nombre y sus bytes; un directorio de datos sin esa carpeta no tiene ninguno.
+
+**Tests:** `the_instructions_hold_no_tracer_of_the_task`, `instructions_are_named_by_their_file` (`task.rs`); `the_instructions_of_a_run_parse` (`main.rs`); `instructions_that_cannot_be_read_lay_nothing_out`, `the_instruction_files_are_valid_and_leak_no_tracer` (`tests/agent_eval.rs`).
+
+### EI3. El registro y el reporte
+
+`run.json` y `result.json` MUST registrar el nombre de las instrucciones en `instructions`. Una corrida sin ellas escribe `null` en `run.json` y ningún campo en `result.json`, y un resultado escrito antes de este parámetro MUST leerse como una corrida sin instrucciones.
+
+`agent-eval report` MUST dar una fila aparte a las corridas de cada nombre (modifica AS22), después de las que no tienen, y la tabla de pares MUST sumar aparte las bifurcaciones de cada nombre. Las dos tablas llevan el nombre en una última columna `instructions`, que aparece sólo cuando alguna fila tiene instrucciones: el reporte de corridas sin ellas es el que era. `agent-eval costs` no cambia.
+
+##### Escenario
+- GIVEN cinco corridas de una tarea bajo `a3`, dos sin instrucciones y tres con dos nombres
+- WHEN se reportan
+- THEN hay tres filas, la primera sin nombre, cada una con sus corridas y sus aprobadas
+
+**Tests:** `the_instructions_of_a_run_are_recorded`, `a_result_written_before_instructions_still_reads` (`run.rs`); `rows_are_split_by_the_instructions_of_the_run`, `pairs_are_split_by_the_instructions_of_the_run` (`report.rs`).
