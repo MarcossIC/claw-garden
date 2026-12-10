@@ -1,10 +1,10 @@
 change: eval-instructions
 objective: "1"
 depends_on: []
-phase: apply
+phase: verify
 artifacts:
   plan: done  # aprobado en la conversación el 2026-12-09; la campaña paga tiene fecha, el crédito con que corre vence el 2026-12-11
-  apply: pending
-  verify: pending
+  apply: done  # 481501b6..9927ad97
+  verify: pending  # dos rondas de revisión, en WARNINGS; falta la campaña paga
   archive: pending
 updated: 2026-12-09

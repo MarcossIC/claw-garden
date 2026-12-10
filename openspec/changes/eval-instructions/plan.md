@@ -180,3 +180,11 @@ Revisión, primera ronda, sobre `2c29c422..11e64e92`: `clawg review` (con `grok-
 - **Los asuntos de los commits `docs(openspec)` nombran el cambio**, sólo `clawg review`. Así nombra el repositorio esos commits (`docs(openspec): archive otel-usage …`), y cambiarlos pide reescribir el historial; quedan.
 - Sugerencias de `change-reviewer`. Hecha: la referencia nombra los tests nuevos de `tests/agent_eval.rs`. Sin hacer: registrar un hash del texto de las instrucciones, porque dos textos con el mismo nombre de archivo se ven como la misma pieza (en esta campaña la copia de datos no se reemplaza y `combined` es un nombre nuevo); un texto con los marcadores del bloque, que `setup` rechaza con su propio error; y que `agent-eval tasks` corta en el primer archivo inválido, que es anterior a este cambio.
 - El informe de `clawg review` no quedó guardado en la memoria: el daemon lo dejó en cola (`unconfirmed`).
+
+Cierre otra vez sobre `fdcafdb5`, después de los arreglos de la primera ronda: la suite pasa y los dos clippy terminan sin hallazgos.
+
+Revisión, segunda ronda, sobre `11e64e92..fdcafdb5`: los dos terminaron en WARNINGS y los dos lo mergearían.
+- `change-reviewer`: H11 resuelto, con el test que falla sin el campo; `continuity.md` y la referencia, resueltos. Queda abierto sólo el visto bueno de la persona a B y a la versión del cliente, que llegó después de su informe y está en el Registro.
+- `clawg review` (sesión `10db6761-3d3e-434b-8b6d-feae1c527782`, otra vez con `grok-4.7-high`): H11, la forma de `continuity` y las dos listas, resueltos. Repite que el asunto de `fdcafdb5` nombra el cambio; desde ese commit los asuntos de este cambio ya no lo nombran, y los anteriores quedan. Repite como sugerencia, anterior al cambio, que `agent-eval tasks` corta en el primer archivo inválido.
+
+Pendiente en local: la campaña paga, con su guía fuera de git. El ensayo sin gasto de esa guía es la primera vez que corre el script de la campaña, que no se pudo ejecutar desde la sesión que lo escribió.
