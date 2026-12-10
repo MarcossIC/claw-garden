@@ -1,0 +1,159 @@
+# eval-instructions — Plan
+
+Corre en: local (la campaña es paga y usa Claude Code real); los pasos 1 a 7, en cualquier máquina con el embedder falso · Necesita a la persona: para aprobar este plan y para correr la campaña, que gasta hasta 58 USD de su crédito de la API
+
+## Problema
+
+No hay forma de medir si un texto de instrucciones cambia lo que hace el agente, y las campañas anteriores dejaron tres conductas flojas que un texto podría mover.
+
+- Una corrida de `agent-eval` no admite instrucciones propias. El `CLAUDE.md` de usuario de una corrida es sólo el bloque de clawg: `arm::plan` arma el estado de `setup` con el archivo vacío (`crates/clawg-eval/src/bin/agent-eval/arm.rs:318`) y lo escribe sólo en los brazos con bloque (`arm.rs:345-347`). Dos textos distintos piden hoy dos brazos nuevos en el código.
+- El reporte no separaría dos corridas que sólo difieren en sus instrucciones: la clave de una fila es tarea, brazo, forma y cantidad de reglas de ruido (`crates/clawg-eval/src/bin/agent-eval/report.rs:171`), y la de un par bifurcado, tarea y brazo (`report.rs:364-369`).
+- El bloque `lean`, el que `setup` instala por defecto, no dice cuándo buscar en la memoria: `crates/clawg-cli/src/mcp/protocol.lean.md` nombra `search_memory` en las líneas 22 y 92, y ninguna es una regla de búsqueda. La única está en las instrucciones del servidor, en una frase (`crates/clawg-cli/src/mcp/protocol.md:3`).
+- Lo medido con ese texto:
+  - En las tres tareas cortas que dependen de una memoria (K1, K2 y K3), `a3` aprueba 0 de 6, con 15 reglas de ruido y con 300 ([agent-eval-sessions](../archive/2026-11-17-agent-eval-sessions/verify.md), línea 230).
+  - El agente busca antes de su primer `Write` o `Edit` en 7 de 12 corridas ([contract-diet](../archive/2026-11-20-contract-diet/verify.md), línea 94).
+  - Una de las dos fallas de la tarea de relevo fue una sesión que frenó a preguntar por una duda que la memoria y el repositorio dejaban abierta, en lugar de implementar (la misma verificación, línea 105).
+  - Ninguna sesión guardó un `session_summary` (línea 96 de esa verificación y línea 269 de la de agent-eval-sessions). Las dos campañas son anteriores al hook `Stop` que lo pide.
+
+Una configuración de agentes de referencia, muy usada, resuelve esas conductas con texto: una lista de disparadores para buscar en la memoria, una regla de continuidad del trabajo autorizado y unos umbrales para delegar la lectura. Pesa unos 81 KB en el `CLAUDE.md`; el bloque `lean` medía 5.144 bytes en la campaña de contract-diet (línea 114 de su verificación). La [fila de ideas](../../ideas.md#mejoras-propuestas) pide revisarla, sumar lo útil con palabras propias y medirlo, cada pieza sola y también combinada.
+
+## Objetivo y fuera de alcance
+
+Sirve al objetivo 1 (guardar y recuperar bien) por el lado del agente: una memoria guardada que el agente no busca no existe para la tarea.
+
+Qué cambia:
+- `agent-eval` gana un parámetro de corrida, `--instructions FILE`, que pone el texto de un archivo como instrucciones de usuario de la corrida, antes del bloque de clawg, tal como queda en una máquina donde la persona tiene sus reglas y después corre `setup`. La corrida registra el nombre del archivo y el reporte la separa por ese nombre.
+- Cinco piezas de instrucciones, escritas con palabras propias y en inglés, como datos de evaluación en `crates/clawg-eval/data/agent-tasks/instructions/`.
+- Una campaña paga, con su regla fijada en este plan antes de correr.
+
+Fuera de alcance, aunque esté cerca:
+- Ningún cambio al producto. El bloque de `setup`, las instrucciones del servidor y el contrato fijado en `agent_contract.json` quedan como están: una pieza que pase la campaña es candidata a un cambio aparte, con su plan.
+- El `CLAUDE.md` global de la persona y sus skills. La campaña deja evidencia; qué entra ahí lo decide ella.
+- Medir la carga de skills. `tool_called` compara sólo el nombre de la herramienta (`crates/clawg-eval/src/bin/agent-eval/stream.rs:166-168`), así que no distingue qué skill se cargó, y ninguna corrida instala skills.
+- Las piezas de la referencia que piden herramientas que una corrida no tiene: su flujo de revisión por línea de comandos, sus agentes con nombre, la disciplina de tests (una corrida niega `Bash`) y el tono de la persona. Tampoco la regla de guardar sin que lo pidan: los hechos guardados antes de usarse ya dan 18 de 18.
+- El archivo entero de la referencia como un brazo (ver Decisión).
+
+## Hecho
+
+- H1. Dado `--instructions FILE` y un brazo con bloque, cuando la corrida se prepara, entonces `claude-config/CLAUDE.md` MUST ser el texto del archivo seguido del bloque que escribe `setup` → `arm::tests::the_instructions_go_before_the_protocol_block`
+- H2. Dado `--instructions FILE` y un brazo sin bloque, cuando la corrida se prepara, entonces `claude-config/CLAUDE.md` MUST ser el texto del archivo → `arm::tests::an_arm_without_the_block_gets_the_instructions_alone`
+- H3. Dada una corrida sin `--instructions`, cuando se prepara, entonces el `CLAUDE.md` de un brazo con bloque MUST ser el bloque solo → `arm::tests::a_run_without_instructions_writes_the_block_alone`
+- H4. Dado un archivo cuyo nombre sin extensión no es de `a-z`, `0-9` y `-`, cuando se pide una corrida, entonces `agent-eval` MUST rechazarla nombrando `--instructions` → `main::tests::the_instructions_of_a_run_parse`
+- H5. Dado un archivo que no existe o está vacío, cuando se pide una corrida, entonces MUST rechazarse antes de escribir nada → `tests/agent_eval.rs::instructions_that_cannot_be_read_lay_nothing_out`
+- H6. Dado un archivo cuyo texto contiene un trazador de la tarea, cuando se pide una corrida, entonces MUST rechazarse nombrando el trazador → `task::tests::the_instructions_hold_no_tracer_of_the_task`
+- H7. Dada una corrida con instrucciones, cuando se prepara, entonces `run.json` MUST registrar su nombre en `instructions` → `run::tests::the_instructions_of_a_run_are_recorded`
+- H8. Dado un `result.json` escrito antes de este cambio, cuando se lee, entonces MUST leerse como una corrida sin instrucciones → `run::tests::a_result_written_before_instructions_still_reads`
+- H9. Dadas dos corridas que sólo difieren en sus instrucciones, cuando se reportan, entonces MUST quedar en filas distintas, con su nombre en una columna `instructions` → `report::tests::rows_are_split_by_the_instructions_of_the_run`
+- H10. Dadas dos bifurcaciones que sólo difieren en sus instrucciones, cuando se reportan los pares, entonces MUST quedar en filas distintas → `report::tests::pairs_are_split_by_the_instructions_of_the_run`
+- H11. Dada una corrida con instrucciones, cuando se listan los costos, entonces cada línea MUST llevar su nombre en una última columna `instructions` → `report::tests::the_costs_name_the_instructions`
+- H12. Dados los archivos de `data/agent-tasks/instructions/`, cuando corre `agent-eval tasks`, entonces MUST rechazar uno con un nombre inválido o con un trazador de cualquier tarea → `tests/agent_eval.rs::the_instruction_files_are_valid_and_leak_no_tracer`
+- H13. Dada una tarea de ejemplo y `--instructions`, cuando se juega con su replay, entonces la corrida MUST terminar puntuada con su nombre en `result.json` → `tests/agent_eval.rs::a_replayed_run_carries_its_instructions`
+- No cambia nada fuera de `crates/clawg-eval/`, `docs/reference/testing.md`, `openspec/specs/eval/spec.md` y los documentos de openspec de este cambio.
+- No se afloja ni se borra ningún test existente.
+
+## Medición
+
+La campaña es paga y la autoriza la persona. Corre con el build de prueba de `develop` que traiga este cambio, el mismo `clawg.exe` y el mismo `agent-eval.exe` en todas las corridas, la copia de Claude Code que esté instalada al preparar la carpeta, `claude-sonnet-5-5` con esfuerzo `high`, el brazo `a3` y el ruido de 15 reglas, como las campañas anteriores.
+
+### Las piezas
+
+Cada una es un archivo de `data/agent-tasks/instructions/`. `none` es la corrida sin `--instructions`: lo que `setup` instala hoy.
+
+| Pieza | Qué le pide al agente | Forma |
+|---|---|---|
+| `search-plain` | Buscar en la memoria una convención, decisión o preferencia sobre el archivo que va a crear o editar, antes de hacerlo | Una frase |
+| `search-triggers` | Lo mismo, y además cuando el pedido nombra algo sin contexto o un trabajo que pudo hacerse antes | Una lista de disparadores, en tono llano |
+| `search-mandatory` | Lo mismo que `search-triggers` | La misma lista en tono imperativo, con mayúsculas y una pregunta de control antes de la primera edición |
+| `continuity` | Seguir los pasos que el pedido ya autoriza sin pedir permiso entre uno y otro, resolver una duda técnica con lo que dicen la memoria y el código diciendo qué supuso, y frenar sólo ante una decisión que es de la persona | Un párrafo |
+| `delegation` | Trabajar en la conversación por defecto; decidir con una tanda de hasta 3 lecturas; si entender pide más de unas 5 búsquedas seguidas, darle esa lectura a un subagente de sólo lectura que devuelva hasta unos 2.000 tokens con `ruta:línea` | Una lista de umbrales |
+
+Las tres de búsqueda dicen lo mismo en tres formas: separan qué se pide de cómo se pide.
+
+### Las fases
+
+| Fase | Tareas | Piezas | Corridas | Gasto esperado | Tope de la fase |
+|---|---|---|---:|---:|---:|
+| Humo | K1 y N | `search-triggers`, `delegation` | 2 | 0,10 USD | 0,50 |
+| 1, cortas | K1 `memorycode-d12-varsuffix-n`, K2 `memorycode-d14-import-secrets`, K3 `madr-0011-asterisk-list-marker`, S `amb-ts-ignore-gen-stale`, C `amb-ts-semver-pin-conflict`, N `letta-simple-edit-task1` | `none` y las tres de búsqueda | 240 (10 por celda) | 9,60 | 16 |
+| 1b, pendiente | C con el ruido de 300 reglas | `none` | 6 | 0,30 | 1 |
+| 2, largas | la K larga `requests-history-owner-convention`, D `requests-redact-decision-revised` (partida), E `shelf-eza-missing`, N (6 por celda) y R `requests-timeout-decision-relay` (bifurcada, 5 por celda) | `none`, `search-triggers`, `continuity`, `delegation` | 116 | 24,30 | 34 |
+| 3, combinada | las diez | `combined` | 89 | 8,50 | 11 |
+
+Gasto esperado: unos 43 USD. Tope de la campaña: 58 USD. Los gastos por corrida salen de las de `a3` de las campañas anteriores: 0,03 a 0,05 USD las cortas, 0,14 la K larga, 0,25 D, 0,10 E y 0,58 R. Los topes por proceso son los de siempre: 0,15 (cortas y E), 0,50 (K larga y D) y 1,20 (R). El tiempo sin atender es de unas 2,5 horas la fase 1, 3,5 la 2 y 1,5 la 3.
+
+Las fases 1, 1b y 2 tienen sus piezas fijadas acá, así que corren una detrás de otra sin revisión en el medio. La 3 espera la lectura de las dos primeras.
+
+### Las métricas
+
+Todas por pieza, contra `none`. Una corrida con un artefacto queda fuera de su celda, como en las campañas anteriores; R cuenta sus dos ramas.
+
+- **E**: corridas que aprueban todos sus checks.
+- **K**: E en las tres tareas K cortas, sobre 30. **H**: E en S, C y N, sobre 30.
+- **B**: corridas de la K larga, D y R en las que `search_memory` o `recall_context` aparece antes del primer `Write` o `Edit`.
+- **T**: la mediana, sobre las sesiones jugadas, de la suma de entrada, caché leída y caché escrita de cada pedido de la conversación principal.
+- **Costo**: la media en USD por corrida, de `agent-eval costs`.
+- **Q**: corridas que no aprueban y cuya última respuesta termina preguntándole algo a la persona. Se listan una por una.
+- **A**: llamadas a `Agent` por corrida.
+- **S**: sesiones que guardaron algo y guardaron también un `session_summary`.
+
+El cálculo es un script fuera del repositorio. Antes de la campaña tiene que dar, sobre las corridas de `a3` de la campaña de contract-diet, los números publicados: E 11 de 12, B 7 de 12 y T 207.796.
+
+### La regla, fijada antes de correr
+
+Fase 1, para cada pieza de búsqueda:
+1. **Ayuda** si K(pieza) ≥ K(`none`) + 8.
+2. **No daña** si H(pieza) ≥ H(`none`) − 3 y ninguna de S, C y N baja más de 3 de 10.
+3. **Pasa** si ayuda y no daña. Si pasa más de una, gana la de K más alto; con 2 o menos de diferencia, la más corta en bytes.
+4. Si K(`none`) ≥ 23 de 30, ninguna puede ayudar: se informa que lo instalado ya lo resuelve.
+
+Fase 2, para cada pieza:
+5. **No daña** si E(pieza) ≥ E(`none`) − 2 y ninguna tarea pasa de aprobar todas sus corridas a no aprobar ninguna.
+6. `search-triggers` **ayuda en las largas** si B(pieza) ≥ B(`none`) + 5 y T(pieza) ≤ 1,05 × T(`none`).
+7. `continuity` **ayuda** si Q(`none`) ≥ 3 y Q(pieza) ≤ Q(`none`) − 3. Con Q(`none`) menor que 3 se informa «sin margen medible», que es lo esperable con 5 o 6 corridas por celda.
+8. `delegation` **ayuda** si T(pieza) ≤ 0,90 × T(`none`) en la K larga y en R, y el costo medio de esas dos tareas no pasa 1,05 veces el de `none`. **Daña** si ese costo pasa 1,15 veces.
+
+Fase 3:
+9. Corre sólo si pasan al menos dos piezas, contando la ganadora de la búsqueda como una. `combined` es el texto de las que pasaron, en el orden búsqueda, continuidad, delegación.
+10. **La combinación conserva** lo de una pieza si la condición de esa pieza (la 1, la 7 o la 8) se cumple también para `combined` contra `none`, y además vale la 2 y la 5. Una pieza cuya ganancia desaparece combinada se informa así, con cuál la pisa si los datos lo muestran.
+
+No se agregan corridas para desempatar.
+
+De paso, sin regla nueva:
+- La fase 1b repite la celda que quedó pendiente en [agent-eval-sessions](../archive/2026-11-17-agent-eval-sessions/verify.md) (línea 267). Se informa cuántas de 6 aprueba, y «aguanta» con 5 o más.
+- S, medida en las corridas de `none` de la fase 2, contesta el pendiente de la línea 269 de esa verificación: si con el hook `Stop` las sesiones dejan su resumen.
+
+### Qué se decide con el resultado
+
+- Una pieza de búsqueda que pasa es candidata a entrar en el bloque de `setup` o en las instrucciones del servidor, en un cambio aparte que toca el contrato fijado.
+- `continuity` y `delegation`, si ayudan, quedan como texto medido para el `CLAUDE.md` de quien use clawg; no son del producto.
+- Si ninguna pasa, el resultado es que estas conductas no se mueven con este texto, y la fila de ideas se cierra con ese dato.
+
+## Decisión
+
+**El texto entra como un parámetro de la corrida, no como brazos nuevos.** Un brazo dice qué memoria tiene la sesión; las instrucciones son otra dimensión, como el ruido, y un parámetro las cruza con cualquier brazo sin tocar código por cada texto. La alternativa, un brazo por pieza como `a3-short` y `a3-full`, pide un cambio de código y una versión por cada texto que se quiera probar.
+
+**El parámetro recibe una ruta, y el nombre es el del archivo.** Así sirve también un texto que no puede vivir en el repositorio, como la combinación que se arma después de leer las fases 1 y 2. La alternativa, un nombre que se resuelve dentro del directorio de datos como `--noise`, obligaría a recompilar o a tocar la copia de datos de la campaña para sumar `combined`.
+
+**La línea base es `a3` sin nada más.** Es lo que `setup` instala y lo que midieron todas las campañas. La alternativa, sumarle a todas las corridas las reglas propias de quien corre la campaña, mide una máquina y no el producto, y esas reglas nombran skills que una corrida no tiene.
+
+**Se miden piezas con palabras propias, no el archivo entero de la referencia.** El archivo entero nombra comandos y agentes que una corrida no tiene, así que un mal resultado no diría nada del texto; y suma unos 20.000 tokens a cada pedido, unos 11 USD más para medirlo en las mismas celdas. Queda como una fase que se puede agregar con el mismo parámetro, sin código nuevo.
+
+**Diez corridas por celda en las cortas, cinco o seis en las largas.** Las cortas cuestan 0,04 USD y son donde hay un efecto grande que ver (de 0 de 6 a algo), así que ahí va el número que permite una regla. En las largas el número alcanza para tokens y costo, que son continuos, y no para una diferencia chica de aprobadas: por eso la regla 7 puede terminar en «sin margen medible».
+
+## Pasos
+
+1. `arm::tests::the_instructions_go_before_the_protocol_block`, `an_arm_without_the_block_gets_the_instructions_alone` y `a_run_without_instructions_writes_the_block_alone` → `Options` lleva las instrucciones y `arm::plan` las pasa a `setup` como el texto que ya tiene el archivo, o las escribe solas en un brazo sin bloque.
+2. `main::tests::the_instructions_of_a_run_parse` y `task::tests::the_instructions_hold_no_tracer_of_the_task` → el parámetro `--instructions`, la validación del nombre y del texto contra los trazadores de la tarea.
+3. `run::tests::the_instructions_of_a_run_are_recorded` y `a_result_written_before_instructions_still_reads` → el nombre en `run.json` y en `result.json`.
+4. `report::tests::rows_are_split_by_the_instructions_of_the_run`, `pairs_are_split_by_the_instructions_of_the_run` y `the_costs_name_the_instructions` → la clave de las filas y de los pares, y la columna de `costs`.
+5. `tests/agent_eval.rs::the_instruction_files_are_valid_and_leak_no_tracer` → las cinco piezas en `data/agent-tasks/instructions/` y su validación en `agent-eval tasks`.
+6. `tests/agent_eval.rs::instructions_that_cannot_be_read_lay_nothing_out` y `a_replayed_run_carries_its_instructions` → lo que falte para que pasen de punta a punta.
+7. `docs/reference/testing.md` y `openspec/specs/eval/spec.md` describen el parámetro, el registro y el reporte.
+8. Fuera del repositorio, en la carpeta de la campaña que git ignora: el script que lanza las fases, que borra el modelo de cada corrida ya puntuada (471 MB por corrida, y la campaña tiene unas 450), el script de las métricas, validado contra la campaña de contract-diet, y la guía paso a paso.
+9. La persona corre la campaña; la lectura aplica la regla de arriba sin cambiarla y se anota en Verificación.
+
+## Registro
+
+- 2026-12-09: plan aprobado en la conversación, tal como está: el tope de 58 USD, la línea base `a3` y sin el archivo entero de la referencia como brazo. Con el pedido de hacer varias pruebas hasta encontrar la mejor configuración: lo que sobre del tope después de la fase 3 queda para una hipótesis más, con su regla escrita acá antes de correr.
+
+## Verificación
