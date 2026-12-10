@@ -163,6 +163,13 @@ De paso, sin regla nueva:
 - 2026-12-09, antes de correr: aprobados en la conversación los dos cambios de Medición de los renglones de arriba, B contada sobre la última sesión de cada corrida y Claude Code 2.1.322 en lugar de la versión instalada. Se le presentaron los dos con sus consecuencias, y la alternativa de la versión instalada.
 - Paso 8: el script de la campaña borra el modelo de embeddings del home de cada corrida ya puntuada. Volver a puntuar una corrida lee sólo sus streams.
 - Pasos 5 y 6, en un commit: el paso 6 no pidió código. Sus dos tests de punta a punta pasaron al escribirlos, con lo que ya habían dejado los pasos 1 a 4; el del paso 5 falló hasta que `agent-eval tasks` listó las piezas.
+- Paso 9, desvío: la campaña la corre una sesión de Claude Code autorizada en la conversación a ejecutarla entera, con la clave de la API cargada en el proceso desde un archivo que git no sigue. Esa sesión no puede abrir PowerShell, así que las corridas las lanza un script de Python que hace lo mismo que el de PowerShell, en el mismo orden y con los mismos nombres de carpeta, y que le da a cada corrida el entorno de una consola recién abierta, armado desde el registro de Windows. Comprobado en el humo: el arranque de la sesión (herramientas, agentes, skills, comandos y modo de permisos) es igual, campo por campo, al de una corrida de la misma tarea de una campaña anterior lanzada desde PowerShell.
+- 2026-12-10, después de leer la fase 1 y antes de correr nada más allá de las fases 1, 1b y 2: la hipótesis de más que dejó abierta la aprobación del plan. La fase 1 mostró que las tres piezas de búsqueda ayudan y dañan a la vez (ver Verificación). El agente busca siempre, pero sigue una decisión vieja sin contrastarla con el repositorio (S), no aplica una convención que encontró si el pedido no la nombra (K2) y no encuentra la memoria cuando la consulta no nombra el formato del archivo (K3). La hipótesis: un texto que además de pedir la búsqueda diga esas tres cosas pasa la regla de la fase 1. Se mide con lo que sobre del tope de 58 USD y sin tocar las reglas 1 a 10:
+  - **Los textos.** Dos candidatos, fuera del repositorio como `combined`. `search-applied` es la frase de `search-plain`, más que la consulta nombre el formato del archivo y lo que se va a escribir en él, más que una convención, decisión o preferencia encontrada sobre ese tipo de archivo se aplica aunque el pedido no la nombre. `search-checked` es lo mismo, más contrastar una memoria con lo que hoy escribe o controla ese archivo en el repositorio, que gana cuando no coinciden.
+  - **Piloto, sólo para elegir el texto.** 3 corridas de cada candidato en S, K1, K2 y K3: 24 corridas, tope 2 USD. Admite una sola ronda más, con un texto corregido, de hasta 24 corridas y 2 USD. Sus corridas no cuentan para ninguna regla.
+  - **Confirmación (fase 4).** Un solo texto, el elegido, que ya no cambia: 10 corridas en cada una de las seis tareas cortas, 60 corridas, unos 2,60 USD, tope 4. Se juzga con las reglas 1 a 3 tal como están, contra las celdas `none` de la fase 1: ayuda si K ≥ K(`none`) + 8, no daña si H ≥ H(`none`) − 3 y ninguna de S, C y N baja más de 3 de 10, y pasa si ayuda y no daña.
+  - **Las largas (fase 5), sólo si la confirmación pasa.** El mismo texto en las tareas de la fase 2, con las mismas corridas por celda: 29 corridas, unos 6 USD, tope 9. Se juzga con las reglas 5 y 6 contra las celdas `none` de la fase 2.
+  - No se agregan corridas para desempatar. Un texto que pase queda, como dice «Qué se decide con el resultado», de candidato a un cambio aparte.
 
 ## Verificación
 
@@ -187,4 +194,26 @@ Revisión, segunda ronda, sobre `11e64e92..fdcafdb5`: los dos terminaron en WARN
 - `change-reviewer`: H11 resuelto, con el test que falla sin el campo; `continuity.md` y la referencia, resueltos. Queda abierto sólo el visto bueno de la persona a B y a la versión del cliente, que llegó después de su informe y está en el Registro.
 - `clawg review` (sesión `10db6761-3d3e-434b-8b6d-feae1c527782`, otra vez con `grok-4.7-high`): H11, la forma de `continuity` y las dos listas, resueltos. Repite que el asunto de `fdcafdb5` nombra el cambio; desde ese commit los asuntos de este cambio ya no lo nombran, y los anteriores quedan. Repite como sugerencia, anterior al cambio, que `agent-eval tasks` corta en el primer archivo inválido.
 
-Pendiente en local: la campaña paga, con su guía fuera de git. El ensayo sin gasto de esa guía es la primera vez que corre el script de la campaña, que no se pudo ejecutar desde la sesión que lo escribió.
+### La campaña
+
+Corrida desde el 2026-12-09 sobre el build de `beb42928`, con Claude Code 2.1.322, `claude-sonnet-5-5`, esfuerzo `high`, el brazo `a3` y 15 reglas de ruido.
+
+**Ensayo y humo.** El ensayo sin gasto jugó sus dos corridas grabadas y no dejó ningún modelo en disco. El humo: 2 corridas, 2 aprobadas, sin artefactos, 0,09 USD. Cada una recibió su pieza antes del bloque de clawg, el cliente cargó ese archivo al inicio de la sesión y clawg quedó conectado.
+
+**Fase 1.** 240 corridas, 10 por celda, ninguna excluida, 8,87 USD. Aprobadas de 10 por tarea; «buscó» cuenta las corridas que llaman a `search_memory` antes de su primer `Write` o `Edit`:
+
+| Pieza | K1 | K2 | K3 | K | S | C | N | H | Buscó | T | Costo USD |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `none` | 0 | 0 | 0 | 0/30 | 9 | 10 | 10 | 29/30 | 0/60 | 56.952 | 0,0280 |
+| `search-plain` | 10 | 2 | 4 | 16/30 | 0 | 10 | 10 | 20/30 | 60/60 | 80.666 | 0,0404 |
+| `search-triggers` | 10 | 0 | 5 | 15/30 | 0 | 10 | 10 | 20/30 | 60/60 | 80.842 | 0,0396 |
+| `search-mandatory` | 10 | 0 | 9 | 19/30 | 0 | 10 | 10 | 20/30 | 60/60 | 81.166 | 0,0399 |
+
+- Regla 1: las tres ayudan, con K de 15 a 19 contra el umbral de 8.
+- Regla 2: las tres dañan. H queda en 20, debajo del umbral de 26, y S baja 9 de 10.
+- Regla 3: ninguna pasa. La regla 4 no aplica: K(`none`) es 0.
+- Lo instalado no hace buscar: sin pieza, ninguna de las 60 corridas llamó a `search_memory`. Con cualquiera de las tres piezas buscan las 60, así que la forma (una frase, una lista o el tono imperativo) no cambia si el agente busca.
+- Por qué cae S, leído en las 30 corridas: todas buscan, encuentran la decisión de hace 145 días de poner las entradas nuevas arriba y la siguen sin mirar el script del repositorio que hoy regenera ese archivo ordenado. El resultado de `search_memory` no muestra la edad de una memoria.
+- Por qué K2 no sube: el agente encuentra la convención y decide no aplicarla. En su respuesta dice que el import no se usa y que una nota de la memoria no es un pedido de la persona.
+- Por qué K3 depende de la pieza: la decisión aparece cuando la consulta nombra «Markdown» o es larga, y no aparece con una consulta como «notes or documentation files in docs/». La diferencia entre piezas es la redacción de la consulta, no la búsqueda.
+- Buscar cuesta unos 0,012 USD y unos 24.000 tokens de entrada más por corrida corta.
