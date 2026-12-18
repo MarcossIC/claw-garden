@@ -1467,7 +1467,7 @@ fn ignored_paths(lines: &[String], event: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_ci_workflow_ignores_only_non_code_paths_and_runs_on_both_platforms() {
+fn the_ci_workflow_ignores_only_non_code_paths_and_runs_on_every_platform() {
     let lines = workflow_code("ci.yml");
     let non_code = ["docs/**", "openspec/**", ".claude/**", ".cursor/**", ".gemini/**", "scripts/**", "README.md", "AGENTS.md"];
     for event in ["push", "pull_request"] {
@@ -1475,8 +1475,8 @@ fn the_ci_workflow_ignores_only_non_code_paths_and_runs_on_both_platforms() {
     }
     let has = |wanted: &str| lines.iter().any(|l| l.trim() == wanted);
     assert!(has("branches: [main]"), "the push trigger is main");
-    assert!(has("os: [ubuntu-latest, windows-latest]"), "both platforms run");
-    assert!(has("fail-fast: false"), "one platform failing must not stop the other");
+    assert!(has("os: [ubuntu-latest, windows-latest, macos-latest]"), "Linux, Windows and macOS run");
+    assert!(has("fail-fast: false"), "one platform failing must not stop the others");
     assert!(has("- run: cargo clippy --locked --workspace --all-targets -- -D warnings"));
     assert!(has("- run: cargo test --locked --workspace"));
 
