@@ -26,6 +26,7 @@ use serde_json::{Map, Value};
 
 use crate::update::plan::stamp;
 
+pub mod antigravity;
 pub mod cursor;
 pub mod local;
 pub mod telemetry;
@@ -114,6 +115,8 @@ pub enum SetupError {
     RelativeExe(PathBuf),
     #[error("the path of this clawg binary, {0}, is not valid Unicode")]
     NonUnicodeExe(PathBuf),
+    #[error("the path of this clawg binary, {0}, contains a double quote, which cmd.exe cannot quote")]
+    QuotedExe(PathBuf),
     #[error("cannot locate the running clawg binary: {0}")]
     CurrentExe(std::io::Error),
     #[error("cannot find the home directory")]
@@ -1288,23 +1291,7 @@ pub fn report(plan: &Plan, state: &State, applied: Option<&Applied>) -> (String,
     incomplete |= conflict;
     lines.push(telemetry);
 
-    let block = match (plan.block, lang) {
-        (BlockStep::Added, _) => will(("added", "add it"), ("agregado", "se agregaría")),
-        (BlockStep::Rewritten, _) => will(("updated", "update it"), ("actualizado", "se actualizaría")),
-        (BlockStep::Removed, _) => will(("removed", "remove it"), ("quitado", "se quitaría")),
-        (BlockStep::Unchanged, Lang::En) => "up to date".to_string(),
-        (BlockStep::Unchanged, Lang::Es) => "al día".to_string(),
-        (BlockStep::Absent, Lang::En) => "not there".to_string(),
-        (BlockStep::Absent, Lang::Es) => "no está".to_string(),
-        (BlockStep::Kept, Lang::En) => "kept, the other profile's server still uses it".to_string(),
-        (BlockStep::Kept, Lang::Es) => "se mantiene, el servidor del otro perfil todavía lo usa".to_string(),
-    };
-    let instructions = state.instructions.path.display();
-    let variant = plan.variant.map(|v| format!(" (protocol={})", v.as_str())).unwrap_or_default();
-    lines.push(match lang {
-        Lang::En => format!("memory protocol in {instructions}: {block}{variant}"),
-        Lang::Es => format!("protocolo de memoria en {instructions}: {block}{variant}"),
-    });
+    lines.push(block_line(lang, dry, plan.block, plan.variant, &state.instructions.path));
 
     if let Some(applied) = applied {
         incomplete |= file_lines(lang, &applied.backups, &applied.pruned, &applied.failures, &mut lines);
@@ -1335,6 +1322,28 @@ fn done_or_planned(lang: Lang, dry: bool, en: (&str, &str), es: (&str, &str)) ->
         (false, _) => done.to_string(),
         (true, Lang::En) => format!("would {planned}"),
         (true, Lang::Es) => planned.to_string(),
+    }
+}
+
+/// The report's line on the protocol block at `path`.
+fn block_line(lang: Lang, dry: bool, step: BlockStep, variant: Option<Variant>, path: &Path) -> String {
+    let will = |en: (&str, &str), es: (&str, &str)| done_or_planned(lang, dry, en, es);
+    let block = match (step, lang) {
+        (BlockStep::Added, _) => will(("added", "add it"), ("agregado", "se agregaría")),
+        (BlockStep::Rewritten, _) => will(("updated", "update it"), ("actualizado", "se actualizaría")),
+        (BlockStep::Removed, _) => will(("removed", "remove it"), ("quitado", "se quitaría")),
+        (BlockStep::Unchanged, Lang::En) => "up to date".to_string(),
+        (BlockStep::Unchanged, Lang::Es) => "al día".to_string(),
+        (BlockStep::Absent, Lang::En) => "not there".to_string(),
+        (BlockStep::Absent, Lang::Es) => "no está".to_string(),
+        (BlockStep::Kept, Lang::En) => "kept, the other profile's server still uses it".to_string(),
+        (BlockStep::Kept, Lang::Es) => "se mantiene, el servidor del otro perfil todavía lo usa".to_string(),
+    };
+    let instructions = path.display();
+    let variant = variant.map(|v| format!(" (protocol={})", v.as_str())).unwrap_or_default();
+    match lang {
+        Lang::En => format!("memory protocol in {instructions}: {block}{variant}"),
+        Lang::Es => format!("protocolo de memoria en {instructions}: {block}{variant}"),
     }
 }
 

@@ -358,9 +358,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
                 (SetupClient::ClaudeCode, Some(folder)) => setup::local::run(profile, mode, dry_run, &folder)?,
                 (SetupClient::Cursor, None) => setup::cursor::run(profile, mode, dry_run)?,
                 (SetupClient::Cursor, Some(_)) => return Err(setup::SetupError::FolderForCursor.into()),
-                (SetupClient::Antigravity, None) => {
-                    return Err(CliError::Failed("`clawg setup antigravity` is not available".into()));
-                }
+                (SetupClient::Antigravity, None) => setup::antigravity::run(profile, mode, dry_run, protocol)?,
                 (SetupClient::Antigravity, Some(_)) => return Err(setup::SetupError::FolderForAntigravity.into()),
             };
             println!("{text}");

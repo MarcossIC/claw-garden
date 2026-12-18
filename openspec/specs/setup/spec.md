@@ -1,6 +1,6 @@
 # setup — Especificación
 
-Fuente de verdad del comportamiento actual de `clawg setup <cliente>`: el subcomando que conecta clawg a un cliente de agentes en un paso que se puede repetir y deshacer. Los clientes son Claude Code y Cursor (`clawg setup cursor`, CU1 a CU5). Para Claude Code registra el servidor MCP con la identidad del agente fijada ([`specs/visibility`](../visibility/spec.md), R1 y R6), instala los hooks de [`specs/hooks`](../hooks/spec.md) y deja el protocolo de memoria de [`specs/mcp`](../mcp/spec.md) en el archivo de instrucciones de usuario.
+Fuente de verdad del comportamiento actual de `clawg setup <cliente>`: el subcomando que conecta clawg a un cliente de agentes en un paso que se puede repetir y deshacer. Los clientes son Claude Code, Cursor (`clawg setup cursor`, CU1 a CU5) y Antigravity (`clawg setup antigravity`, AG1 a AG5). Para Claude Code y Antigravity registra el servidor MCP con la identidad del agente fijada ([`specs/visibility`](../visibility/spec.md), R1 y R6), instala los hooks de [`specs/hooks`](../hooks/spec.md) y deja el protocolo de memoria de [`specs/mcp`](../mcp/spec.md) en el archivo de instrucciones de usuario.
 
 **Origen:**
 - [client-setup](../../changes/archive/2026-10-19-client-setup/proposal.md), archivado el 2026-10-19. Los ids de requisito son los de esa spec; el porqué de cada decisión está en su [diseño](../../changes/archive/2026-10-19-client-setup/design.md).
@@ -36,6 +36,13 @@ Fuente de verdad del comportamiento actual de `clawg setup <cliente>`: el subcom
 - **Línea del hook de Cursor:** en un shell POSIX, la ruta del binario sin comillas si sólo tiene letras ASCII, dígitos y `/._-:`, si no entre comillas dobles con `"`, `$`, `` ` `` y `\` escapados por `\`, seguida de un espacio y los argumentos del hook. En PowerShell, `& "` y la ruta con `` ` ``, `$` y `"` escapados por `` ` ``, `" ` y los argumentos.
 - **Hook del plan de Cursor:** `{"command": <línea del hook de Cursor>}`.
 - **Hook de clawg de Cursor de un evento y del perfil:** una entrada de `hooks.sessionStart` (para `session-start`) o de `hooks.sessionEnd` (para `session-end`) cuyo `command`, partido como lo partiría el shell del hook (y sin un `&` inicial en PowerShell), empieza por un programa llamado `clawg` (o `clawg.exe`) seguido de `hook <evento>`, y lleva `--profile P` o `--profile=P`.
+- **Directorio de Antigravity:** `~/.gemini/config`, con el home de `clawg_core::paths::home_dir` (`locations`, `crates/clawg-cli/src/setup/antigravity.rs`). Ahí viven `mcp_config.json` (servidores globales en `mcpServers`), `hooks.json` (grupos de hooks por clave top-level, con el nombre del servidor del perfil como grupo propio) y `GEMINI.md` (el bloque del protocolo).
+- **Servidor del plan de Antigravity:** `{"command": <exe>, "args": ["mcp", "--profile", P, "--agent", "antigravity"]}`, bajo `mcpServers.<servidor del perfil>`.
+- **Argumentos del hook de Antigravity de un evento:** `hook <evento> --agent antigravity --client antigravity --profile P`, con `<evento>` `session-start` (para `SessionStart`), `user-prompt-submit` (para `PreInvocation`) o `stop` (para `Stop`).
+- **Shell del hook de Antigravity:** `cmd /c` en Windows (`Shell::Cmd`), un shell POSIX en los demás (`Shell::Posix`, `Shell::HOST`).
+- **Línea del hook de Antigravity:** en POSIX, `sh_word(exe)` seguido de un espacio y los argumentos; en `cmd /c`, la ruta sin comillas si sólo tiene `[A-Za-z0-9/._-:\]`, si no entre comillas dobles `"<exe>"` (rechazando una ruta con `"`), seguida de un espacio y los argumentos sin comillas.
+- **Hook del plan de Antigravity:** `{"type": "command", "command": <línea del hook de Antigravity>, "timeout": 5}`.
+- **Hook de clawg de Antigravity de un evento y del perfil:** una entrada bajo el evento de cualquier grupo top-level de `hooks.json` cuyo `command`, partido por el shell del hook (`split_command` o `split_cmd`), empieza por `clawg` (o `clawg.exe`) seguido de `hook <evento>`, y lleva `--profile P` o `--profile=P`.
 
 ## R1. `clawg setup claude-code`
 
@@ -411,6 +418,36 @@ Al instalar, también con `--dry-run`, si `git check-ignore` dice que el archivo
 El reporte MUST dar el renglón de los hooks de R7 con la ruta del archivo local, las copias, las copias borradas y las fallas, en el idioma del perfil. En un conflicto, MUST nombrar `clawg setup claude-code --path <carpeta destino> --remove` como el comando que lo quita, y salir con 1. Una segunda corrida MUST NOT escribir nada, y `--dry-run` MUST reportar el mismo plan sin escribir.
 
 **Tests:** `a_second_local_run_changes_nothing`, `a_different_clawg_hook_in_the_folder_is_a_conflict`, `the_local_report_speaks_spanish` (`setup/local.rs`).
+
+## AG1. `clawg setup antigravity`
+
+`clawg setup antigravity [--profile P] [--dry-run] [--remove] [--protocol full|short|lean|off]` MUST resolver el perfil como los otros subcomandos (un build debug MUST rechazar `prod`), MUST rechazar una ruta del binario relativa o con `"` en `Shell::Cmd`, y MUST NOT abrir el store ni arrancar un daemon. `--local`, `--path` y `--telemetry` MUST salir con 1 nombrando `clawg setup antigravity` sin escribir ningún archivo (`FolderForAntigravity`, `TelemetryForAntigravity`). `--protocol` MUST ser un error de uso con `--remove`, `--local` y `--path`. Antes de escribir MUST leer `mcp_config.json`, `hooks.json` y `GEMINI.md`; si alguno no se puede leer, no es JSON válido, no tiene la forma que Antigravity lee (`mcpServers` objeto; grupo del perfil objeto y sus eventos listas) o tiene un marcador suelto en `GEMINI.md`, MUST fallar sin escribir ninguno ni crear copias.
+
+**Tests:** `setup_takes_antigravity_and_its_protocol` (`cli.rs`), `a_relative_binary_path_is_refused`, `an_invalid_file_writes_nothing`, `a_lone_marker_writes_nothing` (`setup/antigravity.rs`), `setup_antigravity_refuses_folder_and_telemetry` (`tests/binary.rs`).
+
+## AG2. El servidor en `mcp_config.json`
+
+Sin servidor del perfil, el plan MUST agregar el servidor del plan de Antigravity al final de `mcpServers`, que se crea si falta. Si existe y coincide (mismo `command` y `args`, `type` ausente o `stdio`), MUST NOT hacer nada. Si existe y no coincide, MUST reportarlo como conflicto y MUST NOT reemplazarlo. Los otros servidores y claves MUST conservarse en su orden.
+
+**Tests:** `an_empty_state_plans_the_server_the_hooks_and_the_block`, `a_different_server_is_a_conflict`, `foreign_entries_keep_their_order` (`setup/antigravity.rs`).
+
+## AG3. Los hooks en `hooks.json`
+
+El plan MUST agregar los hooks del plan de Antigravity de `SessionStart`, `PreInvocation` y `Stop` bajo la clave top-level del nombre del servidor del perfil (`clawg` o `clawg-dev`), cada evento como lista plana de handlers `{"type": "command", "command": <línea>, "timeout": 5}`. Cada evento se decide por separado: un hook de clawg del evento y perfil igual al del plan (`type == "command"` y mismo `command`) en cualquier grupo top-level MUST quedar como está; cualquier otro hook de clawg del mismo evento y perfil en cualquier grupo top-level MUST reportarse como conflicto sin reemplazarse ni duplicarse, y los demás eventos MUST instalarse igual. Los otros grupos (incluido el del otro perfil) y claves ajenas MUST conservarse en su orden. `hook_installed` busca el hook de `SessionStart` del perfil en cualquier grupo top-level.
+
+**Tests:** `the_hook_line_is_written_for_the_shell_that_runs_it`, `a_hook_line_reads_back_as_its_words`, `a_different_clawg_hook_is_a_conflict`, `foreign_entries_keep_their_order`, `the_session_start_hook_of_this_profile_is_found_in_hooks_json` (`setup/antigravity.rs`), `the_installed_antigravity_hook_runs_through_a_shell` (`tests/binary.rs`).
+
+## AG4. El bloque de protocolo en `GEMINI.md`, idempotencia, `--dry-run` y `--remove`
+
+`clawg setup antigravity` MUST gestionar el bloque del protocolo entre los mismos marcadores y sellos (PB1, PB5, PB6, CD3, CD7) en `~/.gemini/config/GEMINI.md`, con `lean` por defecto y siguiendo la preferencia de idioma del perfil. Una segunda corrida MUST NOT escribir nada, y `--dry-run` MUST reportar el mismo plan sin escribir nada. `--remove` MUST quitar el servidor del perfil si es de clawg (y `mcpServers` si queda vacío), los hooks de clawg del perfil de los tres eventos en cualquier grupo top-level (y los eventos y grupos vaciados) y el bloque en `GEMINI.md` salvo que el servidor del otro perfil siga registrado en `mcp_config.json`. Un servidor ajeno con el nombre del perfil MUST reportarse como conflicto y quedarse intacto.
+
+**Tests:** `the_protocol_option_writes_its_variant_and_a_run_without_it_keeps_it`, `remove_keeps_the_block_while_the_other_profile_is_registered`, `a_second_run_changes_nothing`, `dry_run_writes_nothing`, `remove_after_setup_gives_back_the_files`, `remove_leaves_a_foreign_server` (`setup/antigravity.rs`), `setup_antigravity_installs_and_remove_undoes_it` (`tests/binary.rs`).
+
+## AG5. Escritura y reporte de Antigravity
+
+Cada archivo MUST escribirse como en `setup claude-code` (R7): por un temporal y `rename`, a través de enlaces simbólicos, preservando el modo en Unix, con copia previa en `<data>/backups/setup/<nombre>-<yyyyMMddHHmmssfff>` y poda a 5 copias. El reporte MUST dar un renglón por el servidor, uno por cada evento (`SessionStart`, `PreInvocation`, `Stop`) y uno por el bloque en `GEMINI.md`, en el idioma preferido del perfil, con salida 1 ante un conflicto o fallo de escritura/poda y 0 si no.
+
+**Tests:** `apply_copies_the_previous_file_first`, `the_report_speaks_spanish` (`setup/antigravity.rs`).
 
 ## Verificación
 
