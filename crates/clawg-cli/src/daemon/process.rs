@@ -226,7 +226,7 @@ mod tests {
         assert_eq!(ratio(Duration::from_secs(1), Duration::from_secs(1), 0), None);
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn the_sample_of_this_process_has_its_memory() {
         let sample = sample();
@@ -236,11 +236,14 @@ mod tests {
         assert!(sample.cpu.is_some(), "{sample:?}");
         if cfg!(windows) {
             assert!(sample.handles.is_some_and(|h| h > 0), "{sample:?}");
-            assert!(sample.private_peak_bytes >= sample.private_bytes, "{sample:?}");
         } else {
-            assert_eq!(sample.private_peak_bytes, None, "{sample:?}");
             assert!(sample.threads.is_some_and(|t| t > 0), "{sample:?}");
             assert!(sample.open_files.is_some_and(|f| f > 0), "{sample:?}");
+        }
+        if cfg!(target_os = "linux") {
+            assert_eq!(sample.private_peak_bytes, None, "{sample:?}");
+        } else {
+            assert!(sample.private_peak_bytes >= sample.private_bytes, "{sample:?}");
         }
     }
 

@@ -722,7 +722,7 @@ async fn a_daemon_records_its_requests_and_report_reads_them_after_stop() {
     assert_eq!(unix["groups"][0]["count"], 1, "{unix}");
     let memory = metrics_report(&sandbox, &["--metric", "process.rss_bytes", "--by", "day"]);
     assert_eq!(memory["kind"], "gauge", "{memory}");
-    assert!(memory["groups"][0]["max"].as_f64().is_some_and(|b| b > 0.0) || !cfg!(any(target_os = "linux", windows)), "{memory}");
+    assert!(memory["groups"][0]["max"].as_f64().is_some_and(|b| b > 0.0), "{memory}");
 }
 
 #[tokio::test]
