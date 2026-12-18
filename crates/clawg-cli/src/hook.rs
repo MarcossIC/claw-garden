@@ -112,14 +112,14 @@ pub struct HookInput {
     /// What started the session: `startup`, `resume`, `clear` or `compact`.
     #[serde(default)]
     pub source: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "transcriptPath")]
     pub transcript_path: Option<PathBuf>,
     /// The host's id of the session, registered so the saves of this agent
     /// in this project carry it.
-    #[serde(default)]
+    #[serde(default, alias = "conversationId")]
     pub session_id: Option<String>,
-    /// Cursor's folders of the window, in place of `cwd`, as it writes them.
-    #[serde(default)]
+    /// Cursor's `workspace_roots` or Antigravity's `workspacePaths`, as sent.
+    #[serde(default, alias = "workspacePaths")]
     pub workspace_roots: Option<Vec<String>>,
     /// Sent by Cursor only, whatever it holds: what tells that Cursor runs a
     /// hook installed for Claude Code.
@@ -143,9 +143,16 @@ pub struct HookInput {
     #[serde(default)]
     pub error: Option<serde_json::Value>,
     /// At a stop, whether the agent already went on because a hook of the
-    /// stop asked it to.
-    #[serde(default)]
+    /// stop asked it to (`stop_hook_active` in Claude Code, `continuationActive`
+    /// in Antigravity).
+    #[serde(default, alias = "continuationActive")]
     pub stop_hook_active: Option<bool>,
+    /// Antigravity's 0-based model invocation counter within a turn (`PreInvocation`).
+    #[serde(default, rename = "invocationNum")]
+    pub invocation_num: Option<u64>,
+    /// Why an Antigravity turn ended (`Stop`), e.g. `NO_TOOL_CALL`, `USER_CANCELED`, `ERROR`.
+    #[serde(default, rename = "terminationReason")]
+    pub termination_reason: Option<String>,
 }
 
 impl HookInput {
@@ -177,6 +184,16 @@ pub fn language_line(language: Lang) -> String {
 /// is current or that a later clawg wrote, for none, or, in the `dev` profile,
 /// for one stamped with this same version.
 pub fn block_notice(language: Option<Lang>, installed: Option<&str>, own: Version, profile: Profile) -> Option<String> {
+    block_notice_for(HookClient::ClaudeCode, language, installed, own, profile)
+}
+
+fn block_notice_for(
+    host: HookClient,
+    language: Option<Lang>,
+    installed: Option<&str>,
+    own: Version,
+    profile: Profile,
+) -> Option<String> {
     let installed = installed?;
     if setup::freshness(installed, language, own) != Freshness::Stale {
         return None;
@@ -186,17 +203,22 @@ pub fn block_notice(language: Option<Lang>, installed: Option<&str>, own: Versio
     if profile == Profile::Dev && setup::read_stamp(installed).is_some_and(|stamp| stamp.version == own) {
         return None;
     }
+    let (file, cmd) = match host {
+        HookClient::ClaudeCode => ("CLAUDE.md", "claude-code"),
+        HookClient::Antigravity => ("GEMINI.md", "antigravity"),
+        HookClient::Cursor => return None,
+    };
     let profile = profile.as_str();
     Some(match language.unwrap_or(Lang::En) {
         Lang::En => format!(
-            "clawg: the memory protocol block in the user CLAUDE.md is not the one this clawg ({own}) writes, and may \
+            "clawg: the memory protocol block in the user {file} is not the one this clawg ({own}) writes, and may \
              contradict this server's instructions; where they differ, follow the server's instructions. Tell the user \
-             once that `clawg setup claude-code --profile {profile}` rewrites it."
+             once that `clawg setup {cmd} --profile {profile}` rewrites it."
         ),
         Lang::Es => format!(
-            "clawg: el bloque del protocolo de memoria del CLAUDE.md del usuario no es el que escribe este clawg ({own}), \
+            "clawg: el bloque del protocolo de memoria del {file} del usuario no es el que escribe este clawg ({own}), \
              y puede contradecir las instrucciones de este servidor; donde difieran, sigue las del servidor. Dile una \
-             vez a la persona que `clawg setup claude-code --profile {profile}` lo reescribe."
+             vez a la persona que `clawg setup {cmd} --profile {profile}` lo reescribe."
         ),
     })
 }
@@ -341,21 +363,25 @@ pub fn envelope(host: HookClient, event: HookEvent, text: &str) -> String {
             serde_json::json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": text } }).to_string()
         }
         HookClient::Cursor => serde_json::json!({ "additional_context": text }).to_string(),
-        HookClient::Antigravity => String::new(),
+        HookClient::Antigravity => {
+            serde_json::json!({ "injectSteps": [{ "systemMessage": { "systemMessage": text } }] }).to_string()
+        }
     }
 }
 
 /// The folder whose project the hook reads: Claude Code's `cwd`, or the
 /// directory the hook runs in without one. Cursor runs a user hook in
 /// `~/.cursor`, so its folder is its one workspace root, read as the bridge
-/// reads a root, since on Windows Cursor writes it `/C:/Users/u/repo`. With
-/// several roots, none, or one that names no folder, there is no telling
-/// which: none.
+/// reads a root, since on Windows Cursor writes it `/C:/Users/u/repo`.
+/// Antigravity runs hooks in `~/.gemini/config`, so it never uses
+/// `current_dir`: with several `workspacePaths` there is no single project,
+/// otherwise it prefers `cwd` (supporting declared subfolders) and falls back
+/// to the single root in `workspacePaths`.
 pub fn folder(host: HookClient, input: &HookInput, current_dir: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
     match host {
         HookClient::ClaudeCode => input.cwd.clone().or_else(current_dir),
         HookClient::Cursor => one_root(input).and_then(|root| folder_of(root, cfg!(windows))),
-        HookClient::Antigravity => None,
+        HookClient::Antigravity => antigravity_folder_raw(input).and_then(|raw| folder_of(raw, cfg!(windows))),
     }
 }
 
@@ -367,6 +393,20 @@ fn one_root(input: &HookInput) -> Option<&str> {
     }
 }
 
+/// Antigravity's folder as sent in the input: `None` with several roots, else
+/// non-empty `cwd`, else the one root of `workspacePaths`.
+fn antigravity_folder_raw(input: &HookInput) -> Option<&str> {
+    if matches!(input.workspace_roots.as_deref(), Some([_, _, ..])) {
+        return None;
+    }
+    input
+        .cwd
+        .as_deref()
+        .and_then(Path::to_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| one_root(input))
+}
+
 /// The folder as the input names it, before it is read: what the record keeps,
 /// since the form a client writes is what tells why a run found no project.
 fn folder_as_sent(host: HookClient, input: &HookInput) -> Option<String> {
@@ -375,7 +415,7 @@ fn folder_as_sent(host: HookClient, input: &HookInput) -> Option<String> {
             folder(host, input, || std::env::current_dir().ok()).map(|f| f.to_string_lossy().into_owned())
         }
         HookClient::Cursor => one_root(input).map(str::to_string),
-        HookClient::Antigravity => None,
+        HookClient::Antigravity => antigravity_folder_raw(input).map(str::to_string),
     }
 }
 
@@ -471,16 +511,22 @@ async fn respond_checking(
     let block = profile.zip(setup::own_version().ok());
     let ledger_dir = base_dir.to_path_buf();
     let read_language = move || preferences::language_in(&preferences_dir);
+    let read_block = move || read_user_block(host);
     let read_rules = move || Some(tool_failures::rules(&tool_failures::read(&ledger_dir), now_ms(), tool_failures::on_path));
-    respond_reading(event, host, agent, base_dir, input, deadline, read_language, block, read_user_block, read_rules).await
+    respond_reading(event, host, agent, base_dir, input, deadline, read_language, block, read_block, read_rules).await
 }
 
-/// The block of the user's `CLAUDE.md` as `clawg setup claude-code` reads it,
-/// from its first marker to the end of its last; `None` when there is none or
-/// the file does not read, which the hook does not tell apart.
-fn read_user_block() -> Option<String> {
+/// The block of the user's instructions file (`CLAUDE.md` for Claude Code,
+/// `GEMINI.md` for Antigravity) from its first marker to the end of its last;
+/// `None` when there is none or the file does not read, which the hook does
+/// not tell apart.
+fn read_user_block(host: HookClient) -> Option<String> {
     let home = clawg_core::paths::home_dir();
-    let (_, _, path) = setup::locations(home.as_deref(), std::env::var_os("CLAUDE_CONFIG_DIR")).ok()?;
+    let path = match host {
+        HookClient::ClaudeCode => setup::locations(home.as_deref(), std::env::var_os("CLAUDE_CONFIG_DIR")).ok()?.2,
+        HookClient::Antigravity => setup::antigravity::locations(home.as_deref()).ok()?.2,
+        HookClient::Cursor => return None,
+    };
     let file = setup::File { text: Some(std::fs::read_to_string(&path).ok()?), path };
     let (begin, end) = setup::find_block(&file).ok()??;
     Some(file.text?[begin..end].to_string())
@@ -505,6 +551,23 @@ async fn respond_reading(
     read_block: impl FnOnce() -> Option<String> + Send + 'static,
     read_rules: impl FnOnce() -> Option<Vec<Rule>> + Send + 'static,
 ) -> (Option<String>, Option<Run>) {
+    respond_reading_at(event, host, agent, base_dir, input, deadline, read_language, block, read_block, read_rules, now_ms()).await
+}
+
+#[expect(clippy::too_many_arguments, reason = "extends respond_reading with the clock for save_reminder testing")]
+async fn respond_reading_at(
+    event: HookEvent,
+    host: HookClient,
+    agent: &str,
+    base_dir: &Path,
+    input: impl AsyncRead + Unpin,
+    deadline: Duration,
+    read_language: impl FnOnce() -> Option<Lang> + Send + 'static,
+    block: Option<(Profile, Version)>,
+    read_block: impl FnOnce() -> Option<String> + Send + 'static,
+    read_rules: impl FnOnce() -> Option<Vec<Rule>> + Send + 'static,
+    at_ms: i64,
+) -> (Option<String>, Option<Run>) {
     if host == HookClient::Cursor && event == HookEvent::UserPromptSubmit {
         return (None, None);
     }
@@ -512,7 +575,6 @@ async fn respond_reading(
         return (after_tool(event, host, base_dir, input, tokio::time::Instant::now() + deadline).await, None);
     }
     let started = std::time::Instant::now();
-    let at_ms = now_ms();
     if event == HookEvent::SessionEnd {
         let read = Read::default();
         let outcome = tokio::time::timeout(deadline, end_session(host, base_dir, input, &read)).await.unwrap_or(Outcome::TimedOut);
@@ -521,40 +583,55 @@ async fn respond_reading(
     if event == HookEvent::Stop {
         let read = Read::default();
         let (printed, outcome) = ask_for_summary(host, base_dir, input, tokio::time::Instant::now() + deadline, &read).await;
-        let run = (host == HookClient::ClaudeCode)
+        let run = matches!(host, HookClient::ClaudeCode | HookClient::Antigravity)
             .then(|| run_of(Event::Stop, host, agent, at_ms, started, outcome, printed.as_deref(), &read.take()));
         return (printed, run);
     }
     let now = tokio::time::Instant::now();
     let deadline = now + deadline;
     let wait = deadline.min(now + LANGUAGE_WAIT);
-    let claude_start = host == HookClient::ClaudeCode && event == HookEvent::SessionStart;
-    let block = block.filter(|_| claude_start);
-    let (language, installed, rules) = tokio::join!(
-        read_by(wait, read_language),
-        async {
-            match block {
-                Some(_) => read_by(wait, read_block).await,
-                None => None,
+    let (language, installed, rules, read_in_time, raw, parsed) =
+        if host == HookClient::Antigravity && event == HookEvent::UserPromptSubmit {
+            let read = tokio::time::timeout_at(deadline, read_input(input)).await;
+            let read_in_time = read.is_ok();
+            let raw = read.ok().flatten();
+            let parsed = raw.as_deref().and_then(HookInput::parse);
+            if parsed.as_ref().is_some_and(|i| i.invocation_num.is_some_and(|n| n > 0)) {
+                return (None, None);
             }
-        },
-        async {
-            match claude_start {
-                true => read_by(wait, read_rules).await,
-                false => None,
-            }
-        }
-    );
-    let notice = block.and_then(|(profile, own)| block_notice(language, installed.as_deref(), own, profile));
+            let language = read_by(wait, read_language).await;
+            (language, None, None, read_in_time, raw, parsed)
+        } else {
+            let reads_block = matches!(host, HookClient::ClaudeCode | HookClient::Antigravity) && event == HookEvent::SessionStart;
+            let reads_rules = host == HookClient::ClaudeCode && event == HookEvent::SessionStart;
+            let (language, installed, rules) = tokio::join!(
+                read_by(wait, read_language),
+                async {
+                    match block.filter(|_| reads_block) {
+                        Some(_) => read_by(wait, read_block).await,
+                        None => None,
+                    }
+                },
+                async {
+                    match reads_rules {
+                        true => read_by(wait, read_rules).await,
+                        false => None,
+                    }
+                }
+            );
+            let read = tokio::time::timeout_at(deadline, read_input(input)).await;
+            let read_in_time = read.is_ok();
+            let raw = read.ok().flatten();
+            let parsed = raw.as_deref().and_then(HookInput::parse);
+            (language, installed, rules, read_in_time, raw, parsed)
+        };
+    let reads_block = matches!(host, HookClient::ClaudeCode | HookClient::Antigravity) && event == HookEvent::SessionStart;
+    let notice = block.filter(|_| reads_block).and_then(|(profile, own)| block_notice_for(host, language, installed.as_deref(), own, profile));
     let rules = rules.filter(|rules| !rules.is_empty()).map(|rules| tool_failures::rules_block(language.unwrap_or(Lang::En), &rules, now_ms()));
     let own = Own { language, rules: rules.as_deref(), notice: notice.as_deref() };
-    let read = tokio::time::timeout_at(deadline, read_input(input)).await;
-    let read_in_time = read.is_ok();
-    let raw = read.ok().flatten();
-    let parsed = raw.as_deref().and_then(HookInput::parse);
     let (answered, outcome) = match &parsed {
         Some(input) if host == HookClient::ClaudeCode && input.cursor_version.is_some() => (None, Outcome::OtherClient),
-        Some(input) => match tokio::time::timeout_at(deadline, answer(event, host, agent, base_dir, input, own)).await {
+        Some(input) => match tokio::time::timeout_at(deadline, answer(event, host, agent, base_dir, input, own, at_ms)).await {
             Ok(done) => done,
             Err(_) => (None, Outcome::TimedOut),
         },
@@ -669,11 +746,11 @@ async fn register_without_project(host: HookClient, agent: &str, base_dir: &Path
     let _ = client.register_session(agent, None, session, start).await;
 }
 
-/// Why Cursor's input names no folder: more than one root is not the same as
-/// none.
+/// Why Cursor's or Antigravity's input names no folder: more than one root is
+/// not the same as none.
 fn missing_folder(host: HookClient, input: &HookInput) -> Outcome {
     match (host, input.workspace_roots.as_deref()) {
-        (HookClient::Cursor, Some([_, _, ..])) => Outcome::SeveralFolders,
+        (HookClient::Cursor | HookClient::Antigravity, Some([_, _, ..])) => Outcome::SeveralFolders,
         _ => Outcome::NoFolder,
     }
 }
@@ -745,10 +822,13 @@ async fn ask_for_summary(
     };
     read.keep(&raw);
     let Some(input) = HookInput::parse(&raw) else { return (None, Outcome::BadInput) };
-    if input.cursor_version.is_some() {
+    if host == HookClient::ClaudeCode && input.cursor_version.is_some() {
         return (None, Outcome::OtherClient);
     }
     if input.stop_hook_active == Some(true) {
+        return (None, Outcome::SummaryNotDue);
+    }
+    if host == HookClient::Antigravity && input.termination_reason.as_deref().is_some_and(|r| r != "NO_TOOL_CALL") {
         return (None, Outcome::SummaryNotDue);
     }
     let Some(session) = input.session_id else { return (None, Outcome::BadInput) };
@@ -758,7 +838,7 @@ async fn ask_for_summary(
     };
     let language = read_by(deadline, move || preferences::language_in(&preferences_dir)).await;
     match tokio::time::timeout_at(deadline, client.summary_due(&session)).await {
-        Ok(Ok(true)) => (Some(stop_block(summary_request(language.unwrap_or(Lang::En)))), Outcome::SummaryAsked),
+        Ok(Ok(true)) => (Some(stop_block(host, summary_request(language.unwrap_or(Lang::En)))), Outcome::SummaryAsked),
         Ok(Ok(false)) => (None, Outcome::SummaryNotDue),
         Ok(Err(_)) => (None, Outcome::DaemonError),
         Err(_) => (None, Outcome::TimedOut),
@@ -766,16 +846,20 @@ async fn ask_for_summary(
 }
 
 /// The answer to a stop that has the agent go on with `reason`.
-fn stop_block(reason: &str) -> String {
-    serde_json::json!({ "decision": "block", "reason": reason }).to_string()
+fn stop_block(host: HookClient, reason: &str) -> String {
+    let decision = match host {
+        HookClient::Antigravity => "continue",
+        HookClient::ClaudeCode | HookClient::Cursor => "block",
+    };
+    serde_json::json!({ "decision": decision, "reason": reason }).to_string()
 }
 
 /// What a call to a tool leaves and says: the ledger of missing programs is
 /// read and written, and a line for the agent is printed when the call showed a
 /// program that is not there. Neither the daemon nor `memory.db` is touched, no
 /// model wakes up, and the language is read only when there is a line to speak.
-/// Cursor, a hook installed for Claude Code that Cursor runs, input that is not
-/// the client's, and any tool but the shell give nothing.
+/// Cursor, Antigravity, a hook installed for Claude Code that Cursor runs,
+/// input that is not the client's, and any tool but the shell give nothing.
 async fn after_tool(
     event: HookEvent,
     host: HookClient,
@@ -783,9 +867,12 @@ async fn after_tool(
     input: impl AsyncRead + Unpin,
     deadline: tokio::time::Instant,
 ) -> Option<String> {
+    if host != HookClient::ClaudeCode {
+        return None;
+    }
     let raw = tokio::time::timeout_at(deadline, read_input(input)).await.ok().flatten()?;
     let input = HookInput::parse(&raw)?;
-    if host == HookClient::Cursor || input.cursor_version.is_some() {
+    if input.cursor_version.is_some() {
         return None;
     }
     let tool = input.tool_name.as_deref()?;
@@ -847,6 +934,7 @@ async fn answer(
     base_dir: &Path,
     input: &HookInput,
     own: Own<'_>,
+    at_ms: i64,
 ) -> (Option<String>, Outcome) {
     let language = own.language;
     let Some(dir) = folder(host, input, || std::env::current_dir().ok()) else {
@@ -911,7 +999,7 @@ async fn answer(
             let last = list.first().and_then(|row| row.created_at);
             let transcript = input.transcript_path.clone();
             let started = blocking(move || transcript.as_deref().and_then(session_started_at)).await.flatten();
-            let reminder = save_reminder(language.unwrap_or(Lang::En), now_ms(), last, started);
+            let reminder = save_reminder(language.unwrap_or(Lang::En), at_ms, last, started);
             let outcome = if reminder.is_some() { Outcome::Injected } else { Outcome::EmptyContext };
             (reminder, outcome)
         }
@@ -2582,5 +2670,272 @@ mod tests {
             let total = session_start_text(&filled, Some(&failed), true, Some(language), Some(&notice), Some(&block)).unwrap().len();
             assert!(total <= CLIENT_LIMIT, "{language:?}: {total} bytes printed with a context of {budget}");
         }
+    }
+
+    fn antigravity_message(printed: Option<String>) -> String {
+        let out: serde_json::Value = serde_json::from_str(&printed.expect("antigravity output")).unwrap();
+        let steps = out["injectSteps"].as_array().expect("injectSteps array");
+        assert_eq!(steps.len(), 1, "{out}");
+        steps[0]["systemMessage"]["systemMessage"].as_str().expect("systemMessage text").to_string()
+    }
+
+    #[tokio::test]
+    async fn antigravity_session_start_injects_system_message() {
+        let parsed = HookInput::parse(
+            br#"{"conversationId":"c1","workspacePaths":["/work/a"],"cwd":"/work/a/sub","transcriptPath":"/tmp/t.jsonl","invocationNum":2,"continuationActive":true,"terminationReason":"NO_TOOL_CALL"}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.session_id.as_deref(), Some("c1"));
+        assert_eq!(parsed.workspace_roots.as_deref(), Some(&["/work/a".to_string()][..]));
+        assert_eq!(parsed.cwd.as_deref(), Some(Path::new("/work/a/sub")));
+        assert_eq!(parsed.transcript_path.as_deref(), Some(Path::new("/tmp/t.jsonl")));
+        assert_eq!(parsed.stop_hook_active, Some(true));
+
+        let repo = tempfile::tempdir().unwrap();
+        let fallback_called = std::sync::atomic::AtomicBool::new(false);
+        let no_input = HookInput::default();
+        assert_eq!(
+            folder(HookClient::Antigravity, &no_input, || {
+                fallback_called.store(true, Ordering::SeqCst);
+                Some(repo.path().to_path_buf())
+            }),
+            None
+        );
+        assert!(!fallback_called.load(Ordering::SeqCst), "never falls back to current_dir");
+
+        let d = daemon_keeping_sessions().await;
+        let client = DaemonClient::from_data_dir(d.dir.path()).unwrap();
+        let project = project_of(&client, repo.path()).await.unwrap();
+        client
+            .save(crate::client::SaveArgs {
+                content: "Antigravity remembers this repository".into(),
+                agent_id: "antigravity".into(),
+                project_id: Some(project),
+                memory_type: Some("semantic_fact".into()),
+                importance: None,
+                derived_from: Vec::new(),
+                topic_key: None,
+                user_stated: false,
+            })
+            .await
+            .unwrap();
+
+        let input = serde_json::json!({
+            "conversationId": "conv-ag-1",
+            "workspacePaths": [repo.path()],
+            "cwd": repo.path(),
+        })
+        .to_string();
+        let (out, run) =
+            respond_with_run(HookEvent::SessionStart, HookClient::Antigravity, "antigravity", d.dir.path(), input.as_bytes(), HOOK_DEADLINE)
+                .await;
+        let text = antigravity_message(out);
+        assert!(text.contains("Antigravity remembers this repository"), "{text}");
+        let run = run.expect("session start run");
+        assert_eq!(run.client, "antigravity");
+        assert_eq!(run.outcome, Outcome::Injected);
+        assert_eq!(run.roots, Some(1));
+        let rows = d.metrics.sessions().take().rows;
+        let row = rows.iter().find(|r| r.session_id == "conv-ag-1").expect("session registered");
+        assert_eq!(row.client, "antigravity");
+    }
+
+    #[tokio::test]
+    async fn antigravity_with_several_roots_registers_no_project() {
+        let d = daemon_keeping_sessions().await;
+        spanish(d.dir.path());
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let input = serde_json::json!({
+            "conversationId": "conv-multi",
+            "workspacePaths": [first.path(), second.path()],
+            "cwd": first.path(),
+        })
+        .to_string();
+
+        let (out, run) =
+            respond_with_run(HookEvent::SessionStart, HookClient::Antigravity, "antigravity", d.dir.path(), input.as_bytes(), HOOK_DEADLINE)
+                .await;
+        assert_eq!(antigravity_message(out), SPANISH_LINE);
+        let run = run.expect("run");
+        assert_eq!(run.outcome, Outcome::SeveralFolders);
+        assert_eq!(run.roots, Some(2));
+        assert_eq!(run.folder, None);
+        let client = DaemonClient::from_data_dir(d.dir.path()).unwrap();
+        assert!(client.list_projects().await.unwrap().projects.is_empty(), "no project registered");
+        let rows = d.metrics.sessions().take().rows;
+        let row = rows.iter().find(|r| r.session_id == "conv-multi").expect("session registered without project");
+        assert_eq!(row.project_id, None);
+        assert_eq!(row.client, "antigravity");
+    }
+
+    #[tokio::test]
+    async fn antigravity_session_start_names_a_stale_protocol_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let input = serde_json::json!({ "conversationId": "c-block", "workspacePaths": [repo.path()] }).to_string();
+        for (lang, expected_cmd) in [(None, "clawg setup antigravity --profile dev"), (Some(Lang::Es), "clawg setup antigravity --profile dev")] {
+            let asked_rules = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let asked_flag = Arc::clone(&asked_rules);
+            let (out, run) = respond_reading(
+                HookEvent::SessionStart,
+                HookClient::Antigravity,
+                "antigravity",
+                dir.path(),
+                input.as_bytes(),
+                HOOK_DEADLINE,
+                move || lang,
+                Some((Profile::Dev, version("0.110.0"))),
+                || Some(OLD_BLOCK.to_string()),
+                move || {
+                    asked_flag.store(true, Ordering::SeqCst);
+                    Some(vec![eza_rule()])
+                },
+            )
+            .await;
+            let text = antigravity_message(out);
+            assert!(text.contains("GEMINI.md"), "{text}");
+            assert!(text.contains(expected_cmd), "{text}");
+            assert!(!text.contains("CLAUDE.md"), "{text}");
+            assert!(!asked_rules.load(Ordering::SeqCst), "antigravity does not read tool-failures.jsonl");
+            assert_eq!(run.unwrap().outcome, Outcome::NoDaemon);
+        }
+
+        // PostToolUse / PostToolUseFailure with --client antigravity must not touch tool-failures.jsonl.
+        let tool_in = bash_failed("c-block", "eza -la", NOT_FOUND);
+        assert_eq!(after(HookEvent::PostToolUseFailure, HookClient::Antigravity, dir.path(), &tool_in).await, None);
+        assert!(ledger(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn antigravity_pre_invocation_runs_only_on_first_invocation() {
+        let d = daemon_keeping_sessions().await;
+        let repo = tempfile::tempdir().unwrap();
+        let transcript = repo.path().join("transcript.jsonl");
+        std::fs::write(&transcript, "{}\n").unwrap();
+
+        for num in [1u64, 2] {
+            let input = serde_json::json!({
+                "conversationId": "conv-skip",
+                "workspacePaths": [repo.path()],
+                "transcriptPath": transcript,
+                "invocationNum": num,
+            })
+            .to_string();
+            let (out, run) = respond_with_run(
+                HookEvent::UserPromptSubmit,
+                HookClient::Antigravity,
+                "antigravity",
+                d.dir.path(),
+                input.as_bytes(),
+                HOOK_DEADLINE,
+            )
+            .await;
+            assert_eq!((out, run), (None, None), "invocationNum={num} must be ignored completely");
+        }
+        assert!(d.metrics.sessions().take().rows.is_empty(), "daemon must not be called on invocationNum > 0");
+
+        let future_now = now_ms() + 35 * MINUTE;
+        for (id, body) in [
+            (
+                "conv-zero",
+                serde_json::json!({
+                    "conversationId": "conv-zero",
+                    "workspacePaths": [repo.path()],
+                    "transcriptPath": transcript,
+                    "invocationNum": 0,
+                }),
+            ),
+            (
+                "conv-absent",
+                serde_json::json!({
+                    "conversationId": "conv-absent",
+                    "workspacePaths": [repo.path()],
+                    "transcriptPath": transcript,
+                }),
+            ),
+        ] {
+            let raw = body.to_string();
+            let (out, run) = respond_reading_at(
+                HookEvent::UserPromptSubmit,
+                HookClient::Antigravity,
+                "antigravity",
+                d.dir.path(),
+                raw.as_bytes(),
+                HOOK_DEADLINE,
+                || None,
+                None,
+                || None,
+                || None,
+                future_now,
+            )
+            .await;
+            let text = antigravity_message(out);
+            assert!(text.contains("save_memory"), "{id}: {text}");
+            let run = run.expect("first invocation leaves a run");
+            assert_eq!(run.event, Event::UserPromptSubmit);
+            assert_eq!(run.client, "antigravity");
+            assert_eq!(run.outcome, Outcome::Injected);
+        }
+        let rows = d.metrics.sessions().take().rows;
+        for id in ["conv-zero", "conv-absent"] {
+            let row = rows.iter().find(|r| r.session_id == id).unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(row.client, "antigravity");
+            assert_eq!(row.prompts, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_stop_asks_once_with_continue_decision() {
+        let d = daemon_keeping_sessions().await;
+        session_that_saved(&d, "conv-stop-1", &["semantic_fact"]).await;
+        session_that_saved(&d, "conv-stop-2", &["semantic_fact"]).await;
+
+        let input = serde_json::json!({ "conversationId": "conv-stop-1", "terminationReason": "NO_TOOL_CALL" }).to_string();
+        let (first, run) =
+            respond_with_run(HookEvent::Stop, HookClient::Antigravity, "antigravity", d.dir.path(), input.as_bytes(), STOP_DEADLINE).await;
+        let out: serde_json::Value = serde_json::from_str(&first.expect("continue decision")).unwrap();
+        assert_eq!(out["decision"], "continue");
+        assert_eq!(out["reason"], summary_request(Lang::En));
+        let run = run.expect("stop leaves a run");
+        assert_eq!(run.event, Event::Stop);
+        assert_eq!(run.client, "antigravity");
+        assert_eq!(run.outcome, Outcome::SummaryAsked);
+
+        let (second, run) =
+            respond_with_run(HookEvent::Stop, HookClient::Antigravity, "antigravity", d.dir.path(), input.as_bytes(), STOP_DEADLINE).await;
+        assert_eq!(second, None, "asked at most once");
+        assert_eq!(run.expect("second stop run").outcome, Outcome::SummaryNotDue);
+
+        let absent_reason = serde_json::json!({ "conversationId": "conv-stop-2" }).to_string();
+        let (third, _) = respond_with_run(
+            HookEvent::Stop,
+            HookClient::Antigravity,
+            "antigravity",
+            d.dir.path(),
+            absent_reason.as_bytes(),
+            STOP_DEADLINE,
+        )
+        .await;
+        let out: serde_json::Value = serde_json::from_str(&third.expect("absent terminationReason asks")).unwrap();
+        assert_eq!(out["decision"], "continue");
+    }
+
+    #[tokio::test]
+    async fn antigravity_stop_stays_quiet_when_continuing_or_canceled() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = broken_daemon(dir.path(), Some(axum::http::StatusCode::OK)).await;
+        for body in [
+            serde_json::json!({ "conversationId": "s-1", "continuationActive": true }),
+            serde_json::json!({ "conversationId": "s-1", "terminationReason": "USER_CANCELED" }),
+            serde_json::json!({ "conversationId": "s-1", "terminationReason": "ERROR" }),
+        ] {
+            let raw = body.to_string();
+            let (out, run) =
+                respond_with_run(HookEvent::Stop, HookClient::Antigravity, "antigravity", dir.path(), raw.as_bytes(), STOP_DEADLINE).await;
+            assert_eq!(out, None, "{body}");
+            assert_eq!(run.expect("run").outcome, Outcome::SummaryNotDue, "{body}");
+        }
+        assert_eq!(got.load(Ordering::SeqCst), 0, "the daemon must not be asked");
     }
 }
