@@ -2692,6 +2692,36 @@ mod tests {
         assert_eq!(parsed.stop_hook_active, Some(true));
 
         let repo = tempfile::tempdir().unwrap();
+        let sub = repo.path().join("apps").join("web");
+        let root_str = repo.path().display().to_string();
+        let sub_str = sub.display().to_string();
+        assert_eq!(
+            folder(
+                HookClient::Antigravity,
+                &HookInput { cwd: Some(sub.clone()), workspace_roots: Some(vec![root_str.clone()]), ..Default::default() },
+                || None
+            ),
+            Some(sub.clone()),
+            "cwd wins over a single workspacePaths root so declared subfolders resolve"
+        );
+        assert_eq!(
+            folder(
+                HookClient::Antigravity,
+                &HookInput { cwd: Some(PathBuf::from("")), workspace_roots: Some(vec![root_str.clone()]), ..Default::default() },
+                || None
+            ),
+            Some(repo.path().to_path_buf()),
+            "empty cwd falls back to the single workspacePaths root"
+        );
+        assert_eq!(
+            folder(
+                HookClient::Antigravity,
+                &HookInput { cwd: None, workspace_roots: Some(vec![sub_str]), ..Default::default() },
+                || None
+            ),
+            Some(sub),
+            "absent cwd uses the single workspacePaths root"
+        );
         let fallback_called = std::sync::atomic::AtomicBool::new(false);
         let no_input = HookInput::default();
         assert_eq!(

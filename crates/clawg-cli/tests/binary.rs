@@ -5216,6 +5216,44 @@ async fn the_installed_antigravity_hook_runs_through_a_shell() {
     let reply: Value = serde_json::from_str(&stdout_of(&out)).expect("one JSON object");
     let context = reply["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().expect("Antigravity protojson output");
     assert!(context.starts_with("clawg: el idioma de la persona es el español."), "{reply}");
+
+    // On Windows, also verify a binary path with spaces, non-ASCII, parentheses
+    // and `&` works through both direct `cmd /c <line>` and quoted `cmd /d /s /c "<line>"`.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let tricky_dir = sandbox.home.join("Ana María (x86) & bin");
+        std::fs::create_dir_all(&tricky_dir).unwrap();
+        let tricky_bin = tricky_dir.join("clawg.exe");
+        std::fs::copy(BIN, &tricky_bin).unwrap();
+        let tricky_line = clawg_cli::setup::antigravity::hook_line(
+            tricky_bin.to_str().unwrap(),
+            "session-start",
+            clawg_core::paths::Profile::Dev,
+            clawg_cli::setup::antigravity::Shell::Cmd,
+        )
+        .unwrap();
+        for (mode, args) in [
+            ("direct", format!("/c {tricky_line}")),
+            ("quoted", format!("/d /s /c \"{tricky_line}\"")),
+        ] {
+            let mut cmd = sandbox.command_of(Path::new("cmd.exe"), &[]);
+            cmd.raw_arg(&args);
+            let mut child = cmd
+                .current_dir(&config)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("cmd.exe");
+            child.stdin.take().expect("stdin").write_all(input.as_bytes()).unwrap();
+            let out = child.wait_with_output().expect("tricky hook");
+            assert_eq!(out.status.code(), Some(0), "{mode} line={tricky_line}\nstderr={}", stderr_of(&out));
+            let reply: Value = serde_json::from_str(&stdout_of(&out)).expect("one JSON object");
+            let ctx = reply["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().expect("protojson");
+            assert!(ctx.starts_with("clawg: el idioma de la persona es el español."), "{mode}: {reply}");
+        }
+    }
 }
 
 #[tokio::test]

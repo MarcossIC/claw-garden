@@ -61,9 +61,13 @@ impl Shell {
     }
 }
 
-/// The words of a command line as `cmd /c` splits it: on whitespace, with
-/// double quotes grouping characters without backslash escapes.
+/// The words of a command line as `cmd /c` splits it: after an optional
+/// leading `@` (echo suppressor used to prevent `cmd /c` quote stripping),
+/// split on whitespace with double quotes grouping characters without
+/// backslash escapes.
 fn split_cmd(command: &str) -> Vec<String> {
+    let command = command.trim_start();
+    let command = command.strip_prefix('@').unwrap_or(command);
     let mut words = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
@@ -93,8 +97,13 @@ fn split_cmd(command: &str) -> Vec<String> {
 }
 
 /// `word` as `cmd /c` reads it back: as it is when it has nothing outside
-/// `[A-Za-z0-9/._-:\]`, else wrapped in double quotes. A path holding `"` is
-/// refused because `cmd /c` cannot escape it inside `"..."`.
+/// `[A-Za-z0-9/._-:\]`, else wrapped in double quotes with a leading `@`
+/// (`@"<word>"`). Without `@`, `cmd /c` strips the first and last `"` whenever
+/// the quoted path contains a `cmd` metacharacter (`&<>()@^|`, such as
+/// `Program Files (x86)`), breaking the path or splitting on `&`; with `@`,
+/// the command does not start with `"` so both `cmd /c <line>` and
+/// `cmd /d /s /c "<line>"` preserve the quotes. A path holding `"` is refused
+/// because `cmd /c` cannot escape it inside `"..."`.
 fn cmd_word(word: &str) -> Result<String, SetupError> {
     if word.contains('"') {
         return Err(SetupError::QuotedExe(PathBuf::from(word)));
@@ -102,7 +111,7 @@ fn cmd_word(word: &str) -> Result<String, SetupError> {
     if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:\\".contains(c)) {
         return Ok(word.to_string());
     }
-    Ok(format!("\"{word}\""))
+    Ok(format!("@\"{word}\""))
 }
 
 /// What `clawg hook` takes for Antigravity's `event_arg` and `profile`.
@@ -111,8 +120,7 @@ fn hook_args(event_arg: &'static str, profile: Profile) -> [&'static str; 8] {
 }
 
 /// The command line of the hook for `event_arg`, for the shell Antigravity
-/// runs it in. Because the arguments follow without quotes, the last character
-/// is never `"`, so `cmd /c` keeps the leading quotes around `exe`.
+/// runs it in (`sh -c` on Unix, `cmd /c` on Windows).
 pub fn hook_line(exe: &str, event_arg: &'static str, profile: Profile, shell: Shell) -> Result<String, SetupError> {
     let args = hook_args(event_arg, profile).join(" ");
     let program = match shell {
@@ -748,7 +756,11 @@ mod tests {
         assert_eq!(start(r"C:\tools\clawg.exe", Profile::Dev, Shell::Cmd), format!(r"C:\tools\clawg.exe {START_ARGS}"));
         assert_eq!(
             start(r"C:\Users\Ana María\AppData\Local\Programs\clawg\clawg.exe", Profile::Dev, Shell::Cmd),
-            format!(r#""C:\Users\Ana María\AppData\Local\Programs\clawg\clawg.exe" {START_ARGS}"#)
+            format!(r#"@"C:\Users\Ana María\AppData\Local\Programs\clawg\clawg.exe" {START_ARGS}"#)
+        );
+        assert_eq!(
+            start(r"C:\Program Files (x86)\clawg\clawg.exe", Profile::Dev, Shell::Cmd),
+            format!(r#"@"C:\Program Files (x86)\clawg\clawg.exe" {START_ARGS}"#)
         );
         assert_eq!(
             start(r"C:\tools\clawg.exe", Profile::Prod, Shell::Cmd),
@@ -772,6 +784,7 @@ mod tests {
             ("/home/Ana María/$HOME`x\"/clawg", Shell::Posix),
             (r"C:\tools\clawg.exe", Shell::Cmd),
             (r"C:\Users\Ana María\clawg.exe", Shell::Cmd),
+            (r"C:\Program Files (x86)\clawg\clawg.exe", Shell::Cmd),
             (r"C:\a&b(c)\clawg.exe", Shell::Cmd),
         ] {
             let line = hook_line(exe, "session-start", Profile::Dev, shell).unwrap();
@@ -779,6 +792,11 @@ mod tests {
             assert_eq!(words[0], exe, "{shell:?}: {line}");
             assert_eq!(words[1..], args[..], "{shell:?}: {line}");
         }
+        assert_eq!(
+            Shell::Cmd.words(r#""C:\old dir\clawg.exe" hook session-start --profile dev"#),
+            [r"C:\old dir\clawg.exe", "hook", "session-start", "--profile", "dev"],
+            "hand-quoted commands without @ are still recognized"
+        );
     }
 
     #[test]
