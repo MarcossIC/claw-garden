@@ -141,7 +141,28 @@ Después del paso 6, correr una sola vez `cargo test --workspace --target-dir ta
   - D3: instalar `SessionStart`, `PreInvocation` (filtrado a `invocationNum == 0` / ausente) y `Stop`.
   - D6: alcance básico en `doctor` (`hooks.runs` + frescura del bloque en `GEMINI.md`); `--local`/`--path` y `--telemetry` rechazados como en Cursor.
 - 2026-12-18: plan aprobado; comienza la implementación.
+- 2026-12-18: pasos 1 a 6 implementados en commits `67010a58`, `25fb2df8`, `02f31408`, `33227485`, `d6e4f693` y `e6287a5f`.
+- 2026-12-18: desviación menor sobre D4 tras la ronda 1 de revisión (`ca2ce880`): en `Shell::Cmd`, cuando la ruta requiere comillas se antepone `@` (`@"<exe>"`) en lugar de `"<exe>"`, porque `cmd /c` quita la primera y última comilla cuando entre ellas hay metacaracteres como `()` o `&` (p. ej. `Program Files (x86)`). Con `@` funciona tanto bajo `cmd /c <línea>` como bajo `cmd /d /s /c "<línea>"`, y `split_cmd` tolera con y sin `@`.
 
 ## Verificación
 
-Pendiente de implementación.
+### Comprobaciones de cierre
+
+- `cargo test --workspace --target-dir target-test` — pasó (suite completa en verde en `e6287a5f`).
+- `cargo clippy --workspace --all-targets --target-dir target-test -- -D warnings` — pasó sin avisos (`e6287a5f`).
+- `cargo clippy -p clawg-cli --target-dir target-test -- -D warnings` — pasó sin avisos (`e6287a5f`).
+- Tras el ajuste de revisión (`ca2ce880`): `cargo test -p clawg-cli --target-dir target-test --lib antigravity`, `cargo test -p clawg-cli --target-dir target-test --test integration antigravity` (incluyendo ejecución real por `cmd.exe /c` y `cmd.exe /d /s /c` con ruta con espacios, no ASCII, paréntesis y `&`) y `cargo clippy -p clawg-cli --all-targets --target-dir target-test -- -D warnings` — pasaron sin avisos.
+
+### Revisión
+
+- **Ronda 1 (`change-reviewer`, `5a676413..e6287a5f`) — `WARNINGS`:**
+  - `WARNING` (`crates/clawg-cli/src/setup/antigravity.rs`): `cmd /c` quita comillas si la ruta contiene metacaracteres `&<>()@^|` (como `Program Files (x86)`). Resuelto en `ca2ce880` con el prefijo `@"<exe>"` en `cmd_word`, soporte de `@` opcional en `split_cmd` y test real en `tests/binary.rs`.
+  - `SUGGESTION` (`crates/clawg-cli/src/hook.rs`): cobertura unitaria directa de precedencia de `cwd` sobre una única raíz en `workspacePaths` y fallback con `cwd` vacío. Resuelto en `ca2ce880`.
+  - `SUGGESTION` (`crates/clawg-cli/src/setup/antigravity.rs`): `hooks.json` comparte prefijo de backup con Cursor (`hooks.json-<stamp>`). Mantenido tal cual para respetar H10 y AG5.
+- **Ronda 2 (`change-reviewer`, `e6287a5f..ca2ce880`) — `CLEAN`:** ambos hallazgos cerrados; listo para comprobación local.
+
+### Pendiente en local (requiere autorización de la persona)
+
+- `clawg review` (toca el perfil local y usa el CLI de Cursor).
+- Comprobación final con Antigravity real en el perfil `dev`: `clawg setup antigravity --profile dev --dry-run`, instalación, sesión real comprobando MCP con agente `antigravity`, `SessionStart` en `hook-runs.jsonl`, `PreInvocation` sin duplicados en `invocationNum > 0`, `Stop` pidiendo resumen una sola vez tras guardar y `--remove` restaurando `~/.gemini/config/`.
+- Prueba en Linux (`sh -c` en `the_installed_antigravity_hook_runs_through_a_shell` en CI).

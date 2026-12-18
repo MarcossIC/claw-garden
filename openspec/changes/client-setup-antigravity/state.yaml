@@ -1,10 +1,10 @@
 change: client-setup-antigravity
 objective: "4"
 depends_on: []
-phase: apply
+phase: verify
 artifacts:
   plan: done
-  apply: in_progress
-  verify: pending
+  apply: done
+  verify: in_progress
   archive: pending
 updated: 2026-12-18
