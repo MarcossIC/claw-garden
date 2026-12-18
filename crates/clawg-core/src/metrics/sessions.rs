@@ -35,7 +35,7 @@ pub const SOURCES: [&str; 5] = ["startup", "resume", "clear", "compact", "fork"]
 pub const END_REASONS: [&str; 9] =
     ["clear", "resume", "logout", "prompt_input_exit", "completed", "aborted", "error", "window_close", "user_close"];
 
-pub const CLIENTS: [&str; 2] = ["claude-code", "cursor"];
+pub const CLIENTS: [&str; 3] = ["claude-code", "cursor", "antigravity"];
 
 /// The tokens a session's end reports, by the name each is counted under.
 pub const TOKEN_KINDS: [&str; 5] = ["input", "output", "cache_read", "cache_write", "reasoning"];
@@ -600,6 +600,11 @@ mod tests {
         let off = SessionLog::default();
         off.hook(who("s", None), T, HookEvent::Prompt);
         assert_eq!(off.take(), Pending::default(), "a log that is off holds nothing");
+    }
+
+    #[test]
+    fn antigravity_is_a_known_client() {
+        assert_eq!(label(&CLIENTS, "antigravity"), "antigravity");
     }
 
     #[test]

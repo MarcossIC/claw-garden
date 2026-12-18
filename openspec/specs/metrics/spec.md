@@ -1,6 +1,6 @@
 # metrics — Especificación
 
-Fuente de verdad del comportamiento actual de las métricas de uso del daemon: qué registra mientras atiende (las peticiones, el proceso, el store, la búsqueda, el ingest, el embedder y los docs), qué eventos de cada ejecución guarda, qué cuenta de cada sesión del cliente (Claude Code o Cursor), qué guarda de eso en `<data>/metrics.db`, cuánto lo guarda, y cómo se lee (`GET /v1/metrics`, `clawg metrics report`, `clawg metrics sessions`). Las rutas del daemon, el guard y los transportes están en [`specs/daemon-access`](../daemon-access/spec.md); el apagado y sus fases, en [`specs/storage`](../storage/spec.md).
+Fuente de verdad del comportamiento actual de las métricas de uso del daemon: qué registra mientras atiende (las peticiones, el proceso, el store, la búsqueda, el ingest, el embedder y los docs), qué eventos de cada ejecución guarda, qué cuenta de cada sesión del cliente (Claude Code, Cursor o Antigravity), qué guarda de eso en `<data>/metrics.db`, cuánto lo guarda, y cómo se lee (`GET /v1/metrics`, `clawg metrics report`, `clawg metrics sessions`). Las rutas del daemon, el guard y los transportes están en [`specs/daemon-access`](../daemon-access/spec.md); el apagado y sus fases, en [`specs/storage`](../storage/spec.md).
 
 **Origen:**
 - [usage-metrics](../../changes/archive/2026-10-22-usage-metrics/proposal.md), archivado el 2026-10-22.
@@ -23,7 +23,7 @@ Fuente de verdad del comportamiento actual de las métricas de uso del daemon: q
 - **Ejecución:** un `clawg serve`, desde que abre `metrics.db` hasta que se apaga.
 - **Recuento:** lo que cuenta ocurrencias, o lo que no es tiempo ni bytes, se registra como gauge, y el recuento es su número de muestras (`samples` de `metrics report`). No hay una unidad `count` de histograma: un binario anterior no la reconocería al plegar los minutos y dejaría de escribir métricas.
 - **Evento:** algo raro que hace una ejecución, una fila con su `kind`, de un conjunto cerrado (`EventKind`, `crates/clawg-core/src/metrics/event.rs:11`), y un `detail` de números y valores `&'static str` (`DetailValue`).
-- **Sesión:** una sesión del cliente (Claude Code o Cursor), nombrada por el id que el cliente da en sus hooks.
+- **Sesión:** una sesión del cliente (Claude Code, Cursor o Antigravity), nombrada por el id que el cliente da en sus hooks.
 - **Fila:** una fila de la tabla `session`. Una sesión tiene una fila, o más de una si siguió después de cerrarse (SU3).
 - **Evento de hook:** lo que un hook manda al daemon con el id exacto de la sesión: un arranque (`start`), un prompt (`prompt`) o un cierre.
 - **Actividad atribuida:** lo que llega sin id de sesión y el daemon le asigna a la sesión vigente de un agente y un proyecto (`SessionRegistry::current`, `crates/clawg-cli/src/daemon/sessions.rs:67`): una llamada a una herramienta, un save aceptado o una búsqueda sin hits.
@@ -261,7 +261,7 @@ Cada `name` y el `client` MUST salir de un conjunto cerrado:
 - `source`: `startup`, `resume`, `clear`, `compact`, `fork`; sin `source`, `unspecified`;
 - herramienta: las del contrato del agente (SU8);
 - tipo de memoria: los de `MemoryType`; un save que no declara tipo, `unspecified`;
-- `client`: `claude-code`, `cursor`;
+- `client`: `claude-code`, `cursor`, `antigravity`;
 - `end_reason`: `clear`, `resume`, `logout`, `prompt_input_exit`, `completed`, `aborted`, `error`, `window_close`, `user_close`, `idle`;
 - veredicto: `clean`, `warnings`, `blocked`, `none`.
 
@@ -271,7 +271,7 @@ Un evento de hook que no dice qué pasó (el cuerpo de `POST /v1/sessions` de un
 
 El proyecto de una fila es el del evento que la abrió y no cambia con los eventos siguientes.
 
-**Tests:** `a_session_opens_on_its_first_event_and_counts_what_follows`, `activity_of_an_unknown_session_is_dropped`, `a_name_outside_its_set_is_other`, `an_end_with_usage_counts_its_tokens`, `an_end_with_usage_counts_its_model_and_verdict` en `crates/clawg-core/src/metrics/sessions.rs`.
+**Tests:** `a_session_opens_on_its_first_event_and_counts_what_follows`, `activity_of_an_unknown_session_is_dropped`, `a_name_outside_its_set_is_other`, `antigravity_is_a_known_client`, `an_end_with_usage_counts_its_tokens`, `an_end_with_usage_counts_its_model_and_verdict` en `crates/clawg-core/src/metrics/sessions.rs`.
 
 ## SU3. El cierre
 
