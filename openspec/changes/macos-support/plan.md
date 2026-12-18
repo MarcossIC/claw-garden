@@ -94,6 +94,7 @@ Ningún test exclusivo de macOS se puede ver fallar en esta máquina. Por eso la
 ## Registro
 
 - 2026-12-18: plan aprobado al pedir su implementación. Base `cc88e075` (`develop`), rama `feat/macos-support`. Las referencias de `Problema` se revisaron contra esa base y siguen en sus líneas.
+- 2026-12-18: hechos en local los pasos 1, 2a, 2b y 3 (`12c2ad51`, `de1f5e7a`, `ff717c05`, `0965cdda`). Se adelantaron 2b y 3 antes de la primera subida sin perder el rojo: la primera subida lleva la rama sólo hasta `de1f5e7a`. El código de macOS de `os_sample` no se puede compilar en Windows; se revisaron sus tipos y clippy con un crate descartable que sólo dependía de `libc` 0.2.191, con `cargo +1.99.1 clippy --target aarch64-apple-darwin` (para eso se sumó el target `aarch64-apple-darwin` al toolchain 1.99.1 con `rustup target add`), y después se borró el crate. Desde `0965cdda`, `the_published_targets_are_the_ones_the_release_builds` queda en rojo hasta el paso 4, como estaba previsto. Se detuvo antes del paso 4, que necesita la versión mínima de macOS del primer CI.
 - 2026-12-18: el alcance (CI, release y update, sin `install.sh`) y las métricas de memoria implementadas los eligió la persona entre las alternativas planteadas.
 - Ya hay tres cambios en `verify` (client-setup-antigravity, eval-instructions y topic-key-warning), y `openspec/ROADMAP.md` pide como mucho dos abiertos a la vez. Este se abre porque la persona lo pidió explícitamente; en el roadmap queda anotado al archivarlo.
 
