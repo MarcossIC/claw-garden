@@ -139,6 +139,10 @@ pub enum SetupError {
     TelemetryForCursor,
     #[error("--local and --path put Claude Code's hooks in one folder; `clawg setup cursor` installs Cursor's for the user")]
     FolderForCursor,
+    #[error("--telemetry turns on Claude Code's usage telemetry; `clawg setup antigravity` does not support it")]
+    TelemetryForAntigravity,
+    #[error("--local and --path put Claude Code's hooks in one folder; `clawg setup antigravity` installs Antigravity's for the user")]
+    FolderForAntigravity,
 }
 
 /// The registration of the profile's MCP server.

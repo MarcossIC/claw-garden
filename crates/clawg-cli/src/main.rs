@@ -350,11 +350,18 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, CliError> {
             if client == SetupClient::Cursor && telemetry.is_some() {
                 return Err(setup::SetupError::TelemetryForCursor.into());
             }
+            if client == SetupClient::Antigravity && telemetry.is_some() {
+                return Err(setup::SetupError::TelemetryForAntigravity.into());
+            }
             let (text, code) = match (client, folder) {
                 (SetupClient::ClaudeCode, None) => setup::run(profile, mode, dry_run, protocol, telemetry)?,
                 (SetupClient::ClaudeCode, Some(folder)) => setup::local::run(profile, mode, dry_run, &folder)?,
                 (SetupClient::Cursor, None) => setup::cursor::run(profile, mode, dry_run)?,
                 (SetupClient::Cursor, Some(_)) => return Err(setup::SetupError::FolderForCursor.into()),
+                (SetupClient::Antigravity, None) => {
+                    return Err(CliError::Failed("`clawg setup antigravity` is not available".into()));
+                }
+                (SetupClient::Antigravity, Some(_)) => return Err(setup::SetupError::FolderForAntigravity.into()),
             };
             println!("{text}");
             Ok(ExitCode::from(code))

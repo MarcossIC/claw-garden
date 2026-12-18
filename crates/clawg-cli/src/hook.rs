@@ -341,6 +341,7 @@ pub fn envelope(host: HookClient, event: HookEvent, text: &str) -> String {
             serde_json::json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": text } }).to_string()
         }
         HookClient::Cursor => serde_json::json!({ "additional_context": text }).to_string(),
+        HookClient::Antigravity => String::new(),
     }
 }
 
@@ -354,6 +355,7 @@ pub fn folder(host: HookClient, input: &HookInput, current_dir: impl FnOnce() ->
     match host {
         HookClient::ClaudeCode => input.cwd.clone().or_else(current_dir),
         HookClient::Cursor => one_root(input).and_then(|root| folder_of(root, cfg!(windows))),
+        HookClient::Antigravity => None,
     }
 }
 
@@ -373,6 +375,7 @@ fn folder_as_sent(host: HookClient, input: &HookInput) -> Option<String> {
             folder(host, input, || std::env::current_dir().ok()).map(|f| f.to_string_lossy().into_owned())
         }
         HookClient::Cursor => one_root(input).map(str::to_string),
+        HookClient::Antigravity => None,
     }
 }
 
@@ -644,6 +647,7 @@ fn client_name(host: HookClient) -> &'static str {
     match host {
         HookClient::ClaudeCode => "claude-code",
         HookClient::Cursor => "cursor",
+        HookClient::Antigravity => "antigravity",
     }
 }
 
