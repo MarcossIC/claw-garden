@@ -5075,6 +5075,179 @@ async fn the_installed_cursor_hook_runs_through_a_shell() {
     assert!(context.starts_with("clawg: el idioma de la persona es el español."), "{reply}");
 }
 
+#[tokio::test]
+async fn setup_antigravity_installs_and_remove_undoes_it() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.home.join(".gemini").join("config");
+    let setup = |args: &[&str]| sandbox.run(&[&["setup", "antigravity", "--profile", "dev"], args].concat());
+
+    let dry = setup(&["--dry-run"]);
+    assert_eq!(dry.status.code(), Some(0), "{}", stderr_of(&dry));
+    assert!(stdout_of(&dry).contains("mcp server clawg-dev in"), "{}", stdout_of(&dry));
+    assert!(!config.exists() && !sandbox.data_dir().exists(), "a dry run writes nothing");
+
+    std::fs::create_dir_all(&config).unwrap();
+    let mine = serde_json::to_string_pretty(&json!({ "mcpServers": { "docs": { "serverUrl": "http://localhost:3000/mcp" } } })).unwrap() + "\n";
+    let md_before = "# Mine\n";
+    std::fs::write(config.join("mcp_config.json"), &mine).unwrap();
+    std::fs::write(config.join("GEMINI.md"), md_before).unwrap();
+
+    let out = setup(&[]);
+    assert_eq!(out.status.code(), Some(0), "{}{}", stdout_of(&out), stderr_of(&out));
+    let servers: Value = serde_json::from_str(&std::fs::read_to_string(config.join("mcp_config.json")).unwrap()).unwrap();
+    let server = &servers["mcpServers"]["clawg-dev"];
+    let command = Path::new(server["command"].as_str().expect("command"));
+    assert!(command.is_absolute() && command.file_stem() == Some("clawg".as_ref()), "{servers}");
+    assert_eq!(server["args"], json!(["mcp", "--profile", "dev", "--agent", "antigravity"]), "{servers}");
+    assert_eq!(servers["mcpServers"]["docs"], json!({ "serverUrl": "http://localhost:3000/mcp" }));
+
+    let hooks: Value = serde_json::from_str(&std::fs::read_to_string(config.join("hooks.json")).unwrap()).unwrap();
+    for (event, arg) in [("SessionStart", "session-start"), ("PreInvocation", "user-prompt-submit"), ("Stop", "stop")] {
+        let entry = &hooks["clawg-dev"][event][0];
+        assert_eq!(entry["type"], "command", "{hooks}");
+        assert_eq!(entry["timeout"], 5, "{hooks}");
+        let line = entry["command"].as_str().expect("command");
+        assert!(line.ends_with(&format!(" hook {arg} --agent antigravity --client antigravity --profile dev")), "{hooks}");
+    }
+    let md = std::fs::read_to_string(config.join("GEMINI.md")).unwrap();
+    assert!(md.starts_with(md_before) && md.contains("<!-- BEGIN CLAWG MEMORY PROTOCOL -->"), "{md}");
+    let copies: Vec<String> = std::fs::read_dir(sandbox.data_dir().join("backups").join("setup"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(copies.iter().any(|n| n.starts_with("mcp_config.json-")), "{copies:?}");
+    assert!(copies.iter().any(|n| n.starts_with("GEMINI.md-")), "{copies:?}");
+
+    let removed = setup(&["--remove"]);
+    assert_eq!(removed.status.code(), Some(0), "{}", stdout_of(&removed));
+    assert_eq!(std::fs::read_to_string(config.join("mcp_config.json")).unwrap(), mine);
+    assert_eq!(std::fs::read_to_string(config.join("hooks.json")).unwrap(), "{}\n");
+    assert_eq!(std::fs::read_to_string(config.join("GEMINI.md")).unwrap(), md_before);
+}
+
+#[tokio::test]
+async fn setup_antigravity_refuses_folder_and_telemetry() {
+    let sandbox = Sandbox::new();
+    for args in [&["--local"][..], &["--path", "."][..], &["--telemetry", "off"][..], &["--telemetry", "on"][..]] {
+        let out = sandbox.run(&[&["setup", "antigravity", "--profile", "dev"], args].concat());
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stdout_of(&out));
+        assert!(stderr_of(&out).contains("clawg setup antigravity"), "{args:?}: {}", stderr_of(&out));
+    }
+    assert!(!sandbox.home.join(".gemini").exists() && !sandbox.home.join(".claude").exists());
+}
+
+#[tokio::test]
+async fn an_antigravity_session_start_reads_its_root_and_not_its_directory() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.home.join("repo");
+    let config = sandbox.home.join(".gemini").join("config");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    let project = clawg_core::memory::ProjectIdentity::resolve(&root).id;
+    let daemon = sandbox.serve().await;
+    let (status, body) = daemon
+        .post(
+            "/v1/memories",
+            json!({ "content": "antigravity builds with cargo nextest", "agent_id": "antigravity", "project_id": project }),
+        )
+        .await;
+    assert!(status == 201 || status == 202, "{body}");
+    daemon.wait_until_ingested().await;
+
+    let input = json!({
+        "conversationId": "ag-conv-1",
+        "workspacePaths": [root],
+        "cwd": root,
+    })
+    .to_string();
+    let args = ["session-start", "--agent", "antigravity", "--client", "antigravity", "--profile", "dev"];
+    let out = hook_in(&sandbox, &config, &args, &input);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let reply: Value = serde_json::from_str(&stdout_of(&out)).expect("one JSON object");
+    let msg = reply["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().expect("protojson systemMessage");
+    assert!(msg.contains("cargo nextest"), "{reply}");
+    let roots = project_roots(&daemon).await;
+    assert!(roots.iter().all(|r| r.file_name() != Some("config".as_ref())), "{roots:?}");
+    let (runs, _) = hook_runs(&sandbox);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["client"], "antigravity");
+    assert_eq!(runs[0]["outcome"], "injected");
+    assert_eq!(runs[0]["roots"], 1);
+}
+
+/// The line `setup antigravity` installs, run through the OS shell (`cmd /c`
+/// on Windows, `sh -c` on Unix) in `~/.gemini/config` with Antigravity's JSON.
+#[tokio::test]
+async fn the_installed_antigravity_hook_runs_through_a_shell() {
+    let sandbox = Sandbox::new();
+    let installed = sandbox.run(&["setup", "antigravity", "--profile", "dev"]);
+    assert_eq!(installed.status.code(), Some(0), "{}", stderr_of(&installed));
+    let set = sandbox.run(&["preferences", "set", "language", "es", "--profile", "dev"]);
+    assert_eq!(set.status.code(), Some(0), "{}", stderr_of(&set));
+    let config = sandbox.home.join(".gemini").join("config");
+    let hooks: Value = serde_json::from_str(&std::fs::read_to_string(config.join("hooks.json")).unwrap()).unwrap();
+    let line = hooks["clawg-dev"]["SessionStart"][0]["command"].as_str().expect("the hook").to_string();
+    let root = sandbox.home.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let input = json!({ "conversationId": "ag-shell-1", "workspacePaths": [root], "cwd": root }).to_string();
+
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = sandbox.command_of(Path::new("cmd.exe"), &[]);
+        c.raw_arg("/c ").raw_arg(&line);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = sandbox.command_of(Path::new("/bin/sh"), &["-c", &line]);
+
+    let mut child = cmd
+        .current_dir(&config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("shell");
+    child.stdin.take().expect("stdin").write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().expect("the hook");
+
+    assert_eq!(out.status.code(), Some(0), "line={line}\nstderr={}", stderr_of(&out));
+    let reply: Value = serde_json::from_str(&stdout_of(&out)).expect("one JSON object");
+    let context = reply["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().expect("Antigravity protojson output");
+    assert!(context.starts_with("clawg: el idioma de la persona es el español."), "{reply}");
+}
+
+#[tokio::test]
+async fn doctor_checks_antigravity_hook_and_protocol_block() {
+    let sandbox = Sandbox::new();
+    let (_, before) = doctor(&sandbox);
+    assert_eq!(findings(&before, "hooks.runs"), []);
+    assert_eq!(findings(&before, "antigravity.protocol_block"), []);
+
+    let setup = sandbox.run(&["setup", "antigravity", "--profile", "dev"]);
+    assert_eq!(setup.status.code(), Some(0), "{}", stderr_of(&setup));
+    let (out, after) = doctor(&sandbox);
+    assert_eq!(out.status.code(), Some(0), "{after}");
+    assert_eq!(findings(&after, "hooks.runs"), [("info", "not_run")]);
+    let runs_finding = after["checks"].as_array().unwrap().iter().find(|f| f["check_id"] == "hooks.runs").unwrap();
+    assert!(runs_finding["message"].as_str().unwrap().contains("Antigravity"), "{runs_finding}");
+    assert_eq!(findings(&after, "antigravity.protocol_block"), [("ok", "healthy")]);
+
+    let md_path = sandbox.home.join(".gemini").join("config").join("GEMINI.md");
+    std::fs::write(&md_path, "<!-- BEGIN CLAWG MEMORY PROTOCOL -->\nold rules\n<!-- END CLAWG MEMORY PROTOCOL -->\n").unwrap();
+    let (out, stale) = doctor(&sandbox);
+    assert_eq!(out.status.code(), Some(0), "{stale}");
+    assert_eq!(findings(&stale, "antigravity.protocol_block"), [("warn", "stale")]);
+    let block_finding = stale["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check_id"] == "antigravity.protocol_block")
+        .unwrap();
+    assert_eq!(block_finding["safe_next_step"], "clawg setup antigravity --profile dev");
+}
+
 // ── compacting the store ───────────────────────────────────────────────────
 
 #[tokio::test]
