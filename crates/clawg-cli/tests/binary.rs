@@ -3966,8 +3966,13 @@ async fn a_test_build_reads_its_version_from_the_stamp() {
 // ── update --check ─────────────────────────────────────────────────────────
 
 /// The target the stamped copies claim to be distributed for.
-const STAMPED_TARGET: &str =
-    if cfg!(windows) { "x86_64-pc-windows-msvc" } else { "x86_64-unknown-linux-gnu" };
+const STAMPED_TARGET: &str = if cfg!(windows) {
+    "x86_64-pc-windows-msvc"
+} else if cfg!(target_os = "macos") {
+    "aarch64-apple-darwin"
+} else {
+    "x86_64-unknown-linux-gnu"
+};
 
 /// A release server on an ephemeral port that answers the listing with
 /// `releases` and counts the requests it gets.

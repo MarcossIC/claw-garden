@@ -1336,6 +1336,19 @@ fn the_release_workflow_builds_only_the_cli_with_the_dist_mark() {
 }
 
 #[test]
+fn the_published_targets_are_the_ones_the_release_builds() {
+    let lines = workflow_code("release.yml");
+    let jobs = jobs_of(&lines);
+    let build = job(&jobs, "build");
+    let mut built: Vec<&str> =
+        build.lines.iter().filter_map(|l| l.trim().trim_start_matches("- ").strip_prefix("target: ")).collect();
+    built.sort_unstable();
+    let mut published = clawg_cli::update::eligibility::PUBLISHED_TARGETS.to_vec();
+    published.sort_unstable();
+    assert_eq!(built, published, "`clawg update` accepts exactly the targets release.yml builds");
+}
+
+#[test]
 fn the_release_workflow_publishes_last() {
     let lines = workflow_code("release.yml");
     let jobs = jobs_of(&lines);

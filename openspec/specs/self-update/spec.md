@@ -28,7 +28,9 @@ Una versión MUST ser exactamente `X.Y.Z` de tres enteros sin signo, con un `v` 
 
 ## S2. Elegibilidad del binario
 
-La decisión de si este binario puede actualizarse MUST ser una función pura, y MUST negarse, con un mensaje que diga por qué, cuando el binario: es un build debug, no lleva la marca de distribución, está dentro de un directorio de target de cargo, o corre en el perfil `dev`. Un release marcado en `prod` MUST pasar. `--check` MUST obedecer la misma decisión.
+La decisión de si este binario puede actualizarse MUST ser una función pura, y MUST negarse, con un mensaje que diga por qué, cuando el binario: es un build debug, no lleva la marca de distribución, su marca nombra un target sin release, está dentro de un directorio de target de cargo, o corre en el perfil `dev`. Un release marcado en `prod` MUST pasar. `--check` MUST obedecer la misma decisión.
+
+Los targets con release son `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu` y `aarch64-apple-darwin` (`PUBLISHED_TARGETS`, `crates/clawg-cli/src/update/eligibility.rs:8`), y MUST ser exactamente los que construye la matriz de `release.yml` ([`specs/release`](../release/spec.md), R5). `x86_64-apple-darwin` no tiene release: el ONNX Runtime que baja `ort-sys` no trae build para Mac Intel.
 
 #### Escenario: cada negativa
 - GIVEN un build debug, otro sin marca, uno bajo `target/release/` y uno en `dev`
@@ -36,11 +38,16 @@ La decisión de si este binario puede actualizarse MUST ser una función pura, y
 - THEN cada uno se niega con un motivo distinto
 
 #### Escenario: release marcado
-- GIVEN un build release con marca, fuera de un target, en `prod`
+- GIVEN un build release con marca de Windows, Linux o macOS con chip Apple, fuera de un target, en `prod`
 - WHEN se evalúa
 - THEN pasa
 
-**Test:** `update_eligibility_cases` (puro).
+#### Escenario: target sin release
+- GIVEN un build release marcado para `x86_64-apple-darwin`
+- WHEN se evalúa
+- THEN se niega con `no release is published for x86_64-apple-darwin`
+
+**Tests:** `update_eligibility_cases` (puro); `the_published_targets_are_the_ones_the_release_builds` (`crates/clawg-cli/tests/conventions.rs`).
 
 ## S3. Elección del release y del asset
 
