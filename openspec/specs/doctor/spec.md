@@ -16,7 +16,7 @@ Fuente de verdad de `clawg doctor`: qué `clawg` resuelve el PATH y qué está m
 - [daily-use-fixes](../../changes/archive/2026-11-29-daily-use-fixes/plan.md), archivado el 2026-11-29, sale en 0.97.0: el pedazo que dos saves comparten cuenta con el más nuevo en R6, y `hooks.runs` lee también `hook-events.jsonl` y cuenta cada evento en HR6.
 - [contract-diet](../../changes/archive/2026-11-20-contract-diet/proposal.md), archivado el 2026-11-20, sale en 0.92.0: la frescura de un sello con una variante desconocida (CD4), que da `stale`. El bloque `lean` no cambia la clasificación: se compara con el texto de su variante como cualquier otro (PB2).
 
-**Dónde vive:** las decisiones en `crates/clawg-cli/src/doctor/` (`finding.rs`, el sobre y el resumen; `checks.rs`, los chequeos puros; `mcp.rs`, el registro; `mod.rs`, el PATH y la lectura en `run`); los hechos del store en `crates/clawg-core/src/memory/projects/inspect.rs`; la lectura del registro del hook en `crates/clawg-cli/src/hook_log.rs`, y si el hook de Cursor está instalado en `crates/clawg-cli/src/setup/cursor.rs`. Un test citado como «(`doctor`)» está en el `mod tests` de alguno de esos archivos.
+**Dónde vive:** las decisiones en `crates/clawg-cli/src/doctor/` (`finding.rs`, el sobre y el resumen; `checks.rs`, los chequeos puros; `mcp.rs`, el registro; `mod.rs`, el PATH y la lectura en `run`); los hechos del store en `crates/clawg-core/src/memory/projects/inspect.rs`; la lectura del registro del hook en `crates/clawg-cli/src/hook_log.rs`, y si el hook de Cursor o de Antigravity está instalado en `crates/clawg-cli/src/setup/cursor.rs` y `crates/clawg-cli/src/setup/antigravity.rs`. Un test citado como «(`doctor`)» está en el `mod tests` de alguno de esos archivos.
 - [retire-legacy-kinds](../../changes/archive/2026-11-07-retire-legacy-kinds/proposal.md), archivado el 2026-11-07, que sale en 0.79.0 (RL8, al final de esta spec; `project_orphans` y `project_deletes` dejan de nombrar las tablas que V32 retira). Los requisitos de ese cambio se numeran R1 a R10 allí y RL1 a RL10 acá, para no chocar con los ids de cada spec.
 
 ## R1. Un sobre uniforme y el JSON de antes
@@ -309,14 +309,20 @@ La corrida, el registro y `outcome` se definen en [`specs/hooks`](../hooks/spec.
 
 ## HR7. El hook instalado sin corridas registradas
 
-Con el hook de Cursor del perfil instalado en `~/.cursor/hooks.json` (la regla de `setup cursor`) y sin corridas, `clawg doctor` MUST dar un hallazgo `hooks.runs` `info` con `reason_code` `not_run`, que dice que el hook está instalado y todavía no hay corridas registradas, y que el paso siguiente es abrir un chat nuevo y correr `clawg doctor` otra vez. MUST decir que una línea que falta no dice si el hook corrió, y MUST NOT decir que Cursor no lo corre: una escritura que falla o se pasa del plazo no deja línea ([`specs/hooks`](../hooks/spec.md), HR4). Sin hook instalado y sin corridas MUST NOT dar ningún hallazgo `hooks.runs`.
+Con el hook de Cursor (`~/.cursor/hooks.json`) o el hook `SessionStart` de Antigravity (`~/.gemini/config/hooks.json`) del perfil instalado y sin corridas, `clawg doctor` MUST dar un hallazgo `hooks.runs` `info` con `reason_code` `not_run`, que nombra al cliente instalado (o ambos), dice que el hook está instalado y todavía no hay corridas registradas, y que el paso siguiente es abrir un chat o sesión nueva y correr `clawg doctor` otra vez. MUST decir que una línea que falta no dice si el hook corrió, y MUST NOT decir que el cliente no lo corre: una escritura que falla o se pasa del plazo no deja línea ([`specs/hooks`](../hooks/spec.md), HR4). `evidence` lleva `cursor_hook_installed` y `antigravity_hook_installed`. Sin ninguno instalado y sin corridas MUST NOT dar ningún hallazgo `hooks.runs`.
 
 #### Escenario: instalado y sin corridas
-- GIVEN `clawg setup cursor` aplicado y ningún registro
+- GIVEN `clawg setup cursor` o `clawg setup antigravity` aplicado y ningún registro
 - WHEN corre `clawg doctor`
-- THEN `hooks.runs` es `info` `not_run`; y sin `setup cursor` no hay ningún `hooks.runs`
+- THEN `hooks.runs` es `info` `not_run`; y sin ninguno instalado no hay ningún `hooks.runs`
 
-**Tests:** `an_installed_hook_with_no_runs_says_so_and_none_installed_says_nothing` (`checks.rs`), `the_hook_of_this_profile_is_found_in_hooks_json` (`setup/cursor.rs`), `doctor_says_when_the_installed_hook_has_no_runs` (`tests/binary.rs`).
+**Tests:** `an_installed_hook_with_no_runs_says_so_and_none_installed_says_nothing`, `an_installed_antigravity_hook_with_no_runs_is_reported` (`checks.rs`), `the_session_start_hook_of_this_profile_is_found_in_hooks_json` (`setup/cursor.rs`, `setup/antigravity.rs`), `doctor_says_when_the_installed_hook_has_no_runs`, `doctor_checks_antigravity_hook_and_protocol_block` (`tests/binary.rs`).
+
+## AG7. El bloque del protocolo de Antigravity en `GEMINI.md`
+
+`clawg doctor` MUST emitir `antigravity.protocol_block` con las mismas severidades, `reason_code` y `evidence` de PB2 y PB3 (y `safe_next_step` `clawg setup antigravity --profile P` para `stale` y `not_installed`) sobre `~/.gemini/config/GEMINI.md` cuando el archivo tiene un bloque, un marcador suelto o es ilegible, o cuando el hook `SessionStart` de Antigravity está instalado y hay preferencia de idioma sin bloque. Sin bloque ni hook de Antigravity instalado MUST NOT emitir ningún hallazgo `antigravity.protocol_block`.
+
+**Tests:** `antigravity_protocol_block_findings`, `the_findings_are_the_same_in_both_languages_but_their_message` (`doctor/checks.rs`), `doctor_checks_antigravity_hook_and_protocol_block` (`tests/binary.rs`).
 
 ## RL8. Un store migrado no da hallazgos del almacén
 
