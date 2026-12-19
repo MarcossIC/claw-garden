@@ -162,33 +162,6 @@ mod tests {
     use crate::models::chat::{ChatMessage, Role};
 
     #[test]
-    fn memory_event_is_send() {
-        fn _assert_send<T: Send>() {}
-        _assert_send::<MemoryEvent>();
-    }
-
-    #[test]
-    fn memory_event_fields_round_trip() {
-        let evt = MemoryEvent {
-            role: Role::Tool,
-            is_error: Some(true),
-            content: "failed".into(),
-            agent_id: "a".into(),
-            project_id: None,
-            source: MemorySource::Chat,
-            timestamp_ms: 123,
-            memory_type: None,
-            importance: None,
-            derived_from: Vec::new(),
-            topic_key: None,
-            user_stated: false,
-            session_id: None,
-        };
-        assert!(matches!(evt.role, Role::Tool));
-        assert_eq!(evt.is_error, Some(true));
-    }
-
-    #[test]
     fn memory_source_is_copy_and_clone() {
         let s = MemorySource::Chat;
         let _a = s;

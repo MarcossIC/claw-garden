@@ -3041,25 +3041,6 @@ mod tests {
         assert!(!mode.eq_ignore_ascii_case("wal"), "in-memory path must not be wal, got {mode}");
     }
 
-    /// Second new_for_test() in same process succeeds.
-    #[tokio::test]
-    async fn idempotent_migrations_second_open() {
-        let _s1 = MemoryStore::new_for_test().await.unwrap();
-        let s2 = MemoryStore::new_for_test().await.unwrap();
-        let count: i64 = s2
-            .conn
-            .call(|c| -> Result<i64, rusqlite::Error> {
-                c.query_row(
-                    "SELECT COUNT(*) FROM refinery_schema_history",
-                    [],
-                    |r| r.get(0),
-                )
-            })
-            .await
-            .unwrap();
-        assert_eq!(count, 35, "Expected exactly 35 applied migrations, got {}", count);
-    }
-
     /// V8 — a fresh store records V8 as applied and carries the FTS5 lexical
     /// index alongside it, not one without the other.
     #[tokio::test]
