@@ -906,7 +906,17 @@ mod tests {
 
         let removal = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
-            std::fs::remove_file(journal).unwrap();
+            // The waiting reader opens the journal to look at it, and on Windows
+            // an open file cannot be deleted: the writer tries again, as
+            // SQLite's own delete does.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match std::fs::remove_file(&journal) {
+                    Ok(()) => break,
+                    Err(e) => assert!(Instant::now() < deadline, "the journal stayed held: {e}"),
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         });
         let db = MetricsDb::open_read_only_within(&path, Duration::from_secs(10)).expect("the journal went away within the wait");
         removal.join().unwrap();
