@@ -76,6 +76,11 @@ jobs:
             target: x86_64-unknown-linux-gnu
             asset: clawg-x86_64-unknown-linux-gnu
             binary: clawg
+          - os: macos-15
+            target: aarch64-apple-darwin
+            asset: clawg-aarch64-apple-darwin
+            binary: clawg
+            macos_minimum: "13.4"
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TERM_COLOR: always
@@ -99,6 +104,8 @@ jobs:
         shell: bash
         env:
           CLAWG_DIST_TARGET: ${{ matrix.target }}
+          # Read only when building for macOS: the oldest macOS the binary runs on.
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_minimum }}
         run: |
           for attempt in 1 2 3; do
             if cargo build --release --locked -p clawg-cli --target ${{ matrix.target }}; then
@@ -138,6 +145,22 @@ jobs:
           fi
           echo "highest glibc symbol version required:"
           objdump -T "$BINARY" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1
+      # A Mac has no package manager to bring a missing library: the binary may
+      # link only what every macOS ships.
+      - name: Check the linkage on macOS
+        if: runner.os == 'macOS'
+        env:
+          BINARY: target/${{ matrix.target }}/release/${{ matrix.binary }}
+        run: |
+          otool -L "$BINARY"
+          foreign=$(otool -L "$BINARY" | tail -n +2 | awk '{print $1}' | grep -vE '^(/usr/lib/|/System/Library/)' || true)
+          if [ -n "$foreign" ]; then
+            echo "the binary links libraries outside the system:" >&2
+            echo "$foreign" >&2
+            exit 1
+          fi
+          echo "minimum macOS the binary declares:"
+          otool -l "$BINARY" | grep -A 3 LC_BUILD_VERSION | grep minos || true
       - name: Collect the asset
         shell: bash
         env:
@@ -191,7 +214,7 @@ jobs:
         run: |
           cp scripts/install.ps1 dist/install.ps1
           cd dist
-          sha256sum clawg-x86_64-pc-windows-msvc.exe clawg-x86_64-unknown-linux-gnu install.ps1 > SHA256SUMS
+          sha256sum clawg-x86_64-pc-windows-msvc.exe clawg-x86_64-unknown-linux-gnu clawg-aarch64-apple-darwin install.ps1 > SHA256SUMS
           cat SHA256SUMS
       # The key and its password reach this step alone, as environment variables:
       # GitHub masks their values in the log, the shell trace stays off, and the
@@ -216,6 +239,7 @@ jobs:
           subject-path: |
             dist/clawg-x86_64-pc-windows-msvc.exe
             dist/clawg-x86_64-unknown-linux-gnu
+            dist/clawg-aarch64-apple-darwin
             dist/install.ps1
             dist/SHA256SUMS
             dist/SHA256SUMS.minisig
@@ -237,6 +261,7 @@ jobs:
             --generate-notes \
             dist/clawg-x86_64-pc-windows-msvc.exe \
             dist/clawg-x86_64-unknown-linux-gnu \
+            dist/clawg-aarch64-apple-darwin \
             dist/install.ps1 \
             dist/SHA256SUMS \
             dist/SHA256SUMS.minisig

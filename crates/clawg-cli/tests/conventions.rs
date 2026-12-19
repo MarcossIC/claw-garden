@@ -1294,10 +1294,10 @@ fn the_release_workflow_builds_only_the_cli_with_the_dist_mark() {
     assert!(build.key("needs").is_some_and(|n| n.contains("plan")));
     assert!(build.key("if").is_some_and(|c| c.contains("needs.plan.outputs.publish == 'true'")));
     assert!(!lines.iter().any(|l| l.contains("-latest")), "runners are pinned, not `-latest`");
-    for runner in ["os: windows-2022", "os: ubuntu-24.04"] {
+    for runner in ["os: windows-2022", "os: ubuntu-24.04", "os: macos-15"] {
         assert!(lines.iter().any(|l| l.trim().trim_start_matches("- ") == runner), "the matrix lacks `{runner}`");
     }
-    for target in ["target: x86_64-pc-windows-msvc", "target: x86_64-unknown-linux-gnu"] {
+    for target in ["target: x86_64-pc-windows-msvc", "target: x86_64-unknown-linux-gnu", "target: aarch64-apple-darwin"] {
         assert!(lines.iter().any(|l| l.trim() == target), "the matrix lacks `{target}`");
     }
 
@@ -1333,6 +1333,14 @@ fn the_release_workflow_builds_only_the_cli_with_the_dist_mark() {
     let linkage = linkage.join("\n");
     assert!(linkage.contains("libssl") && linkage.contains("libcrypto"));
     assert!(linkage.contains("runner.os == 'Linux'"));
+
+    // A Mac has no package manager to bring a missing library, so the binary
+    // may link only what every macOS ships.
+    let mac = steps.iter().find(|s| s.iter().any(|l| l.contains("otool -L"))).expect("a step runs otool -L");
+    let mac = mac.join("\n");
+    assert!(!mac.contains("ldd"), "the macOS step is its own: {mac}");
+    assert!(mac.contains("runner.os == 'macOS'"));
+    assert!(mac.contains("/usr/lib/") && mac.contains("/System/Library/"), "{mac}");
 }
 
 #[test]
@@ -1377,6 +1385,7 @@ fn the_release_workflow_publishes_last() {
     for asset in [
         "dist/clawg-x86_64-pc-windows-msvc.exe",
         "dist/clawg-x86_64-unknown-linux-gnu",
+        "dist/clawg-aarch64-apple-darwin",
         "dist/install.ps1",
         "dist/SHA256SUMS",
         "dist/SHA256SUMS.minisig",
