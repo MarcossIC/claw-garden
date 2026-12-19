@@ -1732,11 +1732,18 @@ mod tests {
         })
     }
 
-    /// The results file `<date>-<name>` a run that just ended wrote in
-    /// `out_dir`, if there is one.
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock after 1970").as_secs()
+    }
+
+    /// The results file `<date>-<name>` a run that ended by `now_secs` wrote
+    /// in `out_dir`, if there is one.
+    fn results_file_at(out_dir: &std::path::Path, name: &str, now_secs: u64) -> Option<std::path::PathBuf> {
+        run_dates(now_secs).into_iter().map(|date| out_dir.join(format!("{date}-{name}"))).find(|path| path.exists())
+    }
+
     fn find_results_file(out_dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock after 1970").as_secs();
-        run_dates(now).into_iter().map(|date| out_dir.join(format!("{date}-{name}"))).find(|path| path.exists())
+        results_file_at(out_dir, name, now_secs())
     }
 
     fn results_file(out_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -1747,7 +1754,7 @@ mod tests {
     fn results_file_accepts_the_date_on_either_side_of_the_run() {
         let out_dir = temp_path("results-dates");
         std::fs::create_dir_all(&out_dir).unwrap();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let now = now_secs();
         let [today, yesterday] = run_dates(now);
         let (y, m, d) = civil_from_days((now / 86_400) as i64 - 2);
         let older = format!("{y:04}-{m:02}-{d:02}");
@@ -1757,10 +1764,10 @@ mod tests {
         std::fs::write(out_dir.join(format!("{today}-fake-today.json")), "{}").unwrap();
         std::fs::write(out_dir.join("fake-undated.json"), "{}").unwrap();
 
-        assert_eq!(find_results_file(&out_dir, "fake-today.json"), Some(out_dir.join(format!("{today}-fake-today.json"))));
-        assert_eq!(find_results_file(&out_dir, "fake-yesterday.json"), Some(out_dir.join(format!("{yesterday}-fake-yesterday.json"))));
-        assert_eq!(find_results_file(&out_dir, "fake-older.json"), None);
-        assert_eq!(find_results_file(&out_dir, "fake-undated.json"), None);
+        assert_eq!(results_file_at(&out_dir, "fake-today.json", now), Some(out_dir.join(format!("{today}-fake-today.json"))));
+        assert_eq!(results_file_at(&out_dir, "fake-yesterday.json", now), Some(out_dir.join(format!("{yesterday}-fake-yesterday.json"))));
+        assert_eq!(results_file_at(&out_dir, "fake-older.json", now), None);
+        assert_eq!(results_file_at(&out_dir, "fake-undated.json", now), None);
         assert_eq!(run_dates(86_400 * 10_957), ["2000-01-01".to_string(), "1999-12-31".to_string()]);
     }
 

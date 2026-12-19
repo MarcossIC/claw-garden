@@ -834,18 +834,27 @@ pub(crate) mod fixtures {
         fn drop(&mut self) {
             // On Windows a store's connection thread can hold its files for a
             // moment after the store is dropped, and an open file cannot be deleted.
+            let mut last = None;
             for _ in 0..40 {
                 let removed = match std::fs::symlink_metadata(&self.0) {
                     Err(_) => return,
                     Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&self.0),
                     Ok(_) => std::fs::remove_file(&self.0),
                 };
-                if removed.is_ok() {
-                    return;
+                match removed {
+                    Ok(()) => return,
+                    Err(e) => last = Some(e),
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            eprintln!("warning: the test path {} is still held", self.0.display());
+            let Some(e) = last else { return };
+            let held = format!("the test path {} is still held: close what holds it before the test ends ({e})", self.0.display());
+            // A second panic while a failed test unwinds would abort the run.
+            if std::thread::panicking() {
+                eprintln!("warning: {held}");
+            } else {
+                panic!("{held}");
+            }
         }
     }
 

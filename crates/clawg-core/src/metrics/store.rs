@@ -913,6 +913,7 @@ mod tests {
             loop {
                 match std::fs::remove_file(&journal) {
                     Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => panic!("the reader removed the journal: {e}"),
                     Err(e) => assert!(Instant::now() < deadline, "the journal stayed held: {e}"),
                 }
                 std::thread::sleep(Duration::from_millis(5));

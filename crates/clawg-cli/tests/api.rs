@@ -427,8 +427,8 @@ impl Harness {
     ///
     /// Polling rather than sleeping a fixed interval: ingest does real work
     /// (chunk, embed, insert) whose duration is not something a test can
-    /// predict, and a fixed sleep is either flaky or slow. Bounded at ~2 s so a
-    /// genuinely stuck pipeline fails the test instead of hanging CI.
+    /// predict, and a fixed sleep is either flaky or slow. Bounded by
+    /// `ROWS_BUDGET` so a stuck pipeline fails the test instead of hanging CI.
     async fn wait_for_rows(&self, kind: &str, want: usize) -> Vec<Value> {
         let deadline = Instant::now() + ROWS_BUDGET;
         loop {

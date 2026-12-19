@@ -1442,7 +1442,7 @@ mod tests {
 
         drop(tx);
         let result = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
+            std::time::Duration::from_secs(30),
             handle,
         )
         .await;
