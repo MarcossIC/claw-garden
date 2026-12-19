@@ -125,7 +125,7 @@ Sirve a todos los objetivos del producto por igual (se marca el 1): la suite es 
   - Cómo se provoca el fallo: un trigger `BEFORE UPDATE ON memory WHEN NEW.access_count >= 500` con `RAISE(ABORT)`. El primer lote suma 500 accesos y falla. El segundo suma 1 y pasa. El conteo final MUST ser 1: daría 500 o más si el primer flush no hubiera fallado, y 0 si el worker hubiera salido.
   - Lo prueba `access.rs::tests::a_failed_flush_leaves_the_worker_flushing`, que reemplaza a `flush_db_error_does_not_panic_worker`.
   - Se ve fallar primero con un `break` sembrado a mano después del flush, que después se descarta.
-- **H5.** `events.rs::sender_dropped_does_not_panic` MUST afirmar que el envío falla, y `clock.rs::from_sql_accepts_a_negative_integer` MUST comparar con `TimestampMs::from_unix_millis(-1)`.
+- **H5.** `clock.rs::from_sql_accepts_a_negative_integer` MUST comparar con `TimestampMs::from_unix_millis(-1)`. La otra mitad, reforzar `events.rs::sender_dropped_does_not_panic`, la reemplazó su borrado (H9).
 - **H6.** El número de migraciones esperado en `db.rs:838`, `:3060` y `:3519` MUST salir de `backup::known_migrations().len()`. Lo comprueba `rg -n ', 35\b|== 35|35,' crates/clawg-core/src/memory/store/db.rs`, que después no da ningún conteo de migraciones.
 - **H7.** `backup.rs::a_snapshot_in_a_transaction_says_why_it_failed` MUST afirmar que el mensaje es `could not write the snapshot <ruta>: <causa>`, con la causa tomada de `Error::source`, y que la causa es un error de SQLite. El test de `metrics/store.rs:905` MUST comparar `ErrorCode::ReadOnly`. Ninguno de los dos contiene después un texto de SQLite.
 - **H8.** Ningún archivo de `crates/` nombra una etiqueta de plan (`WAL-1` a `WAL-4`, «plan D2», «D3 says») ni un número de tests en verde. Lo prueba un caso nuevo de `conventions.rs`, `no_source_names_a_plan_label_or_a_test_count`, que falla hoy en `db.rs` y `token_splitter.rs`. El caso no se mira a sí mismo, porque nombra esos patrones.
@@ -150,7 +150,7 @@ Sirve a todos los objetivos del producto por igual (se marca el 1): la suite es 
   - Nunca se arregla subiendo una espera.
   - La misma carga corre una vez sobre los seis tests de «still held», para confirmar que `33323fec` los cerró.
 - Nada cambia fuera de: los módulos `#[cfg(test)]` y los archivos `tests/` de los tres crates, los módulos de tests de los binarios de clawg-eval, y para H13 `crates/clawg-core/src/build_info.rs` y `crates/clawg-cli/src/main.rs:137`. Las dos líneas de `token_splitter.rs` de H8 están dentro de su `mod tests` (`token_splitter.rs:290-1231`).
-- Ningún test se afloja. Cada uno de los cambiados MUST seguir fallando ante el bug que dice atrapar. Las únicas excepciones son la aserción de H3c y los tres borrados de H9.
+- Ningún test se afloja. Cada uno de los cambiados MUST seguir fallando ante el bug que dice atrapar. Las únicas excepciones son la aserción de H3c y los cuatro borrados de H9.
 
 ## Decisión
 
@@ -220,7 +220,26 @@ Un paso, un commit, comprobado con los tests de los archivos que cambia.
 
 ## Verificación
 
-Hallazgos abiertos de la ronda 3 del plan:
+**Controles de cierre**, sobre `a02c287a`, el último commit con código, en Windows con `target-test`:
+
+- `cargo test --workspace --target-dir target-test`: código 0, en 173 s. La línea base antes del cambio tardaba 299 s, y el binario de revision-eval bajó de 66,8 s a unos 12 s.
+- `cargo clippy --workspace --all-targets --target-dir target-test -- -D warnings`: sin hallazgos. En la primera pasada marcó ocho referencias innecesarias, que arregló `008e733a`.
+- `cargo clippy -p clawg-cli --target-dir target-test -- -D warnings`: sin hallazgos.
+
+**Revisión del cambio.** `clawg review` no corrió, porque Cursor no tenía cuota (ver `Registro`). `change-reviewer` lo reemplazó en dos rondas:
+
+- Ronda 1: BLOCKED.
+  - Por H12, todavía en curso. Después pasó 30 de 30 y quedó anotado.
+  - Por H11 y el cuarto borrado. La persona aceptó los dos, y H9, H11 y H5 se enmendaron.
+  - Hubo cuatro avisos más, aplicados en `a02c287a`.
+- Ronda 2: WARNINGS. El único aviso era que H5 y la cerca no reflejaban el cuarto borrado, y se corrigió en este texto.
+
+**Pendiente**, que sólo se ve en el CI:
+
+- Que los flakes de Windows no vuelvan: `metrics.db` de sólo lectura no se reprodujo en local, y el de `a_stop_hook_blocks_once_and_exits_0` sigue abierto con H13.
+- Los tests `#[cfg(unix)]` de `binary.rs` no corren en Windows. Este cambio no los tocó.
+
+**Hallazgos abiertos de la revisión del plan, todos de H13, que la persona dejó para otro cambio:**
 
 - **CRITICAL (los dos revisores). H13 no prueba que `main.rs:137` aplique el override.** Los dos tests de `build_info.rs` sólo ven la lectura de la variable. Lo probaría un test de `binary.rs` con un hook bloqueado y un override chico, que termine antes de `HOOK_DEADLINE`.
 - **CRITICAL (`change-reviewer`). Es falso que ningún test de `binary.rs` trate del plazo del hook.** Cuatro tests `#[cfg(unix)]` corren `clawg hook` sin `hook_in` y dependen de que el plazo corte una lectura bloqueada: `binary.rs:3364`, `:3399`, `:3435` y `:3471`. La variable tiene que fijarse sólo en `hook_in`, nunca en el `Sandbox`.
