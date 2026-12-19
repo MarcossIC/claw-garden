@@ -191,6 +191,12 @@ Un paso, un commit, comprobado con los tests de los archivos que cambia.
   - Las 30 vueltas filtradas pasaron, así que `33323fec` los cerró.
   - Una de las 30 corridas de carga falló en otro test: `metrics::store::tests::a_reader_waits_for_a_journal_its_writer_is_removing` (`crates/clawg-core/src/metrics/store.rs:895-913`). El `remove_file` del hilo que hace de escritor (`:909`) dio «os error 32»: el lector, mientras espera, abre el journal para decidir si deshacerlo, y en Windows un archivo abierto no se borra. El test además espera con `sleep(150 ms)`.
   - La causa está en el test: un escritor real reintenta el borrado (SQLite lo hace en Windows). Por la regla de H12 se arregla en este cambio. El borrado se reintenta ante esa violación de acceso hasta un plazo, sin el `sleep`.
+- Paso 1: el caso de convención falló primero con 38 funciones de `hook.rs` y pasó después. Los 86 tests de `hook::` pasan en 1,4 s.
+- Paso 2: con la carga de la reproducción de H12 al lado, `api::a_folder_moved_without_origin_registers_into_its_project` falló una vez en `api.rs:3267` (la raíz del repositorio movido) y pasó aislado. Ese camino depende de `ROOT_COMMIT_WAIT`, la espera de 1 s a `git` (`identity.rs:277`) que el plan deja fuera de alcance. Queda como evidencia para ese cambio.
+- Paso 2: la reproducción de H12 se detuvo en la vuelta 6 de 30, con las 6 en verde: tenía tomados los binarios de test que los pasos siguientes recompilan. Se completa al final.
+- Paso 3: `results_file_accepts_the_date_on_either_side_of_the_run` se vio fallar con un `run_dates` sembrado que no acepta la fecha de ayer.
+- Paso 4: `a_failed_flush_leaves_the_worker_flushing` se vio fallar (0 en vez de 1) con un `break` sembrado después del flush del worker.
+- Paso 4, desviación: `events::tests::sender_dropped_does_not_panic` se borra en vez de afirmar `is_err()`. Lo que prueba es que `send` falla con el receptor soltado, y eso es el canal `mpsc` de tokio, no código de clawg: es el antipatrón «comportamiento por defecto del framework». Con este, los borrados son cuatro.
 
 ## Verificación
 

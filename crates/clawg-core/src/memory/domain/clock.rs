@@ -151,7 +151,7 @@ mod tests {
     #[test]
     fn from_sql_accepts_a_negative_integer() {
         let result = TimestampMs::column_result(rusqlite::types::ValueRef::Integer(-1));
-        assert!(result.is_ok());
+        assert_eq!(result.ok(), Some(TimestampMs::from_unix_millis(-1)));
     }
 
     #[tokio::test]

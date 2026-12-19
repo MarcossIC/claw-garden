@@ -318,27 +318,4 @@ mod tests {
         assert_eq!(evt.memory_type, None);
         assert_eq!(evt.importance, None);
     }
-
-    #[test]
-    fn sender_dropped_does_not_panic() {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<MemoryEvent>();
-        drop(rx);
-        let result = tx.send(MemoryEvent {
-            agent_id: "a".into(),
-            project_id: None,
-            role: Role::User,
-            content: "hello".into(),
-            is_error: None,
-            source: MemorySource::Chat,
-            timestamp_ms: 0,
-            memory_type: None,
-            importance: None,
-            derived_from: Vec::new(),
-            topic_key: None,
-            user_stated: false,
-            session_id: None,
-        });
-        // Result is Err when receiver is dropped — must not panic
-        let _ = result;
-    }
 }
