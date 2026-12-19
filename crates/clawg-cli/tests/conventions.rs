@@ -2310,3 +2310,61 @@ fn production_hook_deadlines_appear_only_in_the_tests_of_a_deadline() {
 
     assert!(outside.is_empty(), "pass TEST_DEADLINE in these tests of hook.rs: {outside:?}");
 }
+
+/// Whether `line` names a label of a plan (`WAL-1`, `plan D2`, `where D3
+/// says`) or a count of tests (`801 tests green`): text that only means
+/// something beside a document the repository does not keep.
+fn names_a_plan_label_or_a_test_count(line: &str) -> bool {
+    let label_at = |rest: &str| {
+        let mut chars = rest.chars();
+        chars.next().is_some_and(|c| c.is_ascii_uppercase()) && chars.next().is_some_and(|c| c.is_ascii_digit())
+    };
+    let words: Vec<&str> = line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).filter(|w| !w.is_empty()).collect();
+    words.windows(2).any(|pair| match pair {
+        ["plan", label] => label_at(label),
+        [label, "says"] => label.len() <= 3 && label_at(label),
+        [count, "tests"] => count.chars().all(|c| c.is_ascii_digit()) && line.contains(&format!("{count} tests green")),
+        _ => false,
+    }) || line.match_indices("WAL-").any(|(at, _)| line[at + 4..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+#[test]
+fn names_a_plan_label_or_a_test_count_reads_the_labels() {
+    for named in [
+        "    /// WAL-1 — production open() path reports journal_mode \"wal\".",
+        "    /// Fails when `windows` is not the plan D2 and D3 describe",
+        "assert_eq!(next, start, \"window {} does not start where D3 says\");",
+        "    /// deleting the gate left all 801 tests green",
+    ] {
+        assert!(names_a_plan_label_or_a_test_count(named), "{named}");
+    }
+    for fine in [
+        "    /// V31 only adds a journal and an index.",
+        "    /// The lexical (FTS5) channel.",
+        "    /// journal_mode becomes WAL once the store opens.",
+        "    /// the plan of the query names the index",
+        "    /// the tests stay green",
+    ] {
+        assert!(!names_a_plan_label_or_a_test_count(fine), "{fine}");
+    }
+}
+
+#[test]
+fn no_source_names_a_plan_label_or_a_test_count() {
+    let crates = repo_root().join("crates");
+    let mut files = Vec::new();
+    rust_files(&crates, &mut files);
+    files.retain(|file| !file.ends_with("tests/conventions.rs"));
+    assert!(!files.is_empty(), "no sources found under {}", crates.display());
+
+    let mut found = Vec::new();
+    for file in &files {
+        let source = fs::read_to_string(file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        for (n, line) in source.lines().enumerate() {
+            if names_a_plan_label_or_a_test_count(line) {
+                found.push(format!("{}:{}: {}", file.strip_prefix(&crates).unwrap_or(file).display(), n + 1, line.trim()));
+            }
+        }
+    }
+    assert!(found.is_empty(), "say what the label or the count stood for:\n{}", found.join("\n"));
+}

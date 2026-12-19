@@ -714,7 +714,7 @@ mod tests {
     /// original fixture probed at distance 0 and claimed that "would certainly
     /// flag if the KNN ran at all"; `NEAR_DUPLICATE_FLOOR` made that false —
     /// distance 0 is precisely what the floor drops. With that fixture,
-    /// deleting the candidate-side gate outright left all 801 tests green
+    /// deleting the candidate-side gate outright left the whole suite green
     /// (mutation-verified). An in-band distance restores the test's teeth.
     #[tokio::test]
     async fn ineligible_candidate_type_returns_empty_without_knn() {

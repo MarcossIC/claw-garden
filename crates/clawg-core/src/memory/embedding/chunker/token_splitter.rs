@@ -434,8 +434,8 @@ pub(crate) mod tests {
         vec![even_chars(n, MIN_OVERLAP_CHARS), even_chars(n, 1), mixed]
     }
 
-    /// Fails when `windows` is not the plan D2 and D3 describe for `starts`
-    /// and `chars`: bounded, covering, never nested, never shorter than the
+    /// Fails when `windows` is not how the splitter must cut `starts` and
+    /// `chars`: bounded, covering, never nested, never shorter than the
     /// overlap but at the end, cut at the last word start in reach, and each
     /// next window started at the word start nearest the overlap that still
     /// joins.
@@ -472,7 +472,7 @@ pub(crate) mod tests {
                 Some(c) if joins(c) => c,
                 Some(c) => (s + 1..c).rev().find(|&i| starts[i] && joins(i)).or(before).unwrap_or(target),
             };
-            assert_eq!(next_s, expected_start, "window {} does not start where D3 says: {}", k + 1, at());
+            assert_eq!(next_s, expected_start, "window {} does not start at the word start nearest the overlap that still joins: {}", k + 1, at());
             if overlap > 0 && (s + 1..e).any(|i| starts[i] && joins(i)) {
                 assert!(joins(next_s), "windows {k} and {} share under 16 characters: {}", k + 1, at());
             }
