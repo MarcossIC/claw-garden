@@ -3914,10 +3914,10 @@ mod tests {
     fn resolve_tokenizer_and_chunker_fills_the_cell_and_shares_the_identical_arc() {
         let dir = crate::test_dir::test_dir();
         let base_dir = dir.path();
-        write_minimal_tokenizer_fixture(&base_dir);
+        write_minimal_tokenizer_fixture(base_dir);
 
         let cell: Arc<OnceCell<Arc<tokenizers::Tokenizer>>> = Arc::new(OnceCell::new());
-        let chunker = resolve_tokenizer_and_chunker(&base_dir, &cell, crate::memory::embedding::model_download::load_tokenizer);
+        let chunker = resolve_tokenizer_and_chunker(base_dir, &cell, crate::memory::embedding::model_download::load_tokenizer);
 
         let cell_tok = cell.get().expect("cell must be filled when tokenizer.json is present");
         let cell_ptr: *const tokenizers::Tokenizer = Arc::as_ptr(cell_tok);
@@ -3942,11 +3942,11 @@ mod tests {
         let dir = crate::test_dir::test_dir();
         let base_dir = dir.path();
         let cell: Arc<OnceCell<Arc<tokenizers::Tokenizer>>> = Arc::new(OnceCell::new());
-        let chunker = resolve_tokenizer_and_chunker(&base_dir, &cell, |_: &std::path::Path| None);
+        let chunker = resolve_tokenizer_and_chunker(base_dir, &cell, |_: &std::path::Path| None);
         assert!(cell.get().is_none(), "nothing on disk yet");
 
-        write_minimal_tokenizer_fixture(&base_dir);
-        let tokenizer = crate::memory::embedding::model_download::load_tokenizer(&base_dir).expect("the fixture loads");
+        write_minimal_tokenizer_fixture(base_dir);
+        let tokenizer = crate::memory::embedding::model_download::load_tokenizer(base_dir).expect("the fixture loads");
         cell.set(tokenizer).ok();
 
         let chunks = chunker.chunk("hello world", 1);
@@ -3959,7 +3959,7 @@ mod tests {
         let dir = crate::test_dir::test_dir();
         let base_dir = dir.path();
         let cell: Arc<OnceCell<Arc<tokenizers::Tokenizer>>> = Arc::new(OnceCell::new());
-        let chunker = resolve_tokenizer_and_chunker(&base_dir, &cell, crate::memory::embedding::model_download::load_tokenizer);
+        let chunker = resolve_tokenizer_and_chunker(base_dir, &cell, crate::memory::embedding::model_download::load_tokenizer);
 
         assert!(cell.get().is_none(), "no tokenizer.json on disk must leave the cell empty");
         assert!(chunker.tokenizer_ptr().is_none(), "the chunker must be running the byte fallback");
@@ -3970,11 +3970,11 @@ mod tests {
     fn a_tokenizer_file_with_another_sha256_is_not_parsed() {
         let dir = crate::test_dir::test_dir();
         let base_dir = dir.path();
-        write_minimal_tokenizer_fixture(&base_dir);
+        write_minimal_tokenizer_fixture(base_dir);
 
         let parses = std::cell::Cell::new(0u32);
         let cell: Arc<OnceCell<Arc<tokenizers::Tokenizer>>> = Arc::new(OnceCell::new());
-        let chunker = resolve_tokenizer_and_chunker(&base_dir, &cell, |dir| {
+        let chunker = resolve_tokenizer_and_chunker(base_dir, &cell, |dir| {
             crate::memory::embedding::model_download::load_verified_tokenizer_with(dir, |bytes| {
                 parses.set(parses.get() + 1);
                 tokenizers::Tokenizer::from_bytes(bytes).ok()
