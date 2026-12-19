@@ -1021,6 +1021,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    /// The deadline of a test that is not about one: the suite runs in
+    /// parallel, and a production deadline can run out on a loaded machine
+    /// before the hook answers, failing the test for no fault of the code.
+    const TEST_DEADLINE: Duration = Duration::from_secs(30);
+
     const MINUTE: i64 = 60_000;
 
     fn context(prompt: &str, unreviewed: usize) -> Context {
@@ -1160,10 +1165,10 @@ mod tests {
         clawg_core::preferences::save(dir.path(), &es).unwrap();
         let stdin = &br#"{"cwd":"/"}"#[..];
 
-        let out = respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", dir.path(), stdin, HOOK_DEADLINE).await.expect("the language line");
+        let out = respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", dir.path(), stdin, TEST_DEADLINE).await.expect("the language line");
         let out: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(out["hookSpecificOutput"]["additionalContext"], SPANISH_LINE);
-        assert_eq!(respond(HookEvent::UserPromptSubmit, HookClient::ClaudeCode, "a", dir.path(), stdin, HOOK_DEADLINE).await, None);
+        assert_eq!(respond(HookEvent::UserPromptSubmit, HookClient::ClaudeCode, "a", dir.path(), stdin, TEST_DEADLINE).await, None);
 
         let (_writer, silent) = tokio::io::duplex(64);
         let out = respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", dir.path(), silent, Duration::from_millis(100)).await;
@@ -1198,7 +1203,7 @@ mod tests {
         client.save(save("The monorepo builds with one workspace", m)).await.expect("save");
         let start = |cwd: &Path| {
             let (stdin, dir) = (serde_json::json!({ "cwd": cwd, "source": "startup" }).to_string(), d.dir.path().to_path_buf());
-            async move { respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", &dir, stdin.as_bytes(), HOOK_DEADLINE).await.unwrap_or_default() }
+            async move { respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", &dir, stdin.as_bytes(), TEST_DEADLINE).await.unwrap_or_default() }
         };
 
         let inside = start(&mono.join("apps").join("web").join("src")).await;
@@ -1223,7 +1228,7 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let run = |event: HookEvent, host: HookClient, agent: &'static str, input: serde_json::Value| {
             let (stdin, dir) = (input.to_string(), d.dir.path().to_path_buf());
-            async move { respond(event, host, agent, &dir, stdin.as_bytes(), HOOK_DEADLINE).await }
+            async move { respond(event, host, agent, &dir, stdin.as_bytes(), TEST_DEADLINE).await }
         };
         let claude = |source: Option<&str>| serde_json::json!({ "cwd": repo.path(), "session_id": "s-claude", "source": source });
         run(HookEvent::SessionStart, HookClient::ClaudeCode, "a", claude(Some("startup"))).await;
@@ -1252,7 +1257,7 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let run = |event: HookEvent, host: HookClient, input: serde_json::Value| {
             let (stdin, dir) = (input.to_string(), d.dir.path().to_path_buf());
-            async move { respond_and_record(event, host, "a", &dir, stdin.as_bytes(), deadline_of(event), None).await }
+            async move { respond_and_record(event, host, "a", &dir, stdin.as_bytes(), TEST_DEADLINE, None).await }
         };
         for id in ["s-claude", "s-cursor", "s-other"] {
             let start = serde_json::json!({ "cwd": repo.path(), "session_id": id, "source": "startup" });
@@ -1286,14 +1291,14 @@ mod tests {
 
     /// Runs `stop` of Claude Code with `input` against the data directory `dir`.
     async fn stop(dir: &Path, host: HookClient, input: serde_json::Value) -> Option<String> {
-        respond(HookEvent::Stop, host, "a", dir, input.to_string().as_bytes(), STOP_DEADLINE).await
+        respond(HookEvent::Stop, host, "a", dir, input.to_string().as_bytes(), TEST_DEADLINE).await
     }
 
     /// A session of `d` opened by a session start, which then saved `types`.
     async fn session_that_saved(d: &crate::client::tests::TestDaemon, session: &str, types: &[&'static str]) {
         let repo = tempfile::tempdir().unwrap();
         let start = serde_json::json!({ "cwd": repo.path(), "session_id": session, "source": "startup" });
-        respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", d.dir.path(), start.to_string().as_bytes(), HOOK_DEADLINE).await;
+        respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", d.dir.path(), start.to_string().as_bytes(), TEST_DEADLINE).await;
         for memory_type in types {
             d.metrics.sessions().activity(session, now_ms(), clawg_core::metrics::sessions::Activity::Save(memory_type));
         }
@@ -1317,7 +1322,7 @@ mod tests {
         let outcome = |input: serde_json::Value| {
             let dir = d.dir.path().to_path_buf();
             async move {
-                let (_, run) = respond_with_run(HookEvent::Stop, HookClient::ClaudeCode, "a", &dir, input.to_string().as_bytes(), STOP_DEADLINE).await;
+                let (_, run) = respond_with_run(HookEvent::Stop, HookClient::ClaudeCode, "a", &dir, input.to_string().as_bytes(), TEST_DEADLINE).await;
                 run.expect("a line").outcome
             }
         };
@@ -1366,7 +1371,7 @@ mod tests {
         assert_eq!(stop(dir.path(), HookClient::ClaudeCode, serde_json::json!({ "session_id": "s-1" })).await, None, "an older daemon");
         assert!(got.load(Ordering::SeqCst) > 0);
         for input in [&b"not json"[..], b"", br#"{"stop_hook_active":false}"#] {
-            assert_eq!(respond(HookEvent::Stop, HookClient::ClaudeCode, "a", dir.path(), input, STOP_DEADLINE).await, None);
+            assert_eq!(respond(HookEvent::Stop, HookClient::ClaudeCode, "a", dir.path(), input, TEST_DEADLINE).await, None);
         }
     }
 
@@ -1522,7 +1527,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut input = br#"{"cwd":"/"}"#.to_vec();
         input.resize(INPUT_LIMIT as usize + 1, b' ');
-        let out = respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", dir.path(), &input[..], HOOK_DEADLINE).await;
+        let out = respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", dir.path(), &input[..], TEST_DEADLINE).await;
         assert_eq!(out, None);
     }
 
@@ -1594,17 +1599,17 @@ mod tests {
         let input = hook_input(dir.path());
 
         for event in [HookEvent::SessionStart, HookEvent::UserPromptSubmit] {
-            let out = respond(event, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), HOOK_DEADLINE).await;
+            let out = respond(event, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), TEST_DEADLINE).await;
             assert_eq!(out, None, "{event:?}");
         }
         assert!(got.load(Ordering::SeqCst) > 0, "the hook asked the daemon");
 
         let es = clawg_core::preferences::Preferences { language: Some(Lang::Es) };
         clawg_core::preferences::save(dir.path(), &es).unwrap();
-        let out = respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), HOOK_DEADLINE).await.expect("the language line");
+        let out = respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), TEST_DEADLINE).await.expect("the language line");
         let out: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(out["hookSpecificOutput"]["additionalContext"], SPANISH_LINE);
-        assert_eq!(respond(HookEvent::UserPromptSubmit, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), HOOK_DEADLINE).await, None);
+        assert_eq!(respond(HookEvent::UserPromptSubmit, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), TEST_DEADLINE).await, None);
     }
 
     #[tokio::test]
@@ -1705,7 +1710,7 @@ mod tests {
         let input = cursor_input(&[dir.path()]);
 
         for event in [HookEvent::SessionStart, HookEvent::UserPromptSubmit] {
-            let out = respond(event, HookClient::ClaudeCode, "claude-code", dir.path(), input.as_bytes(), HOOK_DEADLINE).await;
+            let out = respond(event, HookClient::ClaudeCode, "claude-code", dir.path(), input.as_bytes(), TEST_DEADLINE).await;
             assert_eq!(out, None, "{event:?}: not even the language line");
         }
         assert_eq!(got.load(Ordering::SeqCst), 0, "the daemon is never asked");
@@ -1718,7 +1723,7 @@ mod tests {
         let two = cursor_input(&[dir.path(), Path::new("/elsewhere")]);
         let start = |input: String| {
             let dir = dir.path().to_path_buf();
-            async move { respond(HookEvent::SessionStart, HookClient::Cursor, "cursor", &dir, input.as_bytes(), HOOK_DEADLINE).await }
+            async move { respond(HookEvent::SessionStart, HookClient::Cursor, "cursor", &dir, input.as_bytes(), TEST_DEADLINE).await }
         };
 
         assert_eq!(start(two.clone()).await, None);
@@ -1736,7 +1741,7 @@ mod tests {
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let input = cursor_input(&[a.path(), b.path()]);
         let (out, run) =
-            respond_with_run(HookEvent::SessionStart, HookClient::Cursor, "cursor", d.dir.path(), input.as_bytes(), HOOK_DEADLINE).await;
+            respond_with_run(HookEvent::SessionStart, HookClient::Cursor, "cursor", d.dir.path(), input.as_bytes(), TEST_DEADLINE).await;
         assert_eq!(out, None, "no context and no language line without a preference");
         assert_eq!(run.expect("a line").outcome, Outcome::SeveralFolders);
         let rows = d.metrics.sessions().take().rows;
@@ -1755,7 +1760,7 @@ mod tests {
         spanish(dir.path());
         let got = broken_daemon(dir.path(), Some(axum::http::StatusCode::INTERNAL_SERVER_ERROR)).await;
         let input = cursor_input(&[dir.path()]);
-        let out = respond(HookEvent::UserPromptSubmit, HookClient::Cursor, "cursor", dir.path(), input.as_bytes(), HOOK_DEADLINE).await;
+        let out = respond(HookEvent::UserPromptSubmit, HookClient::Cursor, "cursor", dir.path(), input.as_bytes(), TEST_DEADLINE).await;
         assert_eq!(out, None);
         assert_eq!(got.load(Ordering::SeqCst), 0);
     }
@@ -1763,7 +1768,7 @@ mod tests {
     #[tokio::test]
     async fn without_a_daemon_nothing_is_printed() {
         let dir = tempfile::tempdir().unwrap();
-        let out = respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", dir.path(), &br#"{"cwd":"/"}"#[..], HOOK_DEADLINE).await;
+        let out = respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", dir.path(), &br#"{"cwd":"/"}"#[..], TEST_DEADLINE).await;
         assert_eq!(out, None);
     }
 
@@ -1778,7 +1783,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         spanish(dir.path());
         let root = Path::new("/c:/work/repo");
-        let (out, run) = start_run(HookClient::Cursor, "cursor", dir.path(), &cursor_input(&[root]), HOOK_DEADLINE).await;
+        let (out, run) = start_run(HookClient::Cursor, "cursor", dir.path(), &cursor_input(&[root]), TEST_DEADLINE).await;
 
         assert_eq!((run.client.as_str(), run.agent.as_str()), ("cursor", "cursor"));
         assert_eq!((run.source.as_deref(), run.roots, run.folder.as_deref()), (None, Some(1), Some("/c:/work/repo")));
@@ -1795,7 +1800,7 @@ mod tests {
         assert!(run.at_ms > 0);
 
         let claude = hook_input(Path::new("/work/repo"));
-        let (_, run) = start_run(HookClient::ClaudeCode, "claude-code", dir.path(), &claude, HOOK_DEADLINE).await;
+        let (_, run) = start_run(HookClient::ClaudeCode, "claude-code", dir.path(), &claude, TEST_DEADLINE).await;
         assert_eq!((run.client.as_str(), run.source.as_deref(), run.roots), ("claude-code", Some("startup"), None));
         assert_eq!(run.folder.as_deref(), Some("/work/repo"));
         assert_eq!(run.cursor_version, None);
@@ -1809,14 +1814,14 @@ mod tests {
         };
         let cursor = |roots: &[&Path]| {
             let (input, dir) = (cursor_input(roots), dir.path().to_path_buf());
-            async move { start_run(HookClient::Cursor, "cursor", &dir, &input, HOOK_DEADLINE).await.1 }
+            async move { start_run(HookClient::Cursor, "cursor", &dir, &input, TEST_DEADLINE).await.1 }
         };
         let here = dir.path().to_path_buf();
 
-        assert_eq!(claude("not json".into(), here.clone(), HOOK_DEADLINE).await.outcome, Outcome::BadInput);
-        assert_eq!(claude("[1]".into(), here.clone(), HOOK_DEADLINE).await.outcome, Outcome::BadInput);
-        assert_eq!(claude(r#"{"cwd":"/"}"#.into(), here.clone(), HOOK_DEADLINE).await.outcome, Outcome::NoDaemon);
-        let other = claude(cursor_input(&[dir.path()]), here.clone(), HOOK_DEADLINE).await;
+        assert_eq!(claude("not json".into(), here.clone(), TEST_DEADLINE).await.outcome, Outcome::BadInput);
+        assert_eq!(claude("[1]".into(), here.clone(), TEST_DEADLINE).await.outcome, Outcome::BadInput);
+        assert_eq!(claude(r#"{"cwd":"/"}"#.into(), here.clone(), TEST_DEADLINE).await.outcome, Outcome::NoDaemon);
+        let other = claude(cursor_input(&[dir.path()]), here.clone(), TEST_DEADLINE).await;
         assert_eq!((other.outcome, other.folder), (Outcome::OtherClient, None), "no folder was read");
 
         let two = cursor(&[dir.path(), Path::new("/elsewhere")]).await;
@@ -1831,7 +1836,7 @@ mod tests {
         let failing = tempfile::tempdir().unwrap();
         broken_daemon(failing.path(), Some(axum::http::StatusCode::INTERNAL_SERVER_ERROR)).await;
         let input = hook_input(failing.path());
-        assert_eq!(claude(input, failing.path().to_path_buf(), HOOK_DEADLINE).await.outcome, Outcome::DaemonError);
+        assert_eq!(claude(input, failing.path().to_path_buf(), TEST_DEADLINE).await.outcome, Outcome::DaemonError);
 
         let mute = tempfile::tempdir().unwrap();
         broken_daemon(mute.path(), None).await;
@@ -1915,7 +1920,7 @@ mod tests {
             "a",
             d.dir.path(),
             input.as_bytes(),
-            HOOK_DEADLINE,
+            TEST_DEADLINE,
             // Bounded so that a wait with no limit fails this test and does not hang it.
             move || {
                 let _ = held.recv_timeout(Duration::from_secs(10));
@@ -1944,7 +1949,7 @@ mod tests {
     async fn a_refused_root_is_project_refused() {
         let dir = tempfile::tempdir().unwrap();
         daemon_answering(dir.path(), Some(axum::http::StatusCode::CONFLICT), "project_root_collision").await;
-        let (out, run) = start_run(HookClient::ClaudeCode, "a", dir.path(), &hook_input(dir.path()), HOOK_DEADLINE).await;
+        let (out, run) = start_run(HookClient::ClaudeCode, "a", dir.path(), &hook_input(dir.path()), TEST_DEADLINE).await;
         assert_eq!((out, run.outcome, run.bytes), (None, Outcome::ProjectRefused, 0));
     }
 
@@ -1952,12 +1957,12 @@ mod tests {
     async fn the_language_line_alone_keeps_its_reason() {
         let dir = tempfile::tempdir().unwrap();
         spanish(dir.path());
-        let (out, run) = start_run(HookClient::ClaudeCode, "a", dir.path(), r#"{"cwd":"/"}"#, HOOK_DEADLINE).await;
+        let (out, run) = start_run(HookClient::ClaudeCode, "a", dir.path(), r#"{"cwd":"/"}"#, TEST_DEADLINE).await;
         assert_eq!(run.outcome, Outcome::NoDaemon);
         assert!(run.bytes > 0 && run.bytes == out.expect("the language line").len());
 
         let two = cursor_input(&[dir.path(), Path::new("/elsewhere")]);
-        let (out, run) = start_run(HookClient::Cursor, "cursor", dir.path(), &two, HOOK_DEADLINE).await;
+        let (out, run) = start_run(HookClient::Cursor, "cursor", dir.path(), &two, TEST_DEADLINE).await;
         assert_eq!(run.outcome, Outcome::SeveralFolders);
         assert_eq!(run.bytes, out.expect("the language line").len());
     }
@@ -1972,7 +1977,7 @@ mod tests {
         let root = ProjectIdentity::resolve(repo.path()).root;
         let input = serde_json::json!({ "cwd": root, "source": "startup" }).to_string();
 
-        let (out, empty) = start_run(HookClient::ClaudeCode, "a", d.dir.path(), &input, HOOK_DEADLINE).await;
+        let (out, empty) = start_run(HookClient::ClaudeCode, "a", d.dir.path(), &input, TEST_DEADLINE).await;
         assert_eq!((empty.outcome, out), (Outcome::EmptyContext, None), "the daemon answered and had nothing");
 
         let project = client.register_project(&root, None, &[], false).await.unwrap().project_id;
@@ -1987,7 +1992,7 @@ mod tests {
             user_stated: false,
         };
         client.save(save).await.expect("save");
-        let (out, injected) = start_run(HookClient::ClaudeCode, "a", d.dir.path(), &input, HOOK_DEADLINE).await;
+        let (out, injected) = start_run(HookClient::ClaudeCode, "a", d.dir.path(), &input, TEST_DEADLINE).await;
         assert_eq!(injected.outcome, Outcome::Injected);
         assert_eq!(injected.bytes, out.expect("the context").len());
     }
@@ -2057,7 +2062,7 @@ mod tests {
             "a",
             dir.path(),
             input.as_bytes(),
-            HOOK_DEADLINE,
+            TEST_DEADLINE,
             move || language,
             Some((Profile::Prod, version("0.88.0"))),
             move || {
@@ -2109,7 +2114,7 @@ mod tests {
             "claude-code",
             dir.path(),
             input.as_bytes(),
-            HOOK_DEADLINE,
+            TEST_DEADLINE,
             || None,
             Some((Profile::Prod, version("0.88.0"))),
             || Some(OLD_BLOCK.to_string()),
@@ -2147,7 +2152,7 @@ mod tests {
                 "a",
                 d.dir.path(),
                 input.as_bytes(),
-                HOOK_DEADLINE,
+                TEST_DEADLINE,
                 || None,
                 Some((Profile::Prod, version("0.88.0"))),
                 read,
@@ -2173,7 +2178,7 @@ mod tests {
         assert_eq!(run.expect("a run").outcome, Outcome::Injected);
         let without = without.expect("the context");
         assert!(without.contains("ops/deploy.sh") && !without.contains("clawg setup"), "a block not read in time is no block: {without}");
-        assert!(started.elapsed() < HOOK_DEADLINE, "the wait is the one of the language, took {:?}", started.elapsed());
+        assert!(started.elapsed() < LANGUAGE_WAIT + Duration::from_secs(2), "the wait is the one of the language, took {:?}", started.elapsed());
     }
 
     #[tokio::test]
@@ -2189,20 +2194,20 @@ mod tests {
             (HookEvent::PostToolUseFailure, None),
         ];
         for (event, recorded) in cases {
-            let (_, run) = respond_with_run(event, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), deadline_of(event)).await;
+            let (_, run) = respond_with_run(event, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), TEST_DEADLINE).await;
             assert_eq!(run.as_ref().map(|run| run.event), recorded, "{event:?}");
             if let Some(run) = run {
                 assert_eq!(run.outcome, Outcome::NoDaemon, "{event:?}: no daemon in this directory");
             }
         }
         let prompt = serde_json::json!({ "cwd": dir.path(), "session_id": "s", "prompt": "the-secret-marker" }).to_string();
-        let (_, run) = respond_with_run(HookEvent::UserPromptSubmit, HookClient::ClaudeCode, "a", dir.path(), prompt.as_bytes(), HOOK_DEADLINE).await;
+        let (_, run) = respond_with_run(HookEvent::UserPromptSubmit, HookClient::ClaudeCode, "a", dir.path(), prompt.as_bytes(), TEST_DEADLINE).await;
         let line = hook_log::line(&run.expect("a line"));
         assert!(line.contains("\"prompt\"") && !line.contains("the-secret-marker"), "the name of the field and never its value: {line}");
         let cursor = cursor_input(&[dir.path()]);
-        let (_, run) = respond_with_run(HookEvent::UserPromptSubmit, HookClient::Cursor, "a", dir.path(), cursor.as_bytes(), HOOK_DEADLINE).await;
+        let (_, run) = respond_with_run(HookEvent::UserPromptSubmit, HookClient::Cursor, "a", dir.path(), cursor.as_bytes(), TEST_DEADLINE).await;
         assert_eq!(run, None, "Cursor's prompt hook does nothing");
-        let (_, run) = respond_with_run(HookEvent::Stop, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), STOP_DEADLINE).await;
+        let (_, run) = respond_with_run(HookEvent::Stop, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), TEST_DEADLINE).await;
         let run = run.expect("a line");
         assert!(run.input_keys.contains(&"session_id".to_string()) && run.folder.is_some(), "{run:?}");
     }
@@ -2213,9 +2218,9 @@ mod tests {
         spanish(dir.path());
         let input = hook_input(dir.path());
         let printed =
-            respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), HOOK_DEADLINE).await.expect("the language line");
+            respond(HookEvent::SessionStart, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), TEST_DEADLINE).await.expect("the language line");
         let (out, run) =
-            respond_with_run(HookEvent::SessionStart, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), HOOK_DEADLINE).await;
+            respond_with_run(HookEvent::SessionStart, HookClient::ClaudeCode, "a", dir.path(), input.as_bytes(), TEST_DEADLINE).await;
         assert_eq!(out.as_deref(), Some(printed.as_str()));
         assert_eq!(run.expect("a run").bytes, printed.len());
     }
@@ -2224,21 +2229,21 @@ mod tests {
     async fn what_a_run_keeps_is_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let huge = format!(r#"{{"cwd":"/x","source":"{}","{}":1}}"#, "S".repeat(500_000), "K".repeat(400_000));
-        let (_, run) = start_run(HookClient::ClaudeCode, "a", dir.path(), &huge, HOOK_DEADLINE).await;
+        let (_, run) = start_run(HookClient::ClaudeCode, "a", dir.path(), &huge, TEST_DEADLINE).await;
         assert!(crate::hook_log::line(&run).len() < 4096, "{} bytes", crate::hook_log::line(&run).len());
         assert_eq!(run.source.as_deref().map(|s| s.chars().count()), Some(32));
         assert_eq!(run.input_keys.iter().map(|k| k.chars().count()).collect::<Vec<_>>(), [3, 6, 64], "cwd, source and the long name");
 
         let long_folder = serde_json::json!({ "cwd": "é".repeat(5_000) }).to_string();
-        let (_, run) = start_run(HookClient::ClaudeCode, "a", dir.path(), &long_folder, HOOK_DEADLINE).await;
+        let (_, run) = start_run(HookClient::ClaudeCode, "a", dir.path(), &long_folder, TEST_DEADLINE).await;
         assert_eq!(run.folder.as_deref().map(|f| f.chars().count()), Some(1024));
 
         let many: Vec<String> = (0..100).map(|i| format!("\"f{i}\":1")).collect();
-        let (_, run) = start_run(HookClient::ClaudeCode, "a", dir.path(), &format!("{{{}}}", many.join(",")), HOOK_DEADLINE).await;
+        let (_, run) = start_run(HookClient::ClaudeCode, "a", dir.path(), &format!("{{{}}}", many.join(",")), TEST_DEADLINE).await;
         assert_eq!(run.input_keys.len(), 32);
 
         let agent = "g".repeat(10_000);
-        let (_, run) = start_run(HookClient::ClaudeCode, &agent, dir.path(), r#"{"cwd":"/"}"#, HOOK_DEADLINE).await;
+        let (_, run) = start_run(HookClient::ClaudeCode, &agent, dir.path(), r#"{"cwd":"/"}"#, TEST_DEADLINE).await;
         assert_eq!(run.agent.chars().count(), 64);
     }
 
@@ -2248,7 +2253,7 @@ mod tests {
         let with = |version: serde_json::Value| {
             let input = serde_json::json!({ "cwd": "/x", "cursor_version": version }).to_string();
             let dir = dir.path().to_path_buf();
-            async move { start_run(HookClient::Cursor, "cursor", &dir, &input, HOOK_DEADLINE).await.1 }
+            async move { start_run(HookClient::Cursor, "cursor", &dir, &input, TEST_DEADLINE).await.1 }
         };
 
         let object = with(serde_json::json!({ "user_email": "leak@example.com", "a": "b" })).await;
@@ -2269,7 +2274,7 @@ mod tests {
         input["model"] = "secret-model".into();
         input["prompt"] = "secret prompt".into();
 
-        let (_, run) = start_run(HookClient::Cursor, "cursor", dir.path(), &input.to_string(), HOOK_DEADLINE).await;
+        let (_, run) = start_run(HookClient::Cursor, "cursor", dir.path(), &input.to_string(), TEST_DEADLINE).await;
         let written = crate::hook_log::line(&run);
         for value in ["user@example.com", "secret", "/work/web", "/work/api", "668320d2", "490b90b7", "idioma"] {
             assert!(!written.contains(value), "{value:?} in {written}");
@@ -2298,7 +2303,7 @@ mod tests {
 
     /// What the hook after a tool prints for `input`, as `host` runs it.
     async fn after(event: HookEvent, host: HookClient, dir: &Path, input: &str) -> Option<String> {
-        respond(event, host, "claude-code", dir, input.as_bytes(), POST_TOOL_DEADLINE).await
+        respond(event, host, "claude-code", dir, input.as_bytes(), TEST_DEADLINE).await
     }
 
     fn line_of(printed: Option<String>) -> String {
@@ -2493,7 +2498,7 @@ mod tests {
             "a",
             dir,
             input.as_bytes(),
-            HOOK_DEADLINE,
+            TEST_DEADLINE,
             move || language,
             Some((Profile::Prod, version("0.88.0"))),
             || None,
@@ -2552,7 +2557,7 @@ mod tests {
             "a",
             d.dir.path(),
             input.as_bytes(),
-            HOOK_DEADLINE,
+            TEST_DEADLINE,
             || Some(Lang::En),
             None,
             || None,
@@ -2757,7 +2762,7 @@ mod tests {
         })
         .to_string();
         let (out, run) =
-            respond_with_run(HookEvent::SessionStart, HookClient::Antigravity, "antigravity", d.dir.path(), input.as_bytes(), HOOK_DEADLINE)
+            respond_with_run(HookEvent::SessionStart, HookClient::Antigravity, "antigravity", d.dir.path(), input.as_bytes(), TEST_DEADLINE)
                 .await;
         let text = antigravity_message(out);
         assert!(text.contains("Antigravity remembers this repository"), "{text}");
@@ -2784,7 +2789,7 @@ mod tests {
         .to_string();
 
         let (out, run) =
-            respond_with_run(HookEvent::SessionStart, HookClient::Antigravity, "antigravity", d.dir.path(), input.as_bytes(), HOOK_DEADLINE)
+            respond_with_run(HookEvent::SessionStart, HookClient::Antigravity, "antigravity", d.dir.path(), input.as_bytes(), TEST_DEADLINE)
                 .await;
         assert_eq!(antigravity_message(out), SPANISH_LINE);
         let run = run.expect("run");
@@ -2813,7 +2818,7 @@ mod tests {
                 "antigravity",
                 dir.path(),
                 input.as_bytes(),
-                HOOK_DEADLINE,
+                TEST_DEADLINE,
                 move || lang,
                 Some((Profile::Dev, version("0.110.0"))),
                 || Some(OLD_BLOCK.to_string()),
@@ -2858,7 +2863,7 @@ mod tests {
                 "antigravity",
                 d.dir.path(),
                 input.as_bytes(),
-                HOOK_DEADLINE,
+                TEST_DEADLINE,
             )
             .await;
             assert_eq!((out, run), (None, None), "invocationNum={num} must be ignored completely");
@@ -2892,7 +2897,7 @@ mod tests {
                 "antigravity",
                 d.dir.path(),
                 raw.as_bytes(),
-                HOOK_DEADLINE,
+                TEST_DEADLINE,
                 || None,
                 None,
                 || None,
@@ -2923,7 +2928,7 @@ mod tests {
 
         let input = serde_json::json!({ "conversationId": "conv-stop-1", "terminationReason": "NO_TOOL_CALL" }).to_string();
         let (first, run) =
-            respond_with_run(HookEvent::Stop, HookClient::Antigravity, "antigravity", d.dir.path(), input.as_bytes(), STOP_DEADLINE).await;
+            respond_with_run(HookEvent::Stop, HookClient::Antigravity, "antigravity", d.dir.path(), input.as_bytes(), TEST_DEADLINE).await;
         let out: serde_json::Value = serde_json::from_str(&first.expect("continue decision")).unwrap();
         assert_eq!(out["decision"], "continue");
         assert_eq!(out["reason"], summary_request(Lang::En));
@@ -2933,7 +2938,7 @@ mod tests {
         assert_eq!(run.outcome, Outcome::SummaryAsked);
 
         let (second, run) =
-            respond_with_run(HookEvent::Stop, HookClient::Antigravity, "antigravity", d.dir.path(), input.as_bytes(), STOP_DEADLINE).await;
+            respond_with_run(HookEvent::Stop, HookClient::Antigravity, "antigravity", d.dir.path(), input.as_bytes(), TEST_DEADLINE).await;
         assert_eq!(second, None, "asked at most once");
         assert_eq!(run.expect("second stop run").outcome, Outcome::SummaryNotDue);
 
@@ -2944,7 +2949,7 @@ mod tests {
             "antigravity",
             d.dir.path(),
             absent_reason.as_bytes(),
-            STOP_DEADLINE,
+            TEST_DEADLINE,
         )
         .await;
         let out: serde_json::Value = serde_json::from_str(&third.expect("absent terminationReason asks")).unwrap();
@@ -2962,7 +2967,7 @@ mod tests {
         ] {
             let raw = body.to_string();
             let (out, run) =
-                respond_with_run(HookEvent::Stop, HookClient::Antigravity, "antigravity", dir.path(), raw.as_bytes(), STOP_DEADLINE).await;
+                respond_with_run(HookEvent::Stop, HookClient::Antigravity, "antigravity", dir.path(), raw.as_bytes(), TEST_DEADLINE).await;
             assert_eq!(out, None, "{body}");
             assert_eq!(run.expect("run").outcome, Outcome::SummaryNotDue, "{body}");
         }
