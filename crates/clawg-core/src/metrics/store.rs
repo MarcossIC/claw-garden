@@ -902,7 +902,7 @@ mod tests {
         let journal = leave_a_journal(&path);
 
         let stays = MetricsDb::open_read_only_within(&path, Duration::from_millis(50)).err().expect("a reader cannot roll a journal back");
-        assert_eq!(stays.to_string(), "attempt to write a readonly database");
+        assert!(matches!(&stays, MetricsError::Sqlite(e) if e.sqlite_error_code() == Some(ErrorCode::ReadOnly)), "{stays}");
 
         let removal = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));

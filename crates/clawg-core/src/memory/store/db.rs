@@ -835,7 +835,7 @@ mod tests {
 
         let after = conn.call(snapshot).await.unwrap();
         assert_eq!(before, after);
-        assert_eq!(after.0, 35);
+        assert_eq!(after.0, backup::known_migrations().len() as i64);
     }
 
     /// Rows written before `project` existed keep their project ids when the
@@ -3497,7 +3497,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(migration_count, 35);
+        assert_eq!(migration_count, backup::known_migrations().len() as i64);
     }
 
     // -----------------------------------------------------------------------

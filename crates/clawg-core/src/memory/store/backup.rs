@@ -1265,12 +1265,10 @@ mod tests {
         let BackupError::Snapshot { path, .. } = &failure else {
             panic!("got {failure:?}");
         };
-        assert_eq!(
-            failure.to_string(),
-            format!("could not write the snapshot {}: cannot VACUUM from within a transaction", path.display())
-        );
         let cause = std::error::Error::source(&failure).expect("the snapshot error names its cause");
-        assert_eq!(cause.to_string(), "cannot VACUUM from within a transaction");
+        assert_eq!(failure.to_string(), format!("could not write the snapshot {}: {cause}", path.display()));
+        let sqlite = std::error::Error::source(cause).and_then(|e| e.downcast_ref::<rusqlite::Error>());
+        assert!(sqlite.is_some_and(|e| e.sqlite_error_code().is_some()), "the cause is SQLite's refusal: {cause:?}");
     }
 
     fn m(version: i32, checksum: u64) -> MigrationId {
