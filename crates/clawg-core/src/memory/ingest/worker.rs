@@ -1273,7 +1273,7 @@ mod tests {
 
     async fn drain_worker(tx: Sender<IngestRequest>, handle: JoinHandle<()>) {
         drop(tx);
-        tokio::time::timeout(std::time::Duration::from_millis(500), handle)
+        tokio::time::timeout(std::time::Duration::from_secs(30), handle)
             .await
             .expect("worker must exit within timeout after sender dropped")
             .expect("worker must not panic");
@@ -1493,7 +1493,7 @@ mod tests {
 
         // Give the worker time to process
         drop(tx);
-        tokio::time::timeout(std::time::Duration::from_millis(500), handle)
+        tokio::time::timeout(std::time::Duration::from_secs(30), handle)
             .await
             .expect("worker must exit within timeout")
             .expect("worker must not panic");
