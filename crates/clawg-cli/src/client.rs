@@ -1038,7 +1038,14 @@ pub fn endpoint(state: &DaemonState, base_dir: &Path, tcp_only: bool) -> Option<
 /// The daemon is on loopback and the bearer token travels with every call: a
 /// configured or system proxy must never see them.
 fn loopback_http() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().build().expect("build the daemon HTTP client")
+    daemon_http().build().expect("build the daemon HTTP client")
+}
+
+/// What every client of the daemon starts from. The daemon speaks plain HTTP,
+/// so no root certificate is loaded: on macOS reading them from the keychain
+/// takes long enough to spend a hook's whole deadline before it connects.
+fn daemon_http() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().no_proxy().tls_built_in_root_certs(false)
 }
 
 /// Whether a `404` is the route being absent, as against the daemon answering
@@ -1053,7 +1060,7 @@ pub fn route_missing(status: reqwest::StatusCode, body: &[u8]) -> bool {
 /// and no DNS take part.
 #[cfg(unix)]
 fn socket_transport(path: &Path) -> Option<Transport> {
-    reqwest::Client::builder().no_proxy().unix_socket(path).build().ok().map(Transport::Http)
+    daemon_http().unix_socket(path).build().ok().map(Transport::Http)
 }
 
 #[cfg(windows)]
