@@ -680,7 +680,7 @@ mod tests {
     /// `dedup.rs::backfilled_row_becomes_lookup_visible` covers the same
     /// property by executing its own transcription of the UPDATE, so it says
     /// nothing about the migration file: deleting the backfill statement from
-    /// `V6__content_hash.sql` outright left all 801 tests green
+    /// `V6__content_hash.sql` outright left the whole suite green
     /// (mutation-verified). A shipped build with no backfill leaves every row
     /// written before the upgrade at `content_hash IS NULL` — permanently
     /// invisible to the dedup gate, which is the entire point of doing the
@@ -835,7 +835,7 @@ mod tests {
 
         let after = conn.call(snapshot).await.unwrap();
         assert_eq!(before, after);
-        assert_eq!(after.0, 35);
+        assert_eq!(after.0, backup::known_migrations().len() as i64);
     }
 
     /// Rows written before `project` existed keep their project ids when the
@@ -2986,7 +2986,7 @@ mod tests {
         assert_eq!(rows_in(dir.path()), before);
     }
 
-    /// WAL-1 — production open() path reports journal_mode "wal" on read-back.
+    /// The production open() path reports journal_mode "wal" on read-back.
     #[tokio::test]
     async fn open_sets_journal_mode_wal() {
         let dir = crate::test_dir::test_dir();
@@ -3000,7 +3000,7 @@ mod tests {
         assert!(mode.eq_ignore_ascii_case("wal"), "expected journal_mode wal, got {mode}");
     }
 
-    /// WAL-2 — production open() path sets synchronous=NORMAL (value 1).
+    /// The production open() path sets synchronous=NORMAL (value 1).
     #[tokio::test]
     async fn open_sets_synchronous_normal() {
         let dir = crate::test_dir::test_dir();
@@ -3014,7 +3014,7 @@ mod tests {
         assert_eq!(synchronous, 1, "expected synchronous=NORMAL (1), got {synchronous}");
     }
 
-    /// WAL-4 — production open() caps the WAL a checkpoint leaves on disk.
+    /// The production open() caps the WAL a checkpoint leaves on disk.
     #[tokio::test]
     async fn open_limits_the_wal_left_after_a_checkpoint() {
         let dir = crate::test_dir::test_dir();
@@ -3028,7 +3028,7 @@ mod tests {
         assert_eq!(limit, 64 * 1024 * 1024, "expected a 64 MiB WAL limit, got {limit}");
     }
 
-    /// WAL-3 — new_for_test()'s in-memory connection is deliberately left
+    /// new_for_test()'s in-memory connection is deliberately left
     /// alone: no WAL pragma is issued, so journal_mode never becomes "wal".
     #[tokio::test]
     async fn new_for_test_journal_mode_is_not_wal() {
@@ -3039,25 +3039,6 @@ mod tests {
             .await
             .unwrap();
         assert!(!mode.eq_ignore_ascii_case("wal"), "in-memory path must not be wal, got {mode}");
-    }
-
-    /// Second new_for_test() in same process succeeds.
-    #[tokio::test]
-    async fn idempotent_migrations_second_open() {
-        let _s1 = MemoryStore::new_for_test().await.unwrap();
-        let s2 = MemoryStore::new_for_test().await.unwrap();
-        let count: i64 = s2
-            .conn
-            .call(|c| -> Result<i64, rusqlite::Error> {
-                c.query_row(
-                    "SELECT COUNT(*) FROM refinery_schema_history",
-                    [],
-                    |r| r.get(0),
-                )
-            })
-            .await
-            .unwrap();
-        assert_eq!(count, 35, "Expected exactly 35 applied migrations, got {}", count);
     }
 
     /// V8 — a fresh store records V8 as applied and carries the FTS5 lexical
@@ -3516,7 +3497,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(migration_count, 35);
+        assert_eq!(migration_count, backup::known_migrations().len() as i64);
     }
 
     // -----------------------------------------------------------------------

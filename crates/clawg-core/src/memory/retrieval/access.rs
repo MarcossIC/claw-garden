@@ -558,35 +558,38 @@ mod tests {
     }
 
     // ── DB error recovery ──────────────────────────────────────────
-    //
-    // Drop `memory` table so the next flush fails.  Worker MUST log `log::warn!`
-    // and continue — no panic, channel stays open.
 
+    /// A flush that fails is logged and dropped, and the worker goes on: the
+    /// hits recorded after it still reach the row. The trigger refuses only
+    /// the batch that would take the row to 500 accesses, so a count of 1
+    /// tells the first flush failed and the second ran; 500 or more would
+    /// mean the first never failed, and 0 that the worker was gone.
     #[tokio::test]
-    async fn flush_db_error_does_not_panic_worker() {
+    async fn a_failed_flush_leaves_the_worker_flushing() {
         let store = crate::memory::store::db::MemoryStore::new_for_test().await.unwrap();
-        let tracker = AccessTracker::new(store.conn.clone());
-
-        // Corrupt the DB: drop `memory` so the flush SQL fails.
+        let row_id = seed_memory_row(&store.conn, "chat_message", 3, 0, 5.0).await;
         store
             .conn
-            .call(|c| -> rusqlite::Result<usize> { c.execute("DROP TABLE memory", []) })
+            .call(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER refuse_a_large_batch BEFORE UPDATE OF access_count ON memory \
+                     WHEN NEW.access_count >= 500 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                )
+            })
             .await
             .unwrap();
+        let tracker = AccessTracker::new(store.conn.clone());
 
-        // Trigger a size flush (500 records) — flush will fail but MUST NOT panic.
-        for i in 0i64..500 {
-            tracker.record(vec![i]);
-        }
+        tracker.record(vec![row_id; 500]);
+        tracker.record(vec![row_id]);
+        tracker.shutdown().await;
 
-        // Give the worker enough iterations to process and fail gracefully.
-        for _ in 0..1_200 {
-            tokio::task::yield_now().await;
-        }
-
-        // Verify the channel is still open — worker did not exit from the panic.
-        tracker.record(vec![9999]);
-        // Reaching here without panic means the worker survived the failed flush.
+        let count: i64 = store
+            .conn
+            .call(move |c| c.query_row("SELECT access_count FROM memory WHERE id = ?", [row_id], |r| r.get(0)))
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     // ── tier promotion in the SAME CTE UPDATE ─────────────────────

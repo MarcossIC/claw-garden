@@ -636,7 +636,7 @@ mod tests {
 
     #[test]
     fn a_result_of_the_real_model_goes_to_a_file_that_is_not_there_yet() {
-        let dir = std::env::temp_dir().join(format!("revision-eval-main-{}", uuid::Uuid::new_v4()));
+        let dir = store::fixtures::Owned::new(std::env::temp_dir().join(format!("revision-eval-main-{}", uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&dir).unwrap();
 
         assert_eq!(result_path(&dir, "warned", "2026-10-22", None, true).unwrap(), None, "the double only prints");
@@ -649,7 +649,6 @@ mod tests {
         let tagged = result_path(&dir, "warned", "2026-10-22", Some("again"), false).unwrap().expect("a path");
         assert_eq!(tagged, dir.join("2026-10-22-real-revision-eval-warned-again.json"));
         assert!(result_path(&dir, "warned", "2026-10-22", None, true).unwrap().is_none(), "a taken name does not matter to the double");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -667,12 +666,11 @@ mod tests {
 
     #[test]
     fn a_result_is_never_written_over_an_existing_file() {
-        let dir = std::env::temp_dir().join(format!("revision-eval-main-{}", uuid::Uuid::new_v4()));
+        let dir = store::fixtures::Owned::new(std::env::temp_dir().join(format!("revision-eval-main-{}", uuid::Uuid::new_v4())));
         let path = dir.join("results").join("out.json");
         write_new(&path, "first").unwrap();
         let again = write_new(&path, "second").unwrap_err();
         let kept = std::fs::read_to_string(&path).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(again.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(kept.trim(), "first");
     }
@@ -681,10 +679,18 @@ mod tests {
     async fn a_result_header_names_the_model_contract_and_the_set_hash() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let set = set::parse_set(&std::fs::read_to_string(root.join("data/revision-chains.json")).unwrap()).unwrap();
-        let distractors = run::read_distractors(&root.join("../../openspec/specs")).unwrap();
+        // The header names how many distractors ran, not what they said: a
+        // few stand in for the specs a real run reads.
+        let distractors: Vec<String> = [
+            "The daemon MUST answer on loopback only.",
+            "A save MUST be confirmed before the bridge reports it.",
+            "An export MUST keep every row it was asked for.",
+        ]
+        .map(String::from)
+        .to_vec();
         let embedder = EvalEmbedder::fake();
         let counter = EvalTokenCounter::fake();
-        let scratch = run::scratch_dir();
+        let scratch = store::fixtures::scratch();
         let input = run::ChainsInput {
             set: &set,
             distractors: &distractors,
@@ -717,7 +723,7 @@ mod tests {
         let (dir, export) = work_with(&rows);
         let embedder = EvalEmbedder::fake();
         let counter = EvalTokenCounter::fake();
-        let no_tokenizer = run::scratch_dir();
+        let no_tokenizer = store::fixtures::scratch();
         let input = run::ReplayInput { embedder: &embedder, tokenizer_dir: &no_tokenizer, counter: &counter, seed: 5, fake: true };
         run::store_replay(&export, &input).await.expect("the replay must succeed");
         let labels_path = dir.join("labels.jsonl");
@@ -764,7 +770,7 @@ mod tests {
         let (dir, export) = work_with_lines(&warned_lines());
         let embedder = EvalEmbedder::fake();
         let counter = EvalTokenCounter::fake();
-        let no_tokenizer = run::scratch_dir();
+        let no_tokenizer = store::fixtures::scratch();
         let input = run::ReplayInput { embedder: &embedder, tokenizer_dir: &no_tokenizer, counter: &counter, seed: 5, fake: true };
         run::warned_replay(&export, at(10), &input).await.expect("the replay must succeed");
         let labels_path = dir.join("labels.jsonl");

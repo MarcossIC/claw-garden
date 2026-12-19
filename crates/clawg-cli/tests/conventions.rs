@@ -2257,3 +2257,136 @@ fn each_crate_builds_one_integration_binary() {
         assert!(outside.is_empty(), "{name}: declare each as a `mod` of tests/integration.rs: {outside:?}");
     }
 }
+
+/// The functions of the `mod tests` of `source` whose body names one of
+/// `names`, each by its name, in order.
+fn test_fns_naming<'a>(source: &'a str, names: &[&str]) -> Vec<&'a str> {
+    let mut lines = source.lines().skip_while(|line| line.trim() != "mod tests {");
+    lines.next();
+    let mut found = Vec::new();
+    let mut current: Option<&str> = None;
+    for line in lines {
+        let opens = line.strip_prefix("    ").and_then(|l| l.strip_prefix("async fn ").or_else(|| l.strip_prefix("fn ")));
+        if let Some(rest) = opens {
+            current = rest.split_once(['(', '<']).map(|(name, _)| name);
+        }
+        if let Some(name) = current {
+            if names.iter().any(|n| line.contains(n)) && found.last() != Some(&name) {
+                found.push(name);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn test_fns_naming_finds_the_tests_whose_body_names_a_constant() {
+    let source = "\
+const DEADLINE: u32 = 3;
+
+fn production() -> u32 {
+    DEADLINE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn uses_it() {
+        let a = DEADLINE;
+        let b = DEADLINE;
+    }
+
+    #[test]
+    fn does_not() {
+        let a = 30;
+    }
+
+    fn helper<T>() -> u32 {
+        DEADLINE
+    }
+}
+";
+    assert_eq!(test_fns_naming(source, &["DEADLINE"]), ["uses_it", "helper"]);
+    assert_eq!(test_fns_naming(source, &["OTHER"]), Vec::<&str>::new());
+}
+
+#[test]
+fn production_hook_deadlines_appear_only_in_the_tests_of_a_deadline() {
+    // With the suite running in parallel a production deadline of a few hundred
+    // milliseconds can run out, and the hook then prints nothing: a test that
+    // is not about the deadline fails on its content for no fault of the code.
+    const OF_A_DEADLINE: [&str; 6] = [
+        "a_stop_against_a_silent_daemon_returns_by_its_deadline",
+        "a_session_end_without_a_daemon_or_an_id_does_nothing",
+        "a_session_start_out_of_time_still_leaves_its_line_by_the_deadline",
+        "a_prompt_out_of_time_still_leaves_its_line_by_the_deadline",
+        "cursor_and_other_tools_get_nothing_after_a_tool",
+        "a_daemon_that_never_answers_gives_nothing_by_the_deadline",
+    ];
+    let source = read_repo_file("crates/clawg-cli/src/hook.rs");
+    let names = ["HOOK_DEADLINE", "STOP_DEADLINE", "SESSION_END_DEADLINE", "POST_TOOL_DEADLINE", "deadline_of("];
+
+    let outside: Vec<&str> = test_fns_naming(&source, &names).into_iter().filter(|name| !OF_A_DEADLINE.contains(name)).collect();
+
+    assert!(outside.is_empty(), "pass TEST_DEADLINE in these tests of hook.rs: {outside:?}");
+}
+
+/// Whether `line` names a label of a plan (`WAL-1`, `plan D2`, `where D3
+/// says`) or a count of tests (`801 tests green`): text that only means
+/// something beside a document the repository does not keep.
+fn names_a_plan_label_or_a_test_count(line: &str) -> bool {
+    let label_at = |rest: &str| {
+        let mut chars = rest.chars();
+        chars.next().is_some_and(|c| c.is_ascii_uppercase()) && chars.next().is_some_and(|c| c.is_ascii_digit())
+    };
+    let words: Vec<&str> = line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).filter(|w| !w.is_empty()).collect();
+    words.windows(2).any(|pair| match pair {
+        ["plan", label] => label_at(label),
+        [label, "says"] => label.len() <= 3 && label_at(label),
+        [count, "tests"] => count.chars().all(|c| c.is_ascii_digit()) && line.contains(&format!("{count} tests green")),
+        _ => false,
+    }) || line.match_indices("WAL-").any(|(at, _)| line[at + 4..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+#[test]
+fn names_a_plan_label_or_a_test_count_reads_the_labels() {
+    for named in [
+        "    /// WAL-1 — production open() path reports journal_mode \"wal\".",
+        "    /// Fails when `windows` is not the plan D2 and D3 describe",
+        "assert_eq!(next, start, \"window {} does not start where D3 says\");",
+        "    /// deleting the gate left all 801 tests green",
+    ] {
+        assert!(names_a_plan_label_or_a_test_count(named), "{named}");
+    }
+    for fine in [
+        "    /// V31 only adds a journal and an index.",
+        "    /// The lexical (FTS5) channel.",
+        "    /// journal_mode becomes WAL once the store opens.",
+        "    /// the plan of the query names the index",
+        "    /// the tests stay green",
+    ] {
+        assert!(!names_a_plan_label_or_a_test_count(fine), "{fine}");
+    }
+}
+
+#[test]
+fn no_source_names_a_plan_label_or_a_test_count() {
+    let crates = repo_root().join("crates");
+    let mut files = Vec::new();
+    rust_files(&crates, &mut files);
+    files.retain(|file| !file.ends_with("tests/conventions.rs"));
+    assert!(!files.is_empty(), "no sources found under {}", crates.display());
+
+    let mut found = Vec::new();
+    for file in &files {
+        let source = fs::read_to_string(file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        for (n, line) in source.lines().enumerate() {
+            if names_a_plan_label_or_a_test_count(line) {
+                found.push(format!("{}:{}: {}", file.strip_prefix(&crates).unwrap_or(file).display(), n + 1, line.trim()));
+            }
+        }
+    }
+    assert!(found.is_empty(), "say what the label or the count stood for:\n{}", found.join("\n"));
+}
