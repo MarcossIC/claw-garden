@@ -899,12 +899,11 @@ mod tests {
     #[tokio::test]
     async fn the_router_lists_a_revised_row_superseded_by_the_new_one() {
         let set = tiny_set();
-        let scratch = scratch_dir();
+        let scratch = crate::store::fixtures::scratch();
         let embedder = EvalEmbedder::fake();
         let input = ChainsInput { set: &set, distractors: &distractors(), embedder: &embedder, tokenizer_dir: &scratch, counter: &EvalTokenCounter::fake(), background: None };
 
         let run = run_arm(&input, Arm::Keyed, &scratch.join(Arm::Keyed.as_str())).await;
-        remove_scratch(&scratch).await;
         let run = run.expect("the keyed arm must run");
 
         let rows = |chain: usize, version: usize| run.saved[chain][version].as_ref().expect("saved").rows.clone();
@@ -932,7 +931,7 @@ mod tests {
     #[tokio::test]
     async fn a_fake_chains_run_stores_every_arm_and_reports_whole() {
         let set = tiny_set();
-        let scratch = scratch_dir();
+        let scratch = crate::store::fixtures::scratch();
         let embedder = EvalEmbedder::fake();
         let input = ChainsInput { set: &set, distractors: &distractors(), embedder: &embedder, tokenizer_dir: &scratch, counter: &EvalTokenCounter::fake(), background: None };
 
@@ -988,11 +987,10 @@ mod tests {
     /// The prompts the keyed arm's router returned, and the key of each row.
     async fn keyed_prompts() -> (Vec<String>, HashMap<i64, String>) {
         let set = tiny_set();
-        let scratch = scratch_dir();
+        let scratch = crate::store::fixtures::scratch();
         let embedder = EvalEmbedder::fake();
         let input = ChainsInput { set: &set, distractors: &distractors(), embedder: &embedder, tokenizer_dir: &scratch, counter: &EvalTokenCounter::fake(), background: None };
         let run = run_arm(&input, Arm::Keyed, &scratch.join(Arm::Keyed.as_str())).await;
-        remove_scratch(&scratch).await;
         let run = run.expect("the keyed arm must run");
         let keys = run.listed.values().filter_map(|row| row.topic_key.clone().map(|key| (row.id, key))).collect();
         (run.queries.into_iter().map(|q| q.prompt).collect(), keys)
@@ -1034,14 +1032,16 @@ mod tests {
     async fn a_scratch_dir_outside_the_temp_dir_is_refused_before_anything_is_created() {
         let set = tiny_set();
         let embedder = EvalEmbedder::fake();
-        let outside = std::env::temp_dir()
-            .parent()
-            .expect("the temp dir has a parent")
-            .join(format!("revision-eval-must-not-be-created-{}", std::process::id()));
+        let outside = crate::store::fixtures::Owned::new(
+            std::env::temp_dir()
+                .parent()
+                .expect("the temp dir has a parent")
+                .join(format!("revision-eval-must-not-be-created-{}", std::process::id())),
+        );
         let input = ChainsInput { set: &set, distractors: &distractors(), embedder: &embedder, tokenizer_dir: &outside, counter: &EvalTokenCounter::fake(), background: None };
 
         match run(&input, &outside).await {
-            Err(RunError::OutsideTemp(path, _)) => assert_eq!(path, outside),
+            Err(RunError::OutsideTemp(path, _)) => assert_eq!(path, outside.to_path_buf()),
             other => panic!("expected OutsideTemp, got {other:?}"),
         }
         assert!(!outside.exists(), "a refused run must not leave a directory behind");
@@ -1052,7 +1052,7 @@ mod tests {
     async fn fake_replay(export: &Path, seed: u64) -> Result<ReplaySummary, RunError> {
         let embedder = EvalEmbedder::fake();
         let counter = EvalTokenCounter::fake();
-        let no_tokenizer = scratch_dir();
+        let no_tokenizer = crate::store::fixtures::scratch();
         store_replay(export, &ReplayInput { embedder: &embedder, tokenizer_dir: &no_tokenizer, counter: &counter, seed, fake: true }).await
     }
 
@@ -1077,13 +1077,12 @@ mod tests {
         assert!(replay.fake && replay.warning_line_tokens > 0 && replay.model_contract == EvalEmbedder::fake().model_id());
         assert!(!dir.join(REPLAY_STORE).exists(), "the replay store is removed at the end of the first step");
         assert!(export.exists());
-        remove_scratch(&dir).await;
     }
 
     #[tokio::test]
     async fn a_fake_chains_run_stores_the_background_in_every_arm_and_removes_its_export() {
         let set = tiny_set();
-        let scratch = scratch_dir();
+        let scratch = crate::store::fixtures::scratch();
         let embedder = EvalEmbedder::fake();
         let input = ChainsInput { set: &set, distractors: &distractors(), embedder: &embedder, tokenizer_dir: &scratch, counter: &EvalTokenCounter::fake(), background: None };
         let rows = small_export();
@@ -1104,10 +1103,10 @@ mod tests {
     #[tokio::test]
     async fn a_background_outside_a_work_dir_is_refused_and_left_alone() {
         let set = tiny_set();
-        let scratch = scratch_dir();
+        let scratch = crate::store::fixtures::scratch();
         let embedder = EvalEmbedder::fake();
         let input = ChainsInput { set: &set, distractors: &distractors(), embedder: &embedder, tokenizer_dir: &scratch, counter: &EvalTokenCounter::fake(), background: None };
-        let dir = std::env::temp_dir().join(format!("not-a-work-dir-{}", uuid::Uuid::new_v4()));
+        let dir = crate::store::fixtures::Owned::new(std::env::temp_dir().join(format!("not-a-work-dir-{}", uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&dir).unwrap();
         let export = dir.join("export.jsonl");
         std::fs::write(&export, "not read").unwrap();
@@ -1116,7 +1115,6 @@ mod tests {
 
         assert!(matches!(error, RunError::Refused(_)), "{error}");
         assert!(export.exists() && !scratch.exists(), "nothing is removed and no store is made");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -1160,7 +1158,6 @@ mod tests {
         let refused = store_score(&dir.join(LABELS_FILE), |_| Err(RunError::Refused("taken".into())), |_| Ok(())).await;
         assert!(matches!(refused, Err(RunError::Refused(_))));
         assert!(dir.exists(), "a refusal before scoring leaves the labelling alone");
-        remove_scratch(&dir).await;
     }
 
     #[tokio::test]
@@ -1169,12 +1166,12 @@ mod tests {
         // where a test cannot create anything.
         let build = std::env::current_exe().unwrap().parent().expect("the test binary sits in a directory").canonicalize().unwrap();
         assert!(!build.starts_with(std::env::temp_dir().canonicalize().unwrap()), "{} is inside the temp dir", build.display());
-        let outside = build.join(format!("revision-eval-outside-{}", uuid::Uuid::new_v4()));
+        let outside = crate::store::fixtures::Owned::new(build.join(format!("revision-eval-outside-{}", uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&outside).unwrap();
         let export_path = outside.join("export.jsonl");
         std::fs::write(&export_path, "kept").unwrap();
         let (inside, _) = work_with(&[]);
-        let loose = inside.parent().unwrap().join(format!("loose-{}.jsonl", uuid::Uuid::new_v4()));
+        let loose = crate::store::fixtures::Owned::new(inside.parent().unwrap().join(format!("loose-{}.jsonl", uuid::Uuid::new_v4())));
         std::fs::write(&loose, "kept").unwrap();
 
         let a = fake_replay(&export_path, 1).await.unwrap_err();
@@ -1183,9 +1180,6 @@ mod tests {
         assert!(matches!(a, RunError::OutsideTemp(..)), "{a}");
         assert!(matches!(b, RunError::Refused(_)), "{b}");
         assert!(export_path.exists() && loose.exists() && inside.exists());
-        std::fs::remove_dir_all(&outside).unwrap();
-        std::fs::remove_file(&loose).unwrap();
-        remove_scratch(&inside).await;
     }
 
     use crate::store::fixtures::{at, header_filtered, warned_lines, work_with_lines};
@@ -1193,7 +1187,7 @@ mod tests {
     async fn fake_warned(export: &Path, since: i64, seed: u64) -> Result<WarnedSummary, RunError> {
         let embedder = EvalEmbedder::fake();
         let counter = EvalTokenCounter::fake();
-        let no_tokenizer = scratch_dir();
+        let no_tokenizer = crate::store::fixtures::scratch();
         warned_replay(export, since, &ReplayInput { embedder: &embedder, tokenizer_dir: &no_tokenizer, counter: &counter, seed, fake: true }).await
     }
 
@@ -1227,7 +1221,6 @@ mod tests {
         assert!(fourteen.marked && fourteen.actions.is_some_and(|a| a.followed && !a.hid && !a.reused));
         assert!(!dir.join(REPLAY_STORE).exists(), "the replay store is removed at the end of the first step");
         assert!(export.exists());
-        remove_scratch(&dir).await;
     }
 
     #[tokio::test]
@@ -1240,8 +1233,6 @@ mod tests {
         let read = |dir: &Path| std::fs::read_to_string(dir.join(LABELS_FILE)).unwrap();
 
         assert_eq!(read(&dir_a), read(&dir_b));
-        remove_scratch(&dir_a).await;
-        remove_scratch(&dir_b).await;
     }
 
     #[tokio::test]
@@ -1267,13 +1258,11 @@ mod tests {
 
         // Outside a work directory: refused, and left alone.
         let (inside, _) = work_with_lines(&[]);
-        let loose = inside.parent().unwrap().join(format!("loose-{}.jsonl", uuid::Uuid::new_v4()));
+        let loose = crate::store::fixtures::Owned::new(inside.parent().unwrap().join(format!("loose-{}.jsonl", uuid::Uuid::new_v4())));
         std::fs::write(&loose, "kept").unwrap();
         let error = fake_warned(&loose, at(10), 1).await.unwrap_err();
         assert!(matches!(error, RunError::Refused(_)), "{error}");
         assert!(loose.exists() && inside.exists());
-        std::fs::remove_file(&loose).unwrap();
-        remove_scratch(&inside).await;
     }
 
     /// Fills every pass of the labels file with `label`.
@@ -1321,7 +1310,6 @@ mod tests {
         let refused = warned_score(&dir.join(LABELS_FILE), |_| Err(RunError::Refused("taken".into())), |_| Ok(())).await;
         assert!(matches!(refused, Err(RunError::Refused(_))));
         assert!(dir.exists(), "a refusal before scoring leaves the labelling alone");
-        remove_scratch(&dir).await;
     }
 
     #[tokio::test]

@@ -718,7 +718,7 @@ pub fn score(replay: &ReplayFile, labels: &[LabelLine]) -> Result<Scored, StoreE
 
 #[cfg(test)]
 pub(crate) mod fixtures {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use serde_json::json;
 
@@ -806,15 +806,63 @@ pub(crate) mod fixtures {
         .to_string()
     }
 
+    /// A file or directory a test made, removed when the test ends, passed or
+    /// failed. What the code under test already removed is left alone.
+    pub struct Owned(PathBuf);
+
+    impl Owned {
+        pub fn new(path: PathBuf) -> Self {
+            Owned(path)
+        }
+    }
+
+    impl std::ops::Deref for Owned {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for Owned {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // On Windows a store's connection thread can hold its files for a
+            // moment after the store is dropped, and an open file cannot be deleted.
+            for _ in 0..40 {
+                let removed = match std::fs::symlink_metadata(&self.0) {
+                    Err(_) => return,
+                    Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&self.0),
+                    Ok(_) => std::fs::remove_file(&self.0),
+                };
+                if removed.is_ok() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            eprintln!("warning: the test path {} is still held", self.0.display());
+        }
+    }
+
+    /// A fresh scratch directory under the temp dir, not created.
+    pub fn scratch() -> Owned {
+        Owned::new(crate::run::scratch_dir())
+    }
+
     /// A fresh working directory, as `clawg export --out` would be told to
     /// make one, holding an export of these rows.
-    pub fn work_with(rows: &[Row]) -> (PathBuf, PathBuf) {
+    pub fn work_with(rows: &[Row]) -> (Owned, PathBuf) {
         work_with_lines(&rows.iter().map(Row::line).collect::<Vec<_>>())
     }
 
     /// The same for an export of any lines, pairs and pieces included.
-    pub fn work_with_lines(lines: &[String]) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("revision-eval-test-{}", uuid::Uuid::new_v4()));
+    pub fn work_with_lines(lines: &[String]) -> (Owned, PathBuf) {
+        let dir = Owned::new(std::env::temp_dir().join(format!("revision-eval-test-{}", uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("export.jsonl");
         std::fs::write(&path, export(lines)).unwrap();
