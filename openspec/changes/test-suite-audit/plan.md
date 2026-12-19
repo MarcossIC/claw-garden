@@ -186,6 +186,11 @@ Un paso, un commit, comprobado con los tests de los archivos que cambia.
   - Ronda 1. Tres flakes que el plan daba por abiertos ya estaban arreglados (`46ffde8a`, `a7f73375` y `dbb530c4`). `git log -G` no los veía porque el arreglo no tocaba la línea del nombre del test. Se sumó `STOP_DEADLINE`. H4 pasó a un trigger para que se pueda comprobar. Se sacaron de los borrados tres tests de humo que sí cubren algo. H7 conserva el mensaje de clawg.
   - Ronda 2. Los flakes «still held» ya estaban arreglados (`33323fec`). Entró H13, porque el binario de `binary.rs` es un build `testing`. Se sumaron `api.rs:1105` y `worker.rs:1496`.
 - Al cerrar la ronda 3, todo lo de H1 a H12 quedó sin hallazgos críticos abiertos. Los abiertos son todos de H13 (ver `Verificación`). Por la regla de tres rondas, el plan no se corrige más y vuelve a la persona.
+- 2026-12-19. La persona eligió implementar H1 a H12 y dejar H13 fuera, para un cambio aparte. El flake de punta a punta del hook stop (`a_stop_hook_blocks_once_and_exits_0`) sigue abierto, y los hallazgos de H13 quedan en `Verificación` para ese cambio. Es la aprobación del plan. El paso 11 no se hace.
+- 2026-12-19. Confirmación de «still held» (H12), corrida antes de cualquier cambio. El comando fue 30 vueltas del binario de la librería de clawg-core filtrado a `a_failed_snapshot_leaves_no_file_behind`, `a_database_from_the_previous_version_opens_with_its_imports` y `eval_api::tests`, con `--test-threads 16`, cada una con otra corrida entera del mismo binario al lado.
+  - Las 30 vueltas filtradas pasaron, así que `33323fec` los cerró.
+  - Una de las 30 corridas de carga falló en otro test: `metrics::store::tests::a_reader_waits_for_a_journal_its_writer_is_removing` (`crates/clawg-core/src/metrics/store.rs:895-913`). El `remove_file` del hilo que hace de escritor (`:909`) dio «os error 32»: el lector, mientras espera, abre el journal para decidir si deshacerlo, y en Windows un archivo abierto no se borra. El test además espera con `sleep(150 ms)`.
+  - La causa está en el test: un escritor real reintenta el borrado (SQLite lo hace en Windows). Por la regla de H12 se arregla en este cambio. El borrado se reintenta ante esa violación de acceso hasta un plazo, sin el `sleep`.
 
 ## Verificación
 

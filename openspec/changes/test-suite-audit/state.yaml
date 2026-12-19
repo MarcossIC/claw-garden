@@ -1,10 +1,10 @@
 change: test-suite-audit
 objective: "1"
 depends_on: []
-phase: plan
+phase: apply
 artifacts:
-  plan: in_progress
-  apply: pending
+  plan: done
+  apply: in_progress
   verify: pending
   archive: pending
 updated: 2026-12-19
