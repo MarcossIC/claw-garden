@@ -10,17 +10,19 @@ La suite (`cargo test --workspace`) pasa entera en local: la línea base de esta
 
 Siguen abiertos:
 
-- **Directorio todavía retenido.** `memory::store::db::tests::a_database_from_the_previous_version_opens_with_its_imports_as_they_were`, `memory::store::backup::tests::a_failed_snapshot_leaves_no_file_behind` y cuatro de `eval_api::tests` fallaron con «the test directory … is still held … (os error 32)»: `ingest_runtime_is_rooted_at_the_given_base_dir`, `ingest_runtime_never_records_access`, `joined_pieces_equal_the_text_read_memory_returns` y `row_distances_equal_the_knn_distance`. Fue en las corridas 46402451553, 44580908568 y 44542309119, en Windows, entre el 2026-11-11 y el 2026-11-30, después de `e520b228` y `0ff19a7d`, que cerraban los stores. `TestDir` da 100 intentos de 50 ms antes de fallar (`crates/clawg-core/src/test_dir.rs:24`, `:51-67`), y los tests ya cierran su store antes de terminar (`crates/clawg-core/src/memory/store/backup.rs:1240`, `crates/clawg-core/src/eval_api.rs:2835`, `crates/clawg-core/src/memory/store/db.rs:2463`). El código no muestra quién retiene el archivo.
-- **`metrics.db` de solo lectura.** `binary::a_review_saves_its_report_in_the_project` falló con «could not read …metrics.db: attempt to write a readonly database» (corrida 48560759221, Windows). El lector ya espera 5 s a que se vaya el journal del escritor (`crates/clawg-core/src/metrics/store.rs:37`, `:182-192`). El test lee después de `stop` (`crates/clawg-cli/tests/binary.rs:1531`), que espera a que el daemon salga (`binary.rs:1248-1251`, `:313-322`). Es el mismo síntoma: un archivo que en Windows queda abierto más de lo que se espera.
-- **El hook stop sin respuesta.** `a_stop_hook_blocks_once_and_exits_0` leyó un stdout vacío (`binary.rs:2081`; corridas 45176544005 y 45170190724, Windows). El proceso `clawg hook stop` no contestó dentro de `STOP_DEADLINE`, 3 s (`crates/clawg-cli/src/hook.rs:50`), el mismo valor que tenía cuando falló.
+- **`metrics.db` de solo lectura.** `binary::a_review_saves_its_report_in_the_project` falló con «could not read …metrics.db: attempt to write a readonly database» (corrida 48560759221, Windows). El lector ya espera 5 s a que se vaya el journal del escritor (`crates/clawg-core/src/metrics/store.rs:37`, `:182-192`). El test lee después de `stop` (`crates/clawg-cli/tests/binary.rs:1531`), que espera a que el daemon salga (`binary.rs:1248-1251`, `:313-322`). El código no muestra quién deja el journal en su lugar más de 5 s.
+- **El hook stop sin respuesta.** `a_stop_hook_blocks_once_and_exits_0` leyó un stdout vacío (`binary.rs:2081`; corridas 45176544005 y 45170190724, Windows). El proceso `clawg hook stop` no contestó dentro de `STOP_DEADLINE`, 3 s (`crates/clawg-cli/src/hook.rs:50`). La corrida 45176544005 es de `53d9f057`, que ya trae el paso de 1 s a 3 s de `0170a7db`.
 - **El arranque de sesión vacío.** `hook::tests::session_start_in_a_declared_subfolder_reads_its_project` falló una vez en local durante la suite completa y pasó aislado 5 de 5.
 
 Ya arreglados después de fallar, así que este cambio no los toca:
 
+- «the test directory … is still held (os error 32)» (`crates/clawg-core/src/test_dir.rs:51-67`), en `db::tests::a_database_from_the_previous_version_opens_with_its_imports_as_they_were`, `backup::tests::a_failed_snapshot_leaves_no_file_behind` y cuatro de `eval_api::tests` (corridas 46402451553, 44580908568 y 44542309119, Windows, hasta el 2026-11-30). Lo arregló `33323fec` («close every store a test opens on disk before it ends», 2026-11-30), y un caso de `tests/conventions.rs` lo vigila. No volvió a fallar en el CI;
 - `a_merge_waits_for_the_saves_of_its_projects`, con `46ffde8a`;
 - `a_killed_daemon_leaves_its_run_not_stopped`, con `a7f73375`;
 - `mcp::server::tests::a_daemon_stopped_mid_session_is_reported_without_starting_one`, con `dbb530c4` («keep a stopped daemon's port from going to another test»);
 - `daemon::api::portability::tests::a_request_that_goes_while_its_file_is_read_holds_the_slot_and_starts_no_job`, con `04d96f2a` y `d4257175`.
+
+**El plazo del proceso `clawg hook` en los tests de punta a punta.** `main.rs:137` le pasa `hook::deadline_of(event)` a `respond_and_record`, y `binary.rs::hook_in` (`binary.rs:2818-2835`) corre el binario sin otro plazo. Ningún test de `binary.rs` trata de ese plazo. El binario que corren esos tests es un build `testing` de clawg-core (`binary.rs:7-10`), y clawg-core ya tiene overrides que sólo un build así lee, como `default_port_override` y `release_url_override` (`crates/clawg-core/src/build_info.rs:53-61`, `:154-177`).
 
 **Plazos de producción dentro de tests que no tratan del plazo.** Los tests de `hook.rs` pasan las constantes de producción a `respond`, `respond_with_run`, `respond_and_record`, `respond_reading`, `start_run` y a los helpers `after` (`hook.rs:2300-2302`) y `stop` (`hook.rs:1288-1289`). Son `HOOK_DEADLINE` y `STOP_DEADLINE` de 3 s (`hook.rs:35`, `:50`), `SESSION_END_DEADLINE` de 1 s (`:39`), `POST_TOOL_DEADLINE` de 300 ms (`:44`) y `deadline_of(event)` (`:65-72`), entre `hook.rs:1163` y `:2965`.
 
@@ -82,8 +84,7 @@ Sirve a todos los objetivos del producto por igual (se marca el 1): la suite es 
 
 **Fuera de alcance**, aunque la auditoría lo encontró:
 
-- **El flake del hook stop de punta a punta** (`a_stop_hook_blocks_once_and_exits_0`). Para arreglarlo hay que bajar el plazo del proceso `clawg hook` sólo en los tests. `clawg-cli` no tiene un feature `testing` que lo permita, y leerlo de una variable sin ese feature es un camino de producción para tests.
-- **Arreglar en producción la causa de los flakes de archivo retenido.** Si la reproducción de H12 encuentra que el archivo lo retiene código de clawg, la causa se anota bajo `Registro` y va a otro cambio: este no toca código fuera de los tests.
+- **Arreglar en producción la causa del flake de `metrics.db`.** Si la reproducción de H12 encuentra que el archivo lo retiene código de clawg, la causa se anota bajo `Registro` y va a otro cambio: este no toca código fuera de los tests.
 - **Código de producción que existe sólo para los tests.** `ReembedMode::Normalize` y `ReembedRow.existing` (`crates/clawg-core/src/memory/upkeep/maintenance.rs:508-760`) tocan el re-embebido de las memorias guardadas. Los espías `#[cfg(test)] READS` (`crates/clawg-core/src/memory/embedding/model_download.rs:869-1081`) tocan la descarga del modelo. Sacarlos cambia caminos de datos guardados y pide su propio cambio.
 - **Los 15 tests `#[ignore]` que ningún CI corre.** Todos dan su motivo. Entre ellos está el único guardián bit a bit de los vectores de E5 (`crates/clawg-core/tests/e5_golden.rs:320`). Correrlos en el CI pide descargar allí el modelo real.
 - **Los tests que fijan valores documentados o de configuración** (`crates/clawg-cli/src/update/client.rs:518`, `crates/clawg-cli/src/relevance.rs:66` y similares). Cada uno es un tripwire deliberado de un valor que la documentación o el contrato publican.
@@ -107,26 +108,27 @@ Sirve a todos los objetivos del producto por igual (se marca el 1): la suite es 
   - `a_session_end_without_a_daemon_or_an_id_does_nothing`
   - `a_session_start_out_of_time_still_leaves_its_line_by_the_deadline`
   - `a_prompt_out_of_time_still_leaves_its_line_by_the_deadline`
-  - `a_block_that_never_reads_costs_the_notice_and_not_the_memory`
   - `cursor_and_other_tools_get_nothing_after_a_tool`
   - `a_daemon_that_never_answers_gives_nothing_by_the_deadline`, que ya usa su propio plazo de 300 ms (`hook.rs:1615`)
 
   Las comparaciones de `deadline_of` con una constante (`hook.rs:1383`, `:1456`, `:2361`) están dentro de tests de esa lista.
+
+  `a_block_that_never_reads_costs_the_notice_and_not_the_memory` sale de la lista: su llamada pasa a `TEST_DEADLINE`. Su cota (`hook.rs:2176`) MUST quedar en `LANGUAGE_WAIT + Duration::from_secs(2)`, por debajo de los 10 s de la lectura retenida (`:2165-2168`), para que una espera sin límite siga haciéndolo fallar.
   
   El mismo caso de H1 lo prueba.
-- **H2.** `api.rs::Harness::wait_for_rows` MUST esperar hasta 30 s. Lo comprueba `rg -n 'for _ in 0\.\.40' crates/clawg-cli/tests/api.rs`, que hoy da la línea 429 y después no da nada. Ningún test falla hoy de forma determinista por este plazo.
-- **H2b.** `worker.rs::tests::drain_worker` MUST esperar al worker hasta 30 s, y MUST seguir fallando si el worker no sale o entra en pánico. Lo comprueba `rg -n 'from_millis\(500\), handle' crates/clawg-core/src/memory/ingest/worker.rs`, que hoy da la línea 1276 y después no da nada.
+- **H2.** `api.rs::Harness::wait_for_rows` (`api.rs:428-438`) y la espera del outbox de `a_failed_save_is_retried_by_its_operation_id` (`api.rs:1104-1110`) MUST esperar hasta 30 s. Lo comprueba `rg -n 'for _ in 0\.\.40' crates/clawg-cli/tests/api.rs`, que hoy da las líneas 429 y 1104 y después no da nada. Ningún test falla hoy de forma determinista por este plazo.
+- **H2b.** `worker.rs::tests::drain_worker` MUST esperar al worker hasta 30 s, y MUST seguir fallando si el worker no sale o entra en pánico. Lo mismo vale para la espera igual de `worker.rs:1496`. Lo comprueba `rg -n 'from_millis\(500\), handle' crates/clawg-core/src/memory/ingest/worker.rs`, que hoy da las líneas 1276 y 1496 y después no da nada.
 - **H3.** Dado un test de rag-eval que lee su archivo de resultados, entonces MUST aceptar el nombre con la fecha leída antes o después de la corrida, y MUST seguir fallando si el prefijo no es una de esas dos fechas. Lo prueba `results_file_accepts_the_date_on_either_side_of_the_run`, un test nuevo del helper, que falla hoy porque el helper no existe.
 - **H3b.** `prompt_builder.rs::a_context_without_a_query_or_pairs_is_the_same_as_before` MUST aceptar la fecha de antes o la de después de sembrar.
 - **H3c.** `clock.rs::now_reads_a_plausible_present_instant` deja de exigir la distancia entre dos lecturas y MUST conservar que la lectura cae después de 2020. Es la única aserción que este cambio quita.
 - **H4.** Dado un flush que falla, entonces el worker de accesos MUST seguir registrando: un acceso registrado después MUST llegar a `access_count` cuando el tracker se apaga.
-  - Cómo se provoca el fallo: un trigger `BEFORE UPDATE ON memory WHEN NEW.access_count >= 500` con `RAISE(ABORT)`. El primer lote suma 500 accesos y falla. El segundo suma 1 y pasa. El conteo final MUST ser 1: daría 500 si el primer flush no hubiera fallado, y 0 si el worker hubiera salido.
+  - Cómo se provoca el fallo: un trigger `BEFORE UPDATE ON memory WHEN NEW.access_count >= 500` con `RAISE(ABORT)`. El primer lote suma 500 accesos y falla. El segundo suma 1 y pasa. El conteo final MUST ser 1: daría 500 o más si el primer flush no hubiera fallado, y 0 si el worker hubiera salido.
   - Lo prueba `access.rs::tests::a_failed_flush_leaves_the_worker_flushing`, que reemplaza a `flush_db_error_does_not_panic_worker`.
   - Se ve fallar primero con un `break` sembrado a mano después del flush, que después se descarta.
 - **H5.** `events.rs::sender_dropped_does_not_panic` MUST afirmar que el envío falla, y `clock.rs::from_sql_accepts_a_negative_integer` MUST comparar con `TimestampMs::from_unix_millis(-1)`.
 - **H6.** El número de migraciones esperado en `db.rs:838`, `:3060` y `:3519` MUST salir de `backup::known_migrations().len()`. Lo comprueba `rg -n ', 35\b|== 35|35,' crates/clawg-core/src/memory/store/db.rs`, que después no da ningún conteo de migraciones.
 - **H7.** `backup.rs::a_snapshot_in_a_transaction_says_why_it_failed` MUST afirmar que el mensaje es `could not write the snapshot <ruta>: <causa>`, con la causa tomada de `Error::source`, y que la causa es un error de SQLite. El test de `metrics/store.rs:905` MUST comparar `ErrorCode::ReadOnly`. Ninguno de los dos contiene después un texto de SQLite.
-- **H8.** Ningún archivo de `crates/` nombra una etiqueta de plan (`WAL-1` a `WAL-4`, «plan D2», «D3 says») ni un número de tests en verde. Lo prueba un caso nuevo de `conventions.rs`, `no_source_names_a_plan_label_or_a_test_count`, que falla hoy en `db.rs` y `token_splitter.rs`.
+- **H8.** Ningún archivo de `crates/` nombra una etiqueta de plan (`WAL-1` a `WAL-4`, «plan D2», «D3 says») ni un número de tests en verde. Lo prueba un caso nuevo de `conventions.rs`, `no_source_names_a_plan_label_or_a_test_count`, que falla hoy en `db.rs` y `token_splitter.rs`. El caso no se mira a sí mismo, porque nombra esos patrones.
 - **H9.** Se borran tres tests, y ningún otro:
   - `events.rs::memory_event_is_send`, que repite el `const _` de `events.rs:150-156`;
   - `events.rs::memory_event_fields_round_trip`, que lee lo que acaba de escribir;
@@ -134,12 +136,19 @@ Sirve a todos los objetivos del producto por igual (se marca el 1): la suite es 
 - **H10.** Dado un test que falla en `golden.rs`, en revision-eval, en `worker.rs::tests` o en `eval_api.rs::tests`, entonces no MUST quedar nada suyo en el temp del sistema: cada uno toma su directorio de un guardián que borra en `Drop`.
   - rag-eval usa `TempPath`. clawg-core usa `test_dir()`. revision-eval usa uno propio en su módulo de tests, y `run::scratch_dir()` queda como está, porque lo usa una corrida `--fake` (`main.rs:345`, `:406`, `:485`).
   - Lo comprueba `rg -n 'remove_dir_all|remove_file' <esos módulos de test>`, que después no da ningún borrado al final de un test.
-- **H11.** `a_result_header_names_the_model_contract_and_the_set_hash` MUST conservar sus siete aserciones (`main.rs:700-707`) y el set publicado. Sus distractores MUST ser unas pocas frases escritas en el test, no `openspec/specs/`, y MUST tardar menos de 10 s. Lo comprueba `cargo test -p clawg-eval --bin revision-eval --target-dir target-test a_result_header` con su tiempo. Si los 10 s no se alcanzan sin dejar el set publicado, queda anotado bajo `Registro` con la medición.
-- **H12.** Los flakes de archivo retenido MUST correrse bajo carga con este comando, antes de cualquier otro paso que los toque: 30 vueltas del binario de tests de clawg-core filtrado a los seis tests, con otra corrida entera del mismo binario al lado.
-  - Si se reproducen, la causa se busca con el directorio guardado (`CLAWG_KEEP_TEST_FILES`). Una causa en un test se arregla en este cambio, y una causa en producción se anota y sale de alcance.
-  - Si no se reproducen, queda anotado bajo `Registro` con el comando y lo que devolvió.
-  - Nunca se arreglan subiendo una espera.
-- Nada cambia fuera de: los módulos `#[cfg(test)]` y los archivos `tests/` de los tres crates, los módulos de tests de los binarios de clawg-eval y los dos comentarios de producción de H8 (`token_splitter.rs:437`, `:475`).
+- **H11.** `a_result_header_names_the_model_contract_and_the_set_hash` MUST conservar sus siete aserciones (`main.rs:700-707`) y el set publicado. Sus distractores MUST ser unas pocas frases escritas en el test, no `openspec/specs/`, y MUST tardar menos de 10 s. Lo comprueba `cargo test -p clawg-eval --bin revision-eval --target-dir target-test a_result_header`, que hoy pasa de 60 s.
+- **H13.** Dado un build `testing` con `CLAWG_TEST_HOOK_DEADLINE_MS`, cuando corre `clawg hook`, entonces MUST usar ese plazo en vez de `deadline_of(event)`. Un build sin `testing` MUST ignorarlo. Lo prueban dos tests nuevos de `build_info.rs`, uno por build, como `update_overrides_are_read_only_in_a_test_build` (`build_info.rs:361-388`). `binary.rs::hook_in` MUST fijarlo en 30 000 para cada hook que corre.
+- **H12.** El flake de `metrics.db` (`a_review_saves_its_report_in_the_project`) MUST correrse bajo carga antes de cualquier otro paso, desde la raíz del repositorio y con `CLI` y `CORE` puestos en los binarios que nombra `cargo test -p clawg-cli --test integration --no-run --target-dir target-test` y `cargo test -p clawg-core --lib --no-run --target-dir target-test`:
+
+  ```
+  for i in $(seq 30); do "$CLI" a_review_saves_its_report_in_the_project & "$CORE" -q; wait; done
+  ```
+
+  - Si se reproduce, la causa se busca en el log del daemon y en los archivos que quedan junto a `metrics.db`. Una causa en el test se arregla en este cambio, y una causa en producción se anota y sale de alcance.
+  - Si no se reproduce, queda anotado bajo `Registro` con el comando y lo que devolvió.
+  - Nunca se arregla subiendo una espera.
+  - La misma carga corre una vez sobre los seis tests de «still held», para confirmar que `33323fec` los cerró.
+- Nada cambia fuera de: los módulos `#[cfg(test)]` y los archivos `tests/` de los tres crates, los módulos de tests de los binarios de clawg-eval, y para H13 `crates/clawg-core/src/build_info.rs` y `crates/clawg-cli/src/main.rs:137`. Las dos líneas de `token_splitter.rs` de H8 están dentro de su `mod tests` (`token_splitter.rs:290-1231`).
 - Ningún test se afloja. Cada uno de los cambiados MUST seguir fallando ante el bug que dice atrapar. Las únicas excepciones son la aserción de H3c y los tres borrados de H9.
 
 ## Decisión
@@ -147,10 +156,12 @@ Sirve a todos los objetivos del producto por igual (se marca el 1): la suite es 
 **El plazo de los tests de hooks.** Se elige un `TEST_DEADLINE` de 30 s que los tests que no tratan del plazo pasan explícitamente. Alternativas descartadas:
 
 - **Subir las constantes de producción.** Cambia lo que el cliente ve y rompe lo que los plazos protegen: que el hook termine antes de que Claude Code lo cancele.
-- **Leer el plazo de una variable de entorno.** Es un camino de producción sólo para tests.
+- **Leer el plazo de una variable de entorno en los tests unitarios.** Los tests de `hook.rs` llaman a `respond` en el mismo proceso, y ahí el plazo ya es un argumento.
 - **Correr los tests de hooks en serie.** Baja la carga, pero no la quita: el CI de Windows carga la máquina igual con otros binarios.
 
-**Los flakes de archivo retenido.** Se reproducen antes de tocarlos. Sin una reproducción no se sabe si el handle es de clawg (un hilo de conexión que cierra tarde) o de fuera (el antivirus del runner), y una espera más larga sólo escondería el primer caso.
+**El plazo del proceso `clawg hook` en los tests de punta a punta.** Se lee de `CLAWG_TEST_HOOK_DEADLINE_MS` sólo en un build `testing`, como ya se leen el puerto y la URL de releases. El `TEST_DEADLINE` de arriba no llega a este caso, porque el proceso no recibe el plazo como argumento. Un flag nuevo de `clawg hook` sería una opción pública que sólo usan los tests.
+
+**El flake de `metrics.db`.** Se reproduce antes de tocarlo. Sin una reproducción no se sabe si el handle es de clawg (un hilo de conexión que cierra tarde) o de fuera (el antivirus del runner), y una espera más larga sólo escondería el primer caso.
 
 ## Pasos
 
@@ -165,7 +176,8 @@ Un paso, un commit, comprobado con los tests de los archivos que cambia.
 7. Etiquetas de plan y números de tests (H8). El caso de convención se ve fallar primero.
 8. Temporales con guardián (H10).
 9. El test lento de revision-eval (H11). Se mide su tiempo antes y después.
-10. Flakes de archivo retenido (H12). La reproducción corre antes de los pasos 1 a 9, porque no cambia código. Este paso sólo existe si encuentra una causa en un test.
+10. El flake de `metrics.db` (H12). La reproducción corre antes de los pasos 1 a 9, porque no cambia código. Este paso sólo existe si encuentra una causa en el test.
+11. El plazo de los hooks de punta a punta (H13). Los dos tests de `build_info.rs` se ven fallar primero.
 
 ## Registro
 
