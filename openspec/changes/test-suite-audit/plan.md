@@ -197,6 +197,11 @@ Un paso, un commit, comprobado con los tests de los archivos que cambia.
 - Paso 3: `results_file_accepts_the_date_on_either_side_of_the_run` se vio fallar con un `run_dates` sembrado que no acepta la fecha de ayer.
 - Paso 4: `a_failed_flush_leaves_the_worker_flushing` se vio fallar (0 en vez de 1) con un `break` sembrado después del flush del worker.
 - Paso 4, desviación: `events::tests::sender_dropped_does_not_panic` se borra en vez de afirmar `is_err()`. Lo que prueba es que `send` falla con el receptor soltado, y eso es el canal `mpsc` de tokio, no código de clawg: es el antipatrón «comportamiento por defecto del framework». Con este, los borrados son cuatro.
+- Paso 5: borrados los tres tests de H9. `cargo test -p clawg-core --lib -- domain:: store::db` en verde.
+- Paso 6: `rg -n ', 35\b|== 35|35,' crates/clawg-core/src/memory/store/db.rs` no da nada, y ningún test de `backup.rs` ni de `metrics/store.rs` contiene un texto de SQLite. La aserción de que la causa es de SQLite no es vacía: pasa porque `Error::source` llega hasta el `rusqlite::Error`.
+- Paso 7: el caso de convención falló primero con las ocho líneas esperadas y ninguna otra de `crates/`, y pasó después.
+- Paso 8, desviación: revision-eval no usa `TempPath`. Su código exige que el directorio de trabajo se llame con `WORK_DIR_PREFIX` y cuelgue directo del temp (`run.rs:539-554`), y `TempPath` pone su propio nombre. Se agregó `store::fixtures::Owned`, que toma una ruta ya elegida y la borra al soltarse. `scratch_dir()` de producción no cambió.
+- Paso 9, criterio no alcanzado: `a_result_header_names_the_model_contract_and_the_set_hash` bajó de 66,8 s a 10,7 s (tres corridas: 11,16, 10,76 y 10,67 s), con las siete aserciones y el set publicado. Los 10 s de H11 no se alcanzan sin achicar el set publicado, que H11 manda conservar, así que no se achica. Lo que queda es el costo de las 40 cadenas en los cinco brazos.
 
 ## Verificación
 

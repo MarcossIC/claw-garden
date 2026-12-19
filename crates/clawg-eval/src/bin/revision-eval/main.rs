@@ -679,7 +679,15 @@ mod tests {
     async fn a_result_header_names_the_model_contract_and_the_set_hash() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let set = set::parse_set(&std::fs::read_to_string(root.join("data/revision-chains.json")).unwrap()).unwrap();
-        let distractors = run::read_distractors(&root.join("../../openspec/specs")).unwrap();
+        // The header names how many distractors ran, not what they said: a
+        // few stand in for the specs a real run reads.
+        let distractors: Vec<String> = [
+            "The daemon MUST answer on loopback only.",
+            "A save MUST be confirmed before the bridge reports it.",
+            "An export MUST keep every row it was asked for.",
+        ]
+        .map(String::from)
+        .to_vec();
         let embedder = EvalEmbedder::fake();
         let counter = EvalTokenCounter::fake();
         let scratch = store::fixtures::scratch();
