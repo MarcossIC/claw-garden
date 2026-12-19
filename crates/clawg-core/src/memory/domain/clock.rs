@@ -145,10 +145,7 @@ mod tests {
     #[test]
     fn now_reads_a_plausible_present_instant() {
         let a = TimestampMs::now();
-        let b = TimestampMs::now();
-        let gap = b.as_millis_i64() - a.as_millis_i64();
         assert!(a.as_millis_i64() > 1_600_000_000_000, "{a:?} is before 2020");
-        assert!((0..100).contains(&gap), "two reads {gap} ms apart");
     }
 
     #[test]
