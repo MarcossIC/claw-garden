@@ -4024,13 +4024,19 @@ mod tests {
     #[tokio::test]
     async fn a_context_without_a_query_or_pairs_is_the_same_as_before() {
         let store = MemoryStore::new_for_test().await.unwrap();
+        let before = TimestampMs::now();
         seed_dated(&store, "agent-1", None, "the build runs on every merge", 0).await;
+        let after = TimestampMs::now();
 
         let text = session_prompt(&store, "agent-1", None).await.text;
 
-        let (y, m, d) = unix_millis_to_ymd(TimestampMs::now());
-        let today = format!("{y:04}-{m:02}-{d:02}");
-        assert_eq!(text, format!("{SEP_RECENT}\n[{today} #1 semantic_fact] the build runs on every merge\n"));
+        // The seed reads the clock between the two reads above, so its date is
+        // one of theirs even when midnight falls in between.
+        let expected = [before, after].map(|at| {
+            let (y, m, d) = unix_millis_to_ymd(at);
+            format!("{SEP_RECENT}\n[{y:04}-{m:02}-{d:02} #1 semantic_fact] the build runs on every merge\n")
+        });
+        assert!(expected.contains(&text), "{text}");
     }
 
     #[tokio::test]

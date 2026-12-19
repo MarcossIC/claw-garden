@@ -2382,12 +2382,9 @@ mod tests {
         use tokenizers::models::wordlevel::WordLevel;
         use tokenizers::pre_tokenizers::whitespace::Whitespace;
 
-        let base_dir = std::env::temp_dir().join(format!(
-            "clawg-eval-token-counter-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let target = crate::memory::embedding::model_download::tokenizer_path(&base_dir);
+        let dir = crate::test_dir::test_dir();
+        let base_dir = dir.path();
+        let target = crate::memory::embedding::model_download::tokenizer_path(base_dir);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         let vocab_path = target.parent().unwrap().join("vocab.json");
         std::fs::write(&vocab_path, r#"{"[UNK]":0,"hello":1,"world":2}"#).unwrap();
@@ -2396,10 +2393,8 @@ mod tests {
         tok.with_pre_tokenizer(Some(Whitespace));
         tok.save(&target, false).unwrap();
 
-        let counter = EvalTokenCounter::real(&base_dir).expect("tokenizer.json is present at the exact path expected");
+        let counter = EvalTokenCounter::real(base_dir).expect("tokenizer.json is present at the exact path expected");
         assert_eq!(counter.count("hello world"), 2, "must genuinely tokenize via the loaded file, not fall back silently");
-
-        std::fs::remove_dir_all(&base_dir).ok();
     }
 
     #[test]

@@ -160,6 +160,10 @@ impl Embedder for FailingEmbedder {
 /// test is about the wait running out.
 const SHORT_CONFIRM_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// How long a test waits for the ingest worker: the suite runs in parallel,
+/// and a loaded machine can take seconds to save what an idle one saves at once.
+const ROWS_BUDGET: Duration = Duration::from_secs(30);
+
 /// Swaps in a fresh, EMPTY embedder cell while moving every other handle
 /// across untouched — the cheapest way to reproduce a pre-bootstrap daemon
 /// without a second constructor in core.
@@ -423,19 +427,20 @@ impl Harness {
     ///
     /// Polling rather than sleeping a fixed interval: ingest does real work
     /// (chunk, embed, insert) whose duration is not something a test can
-    /// predict, and a fixed sleep is either flaky or slow. Bounded at ~2 s so a
-    /// genuinely stuck pipeline fails the test instead of hanging CI.
+    /// predict, and a fixed sleep is either flaky or slow. Bounded by
+    /// `ROWS_BUDGET` so a stuck pipeline fails the test instead of hanging CI.
     async fn wait_for_rows(&self, kind: &str, want: usize) -> Vec<Value> {
-        for _ in 0..40 {
+        let deadline = Instant::now() + ROWS_BUDGET;
+        loop {
             let (status, body) = self.get_json(&format!("/v1/memories?kind={kind}")).await;
             assert_eq!(status, 200, "list failed: {body}");
             let items = body["items"].as_array().cloned().unwrap_or_default();
             if items.len() >= want {
                 return items;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(Instant::now() < deadline, "ingest never produced {want} {kind} row(s) within {ROWS_BUDGET:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("ingest never produced {want} {kind} row(s) within 2 s");
     }
 }
 
@@ -1102,13 +1107,11 @@ async fn a_failed_save_is_retried_by_its_operation_id() {
     assert_eq!(body, json!({ "operation_id": "op-1", "agent_id": "a", "queued": true }));
     let rows = h.wait_for_rows("memory", 1).await;
     assert_eq!(rows[0]["summary"], "the release train leaves on tuesday");
-    for _ in 0..40 {
-        if outbox(&h).await.is_empty() {
-            break;
-        }
+    let deadline = Instant::now() + ROWS_BUDGET;
+    while !outbox(&h).await.is_empty() {
+        assert!(Instant::now() < deadline, "the retried save never left the outbox");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(outbox(&h).await.is_empty());
 
     let (status, body) = h.post_json("/v1/outbox/retry", json!({ "operation_id": "op-1" })).await;
     assert_eq!(status, 404, "{body}");

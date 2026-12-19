@@ -1273,7 +1273,7 @@ mod tests {
 
     async fn drain_worker(tx: Sender<IngestRequest>, handle: JoinHandle<()>) {
         drop(tx);
-        tokio::time::timeout(std::time::Duration::from_millis(500), handle)
+        tokio::time::timeout(std::time::Duration::from_secs(30), handle)
             .await
             .expect("worker must exit within timeout after sender dropped")
             .expect("worker must not panic");
@@ -1442,7 +1442,7 @@ mod tests {
 
         drop(tx);
         let result = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
+            std::time::Duration::from_secs(30),
             handle,
         )
         .await;
@@ -1493,7 +1493,7 @@ mod tests {
 
         // Give the worker time to process
         drop(tx);
-        tokio::time::timeout(std::time::Duration::from_millis(500), handle)
+        tokio::time::timeout(std::time::Duration::from_secs(30), handle)
             .await
             .expect("worker must exit within timeout")
             .expect("worker must not panic");
@@ -3910,23 +3910,14 @@ mod tests {
         tok.save(&target, false).expect("fixture tokenizer must save to tokenizer_path");
     }
 
-    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "clawg-worker-test-{label}-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn resolve_tokenizer_and_chunker_fills_the_cell_and_shares_the_identical_arc() {
-        let base_dir = unique_temp_dir("resolve-tok");
-        write_minimal_tokenizer_fixture(&base_dir);
+        let dir = crate::test_dir::test_dir();
+        let base_dir = dir.path();
+        write_minimal_tokenizer_fixture(base_dir);
 
         let cell: Arc<OnceCell<Arc<tokenizers::Tokenizer>>> = Arc::new(OnceCell::new());
-        let chunker = resolve_tokenizer_and_chunker(&base_dir, &cell, crate::memory::embedding::model_download::load_tokenizer);
+        let chunker = resolve_tokenizer_and_chunker(base_dir, &cell, crate::memory::embedding::model_download::load_tokenizer);
 
         let cell_tok = cell.get().expect("cell must be filled when tokenizer.json is present");
         let cell_ptr: *const tokenizers::Tokenizer = Arc::as_ptr(cell_tok);
@@ -3942,48 +3933,48 @@ mod tests {
         let chunks = chunker.chunk("hello world", 1);
         assert_eq!(chunks.len(), 2, "a real word-level tokenizer must split 2 words at max_tokens=1");
 
-        std::fs::remove_dir_all(&base_dir).ok();
     }
 
     /// A new install starts the worker before the first model download lands,
     /// and the process can then run for days.
     #[test]
     fn the_chunker_splits_by_tokens_once_the_tokenizer_loads_after_it() {
-        let base_dir = unique_temp_dir("resolve-tok-late");
+        let dir = crate::test_dir::test_dir();
+        let base_dir = dir.path();
         let cell: Arc<OnceCell<Arc<tokenizers::Tokenizer>>> = Arc::new(OnceCell::new());
-        let chunker = resolve_tokenizer_and_chunker(&base_dir, &cell, |_: &std::path::Path| None);
+        let chunker = resolve_tokenizer_and_chunker(base_dir, &cell, |_: &std::path::Path| None);
         assert!(cell.get().is_none(), "nothing on disk yet");
 
-        write_minimal_tokenizer_fixture(&base_dir);
-        let tokenizer = crate::memory::embedding::model_download::load_tokenizer(&base_dir).expect("the fixture loads");
+        write_minimal_tokenizer_fixture(base_dir);
+        let tokenizer = crate::memory::embedding::model_download::load_tokenizer(base_dir).expect("the fixture loads");
         cell.set(tokenizer).ok();
 
         let chunks = chunker.chunk("hello world", 1);
         assert_eq!(chunks.len(), 2, "once the model loaded, the same chunker must split by tokens");
 
-        std::fs::remove_dir_all(&base_dir).ok();
     }
 
     #[test]
     fn resolve_tokenizer_and_chunker_leaves_the_cell_empty_when_the_file_is_absent() {
-        let base_dir = unique_temp_dir("resolve-tok-absent");
+        let dir = crate::test_dir::test_dir();
+        let base_dir = dir.path();
         let cell: Arc<OnceCell<Arc<tokenizers::Tokenizer>>> = Arc::new(OnceCell::new());
-        let chunker = resolve_tokenizer_and_chunker(&base_dir, &cell, crate::memory::embedding::model_download::load_tokenizer);
+        let chunker = resolve_tokenizer_and_chunker(base_dir, &cell, crate::memory::embedding::model_download::load_tokenizer);
 
         assert!(cell.get().is_none(), "no tokenizer.json on disk must leave the cell empty");
         assert!(chunker.tokenizer_ptr().is_none(), "the chunker must be running the byte fallback");
 
-        std::fs::remove_dir_all(&base_dir).ok();
     }
 
     #[test]
     fn a_tokenizer_file_with_another_sha256_is_not_parsed() {
-        let base_dir = unique_temp_dir("resolve-tok-other-sha");
-        write_minimal_tokenizer_fixture(&base_dir);
+        let dir = crate::test_dir::test_dir();
+        let base_dir = dir.path();
+        write_minimal_tokenizer_fixture(base_dir);
 
         let parses = std::cell::Cell::new(0u32);
         let cell: Arc<OnceCell<Arc<tokenizers::Tokenizer>>> = Arc::new(OnceCell::new());
-        let chunker = resolve_tokenizer_and_chunker(&base_dir, &cell, |dir| {
+        let chunker = resolve_tokenizer_and_chunker(base_dir, &cell, |dir| {
             crate::memory::embedding::model_download::load_verified_tokenizer_with(dir, |bytes| {
                 parses.set(parses.get() + 1);
                 tokenizers::Tokenizer::from_bytes(bytes).ok()
@@ -3994,7 +3985,6 @@ mod tests {
         assert!(cell.get().is_none(), "the cell must stay empty");
         assert!(chunker.tokenizer_ptr().is_none(), "the chunker must be running the byte fallback");
 
-        std::fs::remove_dir_all(&base_dir).ok();
     }
 
     // ── Drain decision ───────────────────────────────────────────────────────

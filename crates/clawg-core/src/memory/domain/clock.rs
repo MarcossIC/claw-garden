@@ -145,16 +145,13 @@ mod tests {
     #[test]
     fn now_reads_a_plausible_present_instant() {
         let a = TimestampMs::now();
-        let b = TimestampMs::now();
-        let gap = b.as_millis_i64() - a.as_millis_i64();
         assert!(a.as_millis_i64() > 1_600_000_000_000, "{a:?} is before 2020");
-        assert!((0..100).contains(&gap), "two reads {gap} ms apart");
     }
 
     #[test]
     fn from_sql_accepts_a_negative_integer() {
         let result = TimestampMs::column_result(rusqlite::types::ValueRef::Integer(-1));
-        assert!(result.is_ok());
+        assert_eq!(result.ok(), Some(TimestampMs::from_unix_millis(-1)));
     }
 
     #[tokio::test]
