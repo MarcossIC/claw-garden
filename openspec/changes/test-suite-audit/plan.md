@@ -129,14 +129,15 @@ Sirve a todos los objetivos del producto por igual (se marca el 1): la suite es 
 - **H6.** El número de migraciones esperado en `db.rs:838`, `:3060` y `:3519` MUST salir de `backup::known_migrations().len()`. Lo comprueba `rg -n ', 35\b|== 35|35,' crates/clawg-core/src/memory/store/db.rs`, que después no da ningún conteo de migraciones.
 - **H7.** `backup.rs::a_snapshot_in_a_transaction_says_why_it_failed` MUST afirmar que el mensaje es `could not write the snapshot <ruta>: <causa>`, con la causa tomada de `Error::source`, y que la causa es un error de SQLite. El test de `metrics/store.rs:905` MUST comparar `ErrorCode::ReadOnly`. Ninguno de los dos contiene después un texto de SQLite.
 - **H8.** Ningún archivo de `crates/` nombra una etiqueta de plan (`WAL-1` a `WAL-4`, «plan D2», «D3 says») ni un número de tests en verde. Lo prueba un caso nuevo de `conventions.rs`, `no_source_names_a_plan_label_or_a_test_count`, que falla hoy en `db.rs` y `token_splitter.rs`. El caso no se mira a sí mismo, porque nombra esos patrones.
-- **H9.** Se borran tres tests, y ningún otro:
+- **H9.** Se borran cuatro tests, y ningún otro (el cuarto lo aceptó la persona, ver `Registro`):
   - `events.rs::memory_event_is_send`, que repite el `const _` de `events.rs:150-156`;
   - `events.rs::memory_event_fields_round_trip`, que lee lo que acaba de escribir;
-  - `db.rs::idempotent_migrations_second_open`, cuya promesa ya prueba `db.rs:800-839`.
+  - `db.rs::idempotent_migrations_second_open`, cuya promesa ya prueba `db.rs:800-839`;
+  - `events.rs::sender_dropped_does_not_panic`, que prueba el canal `mpsc` de tokio y no código de clawg. Reemplaza la mitad de H5 que pedía reforzarlo.
 - **H10.** Dado un test que falla en `golden.rs`, en revision-eval, en `worker.rs::tests` o en `eval_api.rs::tests`, entonces no MUST quedar nada suyo en el temp del sistema: cada uno toma su directorio de un guardián que borra en `Drop`.
   - rag-eval usa `TempPath`. clawg-core usa `test_dir()`. revision-eval usa uno propio en su módulo de tests, y `run::scratch_dir()` queda como está, porque lo usa una corrida `--fake` (`main.rs:345`, `:406`, `:485`).
   - Lo comprueba `rg -n 'remove_dir_all|remove_file' <esos módulos de test>`, que después no da ningún borrado al final de un test.
-- **H11.** `a_result_header_names_the_model_contract_and_the_set_hash` MUST conservar sus siete aserciones (`main.rs:700-707`) y el set publicado. Sus distractores MUST ser unas pocas frases escritas en el test, no `openspec/specs/`, y MUST tardar menos de 10 s. Lo comprueba `cargo test -p clawg-eval --bin revision-eval --target-dir target-test a_result_header`, que hoy pasa de 60 s.
+- **H11.** `a_result_header_names_the_model_contract_and_the_set_hash` MUST conservar sus siete aserciones (`main.rs:700-707`) y el set publicado. Sus distractores MUST ser unas pocas frases escritas en el test, no `openspec/specs/`, y MUST tardar menos de 15 s (eran 10 s; la persona aceptó el cambio, ver `Registro`). Lo comprueba `cargo test -p clawg-eval --bin revision-eval --target-dir target-test a_result_header`, que hoy pasa de 60 s.
 - **H13.** Dado un build `testing` con `CLAWG_TEST_HOOK_DEADLINE_MS`, cuando corre `clawg hook`, entonces MUST usar ese plazo en vez de `deadline_of(event)`. Un build sin `testing` MUST ignorarlo. Lo prueban dos tests nuevos de `build_info.rs`, uno por build, como `update_overrides_are_read_only_in_a_test_build` (`build_info.rs:361-388`). `binary.rs::hook_in` MUST fijarlo en 30 000 para cada hook que corre.
 - **H12.** El flake de `metrics.db` (`a_review_saves_its_report_in_the_project`) MUST correrse bajo carga antes de cualquier otro paso, desde la raíz del repositorio y con `CLI` y `CORE` puestos en los binarios que nombra `cargo test -p clawg-cli --test integration --no-run --target-dir target-test` y `cargo test -p clawg-core --lib --no-run --target-dir target-test`:
 
@@ -203,6 +204,19 @@ Un paso, un commit, comprobado con los tests de los archivos que cambia.
 - Paso 8, desviación: revision-eval no usa `TempPath`. Su código exige que el directorio de trabajo se llame con `WORK_DIR_PREFIX` y cuelgue directo del temp (`run.rs:539-554`), y `TempPath` pone su propio nombre. Se agregó `store::fixtures::Owned`, que toma una ruta ya elegida y la borra al soltarse. `scratch_dir()` de producción no cambió.
 - Paso 9, criterio no alcanzado: `a_result_header_names_the_model_contract_and_the_set_hash` bajó de 66,8 s a 10,7 s (tres corridas: 11,16, 10,76 y 10,67 s), con las siete aserciones y el set publicado. Los 10 s de H11 no se alcanzan sin achicar el set publicado, que H11 manda conservar, así que no se achica. Lo que queda es el costo de las 40 cadenas en los cinco brazos.
 - Paso 10: con el reintento, `a_reader_waits_for_a_journal_its_writer_is_removing` pasó 100 de 100 veces con dos corridas enteras de la librería de clawg-core al lado. Antes había fallado 1 de 30 con una sola.
+- H12: `a_review_saves_its_report_in_the_project` pasó 30 de 30 vueltas, con la librería de clawg-core entera al lado (1820 s). Antes había pasado 6 de 6 en la corrida interrumpida. Las 30 corridas de carga también pasaron. El flake de `metrics.db` no se reproduce en local, así que no hay causa que arreglar en este cambio. Queda abierto para el CI de Windows.
+- Revisión del cambio, ronda 1: `clawg review` no corrió. Cursor no tenía cuota para el modelo elegido, para `grok-4.7-high` ni para `auto` (sesiones `f7ef1ff9` y `648a787b`). Como pide el flujo sin la CLI de Cursor, `change-reviewer` toma su lugar. `change-reviewer` dio BLOCKED:
+  - por H12, que todavía corría;
+  - por H11, 10,7 s contra menos de 10 s;
+  - por el cuarto borrado de H5 y H9.
+- 2026-12-19. La persona aceptó 10,7 s para H11, conservando el set publicado (el límite pasa a 15 s), y aceptó dejar borrado `sender_dropped_does_not_panic`.
+- Avisos de la ronda 1, aplicados:
+  - `Owned` hace fallar el test si una ruta sigue tomada, como `TempPath`.
+  - El reintento del journal falla enseguida ante `NotFound`.
+  - El comentario de `wait_for_rows` ya no dice 2 s.
+  - `results_file_accepts_the_date_on_either_side_of_the_run` usa una sola lectura del reloj (`results_file_at`).
+  - La espera de salida del worker de `worker.rs:1444-1450` pasa a 30 s.
+  - La espera de 500 ms de `worker.rs:4514` se queda, porque es lo que prueba que el drenaje corta la espera del reintento.
 
 ## Verificación
 
