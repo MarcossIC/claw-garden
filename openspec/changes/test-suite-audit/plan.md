@@ -181,4 +181,20 @@ Un paso, un commit, comprobado con los tests de los archivos que cambia.
 
 ## Registro
 
+- 2026-12-19. El pedido llegó como objetivo de sesión, y el plan se trató como trabajo autónomo: lo aprueba la revisión. Tres rondas en modo plan, con `clawg review` (sesiones `9558ea37`, `5878c188` y `b8bb11f0`) y `change-reviewer`. Las tres terminaron en BLOCKED.
+- Lo que cambió entre rondas:
+  - Ronda 1. Tres flakes que el plan daba por abiertos ya estaban arreglados (`46ffde8a`, `a7f73375` y `dbb530c4`). `git log -G` no los veía porque el arreglo no tocaba la línea del nombre del test. Se sumó `STOP_DEADLINE`. H4 pasó a un trigger para que se pueda comprobar. Se sacaron de los borrados tres tests de humo que sí cubren algo. H7 conserva el mensaje de clawg.
+  - Ronda 2. Los flakes «still held» ya estaban arreglados (`33323fec`). Entró H13, porque el binario de `binary.rs` es un build `testing`. Se sumaron `api.rs:1105` y `worker.rs:1496`.
+- Al cerrar la ronda 3, todo lo de H1 a H12 quedó sin hallazgos críticos abiertos. Los abiertos son todos de H13 (ver `Verificación`). Por la regla de tres rondas, el plan no se corrige más y vuelve a la persona.
+
 ## Verificación
+
+Hallazgos abiertos de la ronda 3 del plan:
+
+- **CRITICAL (los dos revisores). H13 no prueba que `main.rs:137` aplique el override.** Los dos tests de `build_info.rs` sólo ven la lectura de la variable. Lo probaría un test de `binary.rs` con un hook bloqueado y un override chico, que termine antes de `HOOK_DEADLINE`.
+- **CRITICAL (`change-reviewer`). Es falso que ningún test de `binary.rs` trate del plazo del hook.** Cuatro tests `#[cfg(unix)]` corren `clawg hook` sin `hook_in` y dependen de que el plazo corte una lectura bloqueada: `binary.rs:3364`, `:3399`, `:3435` y `:3471`. La variable tiene que fijarse sólo en `hook_in`, nunca en el `Sandbox`.
+- **WARNING. H13 enuncia tres hechos en un criterio.**
+- **WARNING. `CLAWG_TEST_HOOK_DEADLINE_MS` tiene que documentarse** en `docs/reference/testing.md:11`, junto a los otros overrides de `testing`, y la cerca no lo permite.
+- **WARNING. La confirmación de «still held» de H12 no nombra su comando.**
+- **WARNING. `worker.rs:1444-1446` y `:4524` también esperan 500 ms** y no están en H2b.
+- **SUGGESTION.** La línea de `api.rs` es la 1105, no la 1104. El bucle de H12 es caro: anotar su duración.
