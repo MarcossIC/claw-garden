@@ -647,7 +647,17 @@ fn drive_form(path: &str, windows: bool) -> String {
 /// client writes for the session and asks it to read hold its `session_id` in
 /// their path, and are not listed.
 pub fn outside_reads(calls: &[ToolCall], workdir: &Path, additional: &[String], session_id: Option<&str>) -> Vec<OutsideRead> {
-    outside_reads_on(calls, workdir, additional, session_id, cfg!(windows))
+    let mut found = outside_reads_on(calls, workdir, additional, session_id, cfg!(windows));
+    found.retain(|read| !leads_into(workdir, additional, &read.path));
+    found
+}
+
+/// Whether `path` is a file of `workdir` or of an `additional` directory named
+/// through a link: macOS's `/var` is one to `/private/var`, and a process reads
+/// its working directory back with the link resolved.
+fn leads_into(workdir: &Path, additional: &[String], path: &str) -> bool {
+    let Ok(path) = workdir.join(path).canonicalize() else { return false };
+    std::iter::once(workdir).chain(additional.iter().map(Path::new)).any(|dir| dir.canonicalize().is_ok_and(|dir| path.starts_with(dir)))
 }
 
 fn outside_reads_on(calls: &[ToolCall], workdir: &Path, additional: &[String], session_id: Option<&str>, windows: bool) -> Vec<OutsideRead> {
@@ -2502,6 +2512,23 @@ mod tests {
         let paths = |windows| -> Vec<String> { outside_reads_on(&calls, work, &[], Some("s1"), windows).into_iter().map(|r| r.path).collect() };
         assert_eq!(paths(true), ["/d/other"], "on Windows /c/ is the drive c:");
         assert_eq!(paths(false).len(), 3, "elsewhere /c/ is a directory of its own");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_inside_the_working_directory_through_a_link_is_not_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, link) = (dir.path().join("work"), dir.path().join("link"));
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join("a.py"), "x = 1\n").unwrap();
+        std::fs::write(dir.path().join("b.py"), "x = 1\n").unwrap();
+        std::os::unix::fs::symlink(&work, &link).unwrap();
+        let outside = dir.path().join("b.py");
+        for (ran_in, named) in [(&work, &link), (&link, &work)] {
+            let calls = calls_of("s1", &[("Read", json!({"file_path": named.join("a.py")}), false), ("Read", json!({"file_path": outside}), false)]);
+            let found: Vec<String> = outside_reads(&calls, ran_in, &[], Some("s1")).into_iter().map(|r| r.path).collect();
+            assert_eq!(found, [outside.to_str().unwrap()], "ran in {}", ran_in.display());
+        }
     }
 
     #[test]
