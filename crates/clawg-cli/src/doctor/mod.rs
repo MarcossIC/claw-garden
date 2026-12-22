@@ -320,16 +320,23 @@ fn instruction_files() -> Vec<(PathBuf, String)> {
     let home = clawg_core::paths::home_dir();
     let user = crate::setup::locations(home.as_deref(), std::env::var_os("CLAUDE_CONFIG_DIR")).ok().map(|(_, _, md)| md);
     let here = std::env::current_dir().ok().into_iter().flat_map(|dir| [dir.join("CLAUDE.md"), dir.join(".claude").join("CLAUDE.md")]);
+    read_each_once(user.into_iter().chain(here))
+}
+
+/// The files that read, each once and under the first path that named it.
+fn read_each_once(paths: impl Iterator<Item = PathBuf>) -> Vec<(PathBuf, String)> {
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut files = Vec::new();
-    for path in user.into_iter().chain(here) {
-        if seen.contains(&path) {
+    for path in paths {
+        // A home behind a symlink and the current folder spell one file two ways.
+        let file = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen.contains(&file) {
             continue;
         }
         if let Ok(text) = std::fs::read_to_string(&path) {
-            files.push((path.clone(), text));
+            files.push((path, text));
         }
-        seen.push(path);
+        seen.push(file);
     }
     files
 }
@@ -466,6 +473,19 @@ mod tests {
     fn present(names: &[&str]) -> impl Fn(&Path) -> bool {
         let files: Vec<PathBuf> = names.iter().map(|n| exe(n)).collect();
         move |p| files.iter().any(|f| f == p)
+    }
+
+    #[test]
+    fn a_file_two_paths_reach_is_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let direct = dir.path().join("CLAUDE.md");
+        std::fs::write(&direct, "text").unwrap();
+        let roundabout = dir.path().join("sub").join("..").join("CLAUDE.md");
+
+        let files = read_each_once([direct.clone(), roundabout].into_iter());
+
+        assert_eq!(files, [(direct, "text".to_string())]);
     }
 
     #[test]
