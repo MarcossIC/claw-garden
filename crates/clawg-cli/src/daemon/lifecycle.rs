@@ -169,7 +169,8 @@ pub fn read_otlp_secret(base_dir: &Path) -> Option<String> {
 }
 
 /// Writes `<base_dir>/otlp-token`, owner-only like `token`. Unlike it, the
-/// daemon never removes it: the client's settings name it for good.
+/// daemon never removes it: the client's settings name it until setup takes
+/// both away.
 pub fn write_otlp_secret(base_dir: &Path, secret: &str) -> Result<(), LifecycleError> {
     clawg_core::private_dir::ensure_private_dir(base_dir).map_err(io_err(base_dir))?;
     let path = otlp_secret_file(base_dir);

@@ -270,7 +270,15 @@ pub fn plan(state: &State, mode: Mode) -> Result<Plan, SetupError> {
 
     let (hooks, settings, hooks_changed) = hooks_in(&state.settings, exe, state.profile, mode)?;
     let (telemetry, settings_step) = match settings {
-        None => (telemetry::TelemetryPlan { step: telemetry::TelemetryStep::Absent, secret: None, remember_off: None }, FileStep::Unchanged),
+        None => {
+            let absent = telemetry::TelemetryPlan {
+                step: telemetry::TelemetryStep::Absent,
+                secret: None,
+                forget_secret: state.telemetry.secret.is_some(),
+                remember_off: None,
+            };
+            (absent, FileStep::Unchanged)
+        }
         Some(mut settings) => {
             let before = settings.clone();
             let install = mode == Mode::Install;
@@ -1163,7 +1171,8 @@ fn link_target(path: &Path) -> std::io::Result<Option<PathBuf>> {
 /// Puts `text` in `path` through a temporary file beside it and a rename, so
 /// a reader sees the old file or the new one and never half of it. The
 /// temporary file has the mode of the file it replaces from the moment it
-/// exists, and reaches the disk before the rename.
+/// exists, and reaches the disk before the rename. A text with the telemetry
+/// secret is its owner's alone: the group and the rest lose what they had.
 fn replace(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -1171,7 +1180,11 @@ fn replace(path: &Path, text: &str) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".clawg-tmp");
     let tmp = PathBuf::from(tmp);
-    let mut out = create_fresh(&tmp, mode_of(path))?;
+    let mode = match mode_of(path) {
+        found if !telemetry::holds_secret(text) => found,
+        found => Some(found.unwrap_or(0o600) & 0o700),
+    };
+    let mut out = create_fresh(&tmp, mode)?;
     out.write_all(text.as_bytes())?;
     out.sync_all()?;
     drop(out);
@@ -1584,8 +1597,58 @@ mod tests {
 
         let plan = plan(&s, Mode::Install).unwrap();
 
-        assert_eq!(plan.telemetry, telemetry::TelemetryPlan { step: telemetry::TelemetryStep::Off, secret: None, remember_off: None });
+        let off = telemetry::TelemetryPlan { step: telemetry::TelemetryStep::Off, secret: None, forget_secret: false, remember_off: None };
+        assert_eq!(plan.telemetry, off);
         assert!(settings_of(&plan.settings).get("env").is_none());
+    }
+
+    #[test]
+    fn a_blank_bearer_is_no_secret_to_recover() {
+        for (found, kept) in [("", SECRET), ("  ", SECRET), ("recovered-0123", "recovered-0123")] {
+            let mut env = telemetry_env();
+            env["OTEL_EXPORTER_OTLP_LOGS_HEADERS"] = format!("Authorization=Bearer {found}").into();
+            let before = serde_json::json!({ "env": env }).to_string();
+
+            let plan = plan(&state(None, Some(&before), None), Mode::Install).unwrap();
+
+            assert_eq!(plan.telemetry.secret.as_deref(), Some(kept), "{found:?}: written to the data directory");
+            let header = settings_of(&plan.settings)["env"]["OTEL_EXPORTER_OTLP_LOGS_HEADERS"].clone();
+            assert_eq!(header, format!("Authorization=Bearer {kept}"), "{found:?}");
+            let removed = super::plan(&state(None, Some(&before), None), Mode::Remove).unwrap();
+            assert!(settings_of(&removed.settings).get("env").is_none(), "{found:?}: none of it stays behind");
+        }
+    }
+
+    #[test]
+    fn turning_the_telemetry_off_or_removing_takes_the_secret_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = plan(&state(None, None, None), Mode::Install).unwrap();
+        assert!(!on.telemetry.forget_secret);
+        let mut off = telemetry_kept(state(None, Some(written(&on.settings)), None));
+        off.telemetry.asked = Some(false);
+        let removed = telemetry_kept(state(None, Some(written(&on.settings)), None));
+        let no_settings = telemetry_kept(state(None, None, None));
+        for (s, mode) in [(off, Mode::Install), (removed, Mode::Remove), (no_settings, Mode::Remove)] {
+            assert!(telemetry::apply(&on.telemetry, dir.path()).is_empty());
+            assert!(telemetry::Telemetry::read(dir.path(), None).secret.is_some());
+
+            let plan = plan(&s, mode).unwrap();
+            assert!(telemetry::apply(&plan.telemetry, dir.path()).is_empty());
+
+            assert_eq!(telemetry::Telemetry::read(dir.path(), None).secret, None, "a copy of the settings opens nothing");
+            assert!(telemetry::apply(&plan.telemetry, dir.path()).is_empty(), "gone already is no failure");
+        }
+    }
+
+    #[test]
+    fn the_other_profiles_telemetry_keeps_its_secret() {
+        let on = plan(&state(None, None, None), Mode::Install).unwrap();
+        let mut s = telemetry_kept(state(None, Some(written(&on.settings)), None));
+        s.telemetry.asked = Some(true);
+        assert!(!plan(&s, Mode::Install).unwrap().telemetry.forget_secret, "still on");
+        assert!(telemetry::holds_secret(written(&on.settings)));
+        assert!(!telemetry::holds_secret(r#"{"env":{"OTEL_EXPORTER_OTLP_LOGS_HEADERS":"Authorization=Bearer x"}}"#), "someone else's");
+        assert!(!telemetry::holds_secret("Use tabs.\n"));
     }
 
     #[test]
@@ -1605,7 +1668,12 @@ mod tests {
     fn the_telemetry_choice_is_kept_apart_from_the_preferences() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let off = telemetry::TelemetryPlan { step: telemetry::TelemetryStep::Removed, secret: Some(SECRET.into()), remember_off: Some(true) };
+        let off = telemetry::TelemetryPlan {
+            step: telemetry::TelemetryStep::Removed,
+            secret: Some(SECRET.into()),
+            forget_secret: false,
+            remember_off: Some(true),
+        };
 
         assert!(telemetry::apply(&off, &data).is_empty());
 
@@ -2523,13 +2591,35 @@ mod tests {
 
         let (text, code) = run_in(state_in(&config, Some(&planned_server_json())), Mode::Install, false, None, &data, 0).unwrap();
         assert_eq!(code, 0, "{text}");
-        assert_eq!(mode(&config.join("settings.json")), 0o640);
+        assert_eq!(mode(&config.join("settings.json")), 0o600, "it names the telemetry secret now");
         assert_eq!(mode(&config.join("CLAUDE.md")), 0o600);
         let copies: Vec<PathBuf> = std::fs::read_dir(data.join("backups").join("setup")).unwrap().map(|e| e.unwrap().path()).collect();
         assert_eq!(copies.len(), 2, "{copies:?}");
         for copy in copies {
             assert_eq!(mode(&copy), 0o600, "{}", copy.display());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_settings_with_the_telemetry_secret_lose_their_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, data) = (dir.path().join("config"), dir.path().join("data"));
+        std::fs::create_dir_all(&config).unwrap();
+        let settings = config.join("settings.json");
+        let server = planned_server_json();
+
+        let (text, code) = run_in(state_in(&config, Some(&server)), Mode::Install, false, None, &data, 0).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(mode(&settings), 0o600, "a new file with the secret");
+
+        std::fs::write(&settings, r#"{"theme":"dark"}"#).unwrap();
+        chmod(&settings, 0o644);
+        let mut s = state_in(&config, Some(&server));
+        s.telemetry.asked = Some(false);
+        let (text, code) = run_in(s, Mode::Install, false, None, &data, 1).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(mode(&settings), 0o644, "without it the mode stays");
     }
 
     #[cfg(unix)]

@@ -112,7 +112,7 @@ Una segunda corrida sobre el estado que dejó la primera MUST NOT escribir nada.
 
 ## R7. Escritura y reporte
 
-Cada archivo MUST escribirse por un temporal en el directorio del archivo real y un `rename` (`write_file`, `setup.rs:853`; `replace`, `setup.rs:892`). Si la ruta es un enlace simbólico, el archivo real es su destino resuelto (`link_target`, `setup.rs:881`), y el enlace MUST seguir siendo enlace; borrar un archivo enlazado (un `CLAUDE.md` que sólo tenía el bloque) MUST dejarlo vacío en lugar de quitar el enlace o el destino, y un enlace roto MUST reportarse como un archivo que no se pudo escribir, sin tocarlo. En Unix, el temporal de un archivo que existía MUST tener el modo del archivo real desde que se crea (`create_fresh`, `setup.rs:921`). El temporal MUST sincronizarse a disco antes del `rename`. Un archivo que existía MUST copiarse antes a `<data>/backups/setup/<nombre>-<yyyyMMddHHmmssfff>`, con modo 0600 en Unix, y el reporte MUST nombrar la copia. Después de cada copia, MUST conservarse sólo las 5 más recientes de ese nombre (`KEPT_COPIES`, `setup.rs:55`; la elección es `stale_copies`, `setup.rs:812`, pura sobre los nombres), el reporte MUST nombrar cada copia borrada, y las copias de otro nombre y cualquier otro archivo del directorio MUST NOT tocarse. Un paso que falla no detiene los otros (`apply`, `setup.rs:759`). El reporte (`report`, `setup.rs:947`) da un renglón por paso, en el idioma preferido del perfil que `read_state` lee en `State.language` (en inglés sin preferencia; [`specs/preferences`](../preferences/spec.md), CL2 y CL3), con los comandos, las rutas y los nombres de servidor y de evento tal cual, y el código de salida MUST ser 1 ante un conflicto, el paso manual sin `claude`, un `claude` que falló, un archivo que no se pudo escribir o una copia que no se pudo borrar, y 0 si no.
+Cada archivo MUST escribirse por un temporal en el directorio del archivo real y un `rename` (`write_file`, `setup.rs:853`; `replace`, `setup.rs:892`). Si la ruta es un enlace simbólico, el archivo real es su destino resuelto (`link_target`, `setup.rs:881`), y el enlace MUST seguir siendo enlace; borrar un archivo enlazado (un `CLAUDE.md` que sólo tenía el bloque) MUST dejarlo vacío en lugar de quitar el enlace o el destino, y un enlace roto MUST reportarse como un archivo que no se pudo escribir, sin tocarlo. En Unix, el temporal de un archivo que existía MUST tener el modo del archivo real desde que se crea (`create_fresh`, `setup.rs:921`), menos los permisos que TU1 quita a un `settings.json` con el secreto de la telemetría. El temporal MUST sincronizarse a disco antes del `rename`. Un archivo que existía MUST copiarse antes a `<data>/backups/setup/<nombre>-<yyyyMMddHHmmssfff>`, con modo 0600 en Unix, y el reporte MUST nombrar la copia. Después de cada copia, MUST conservarse sólo las 5 más recientes de ese nombre (`KEPT_COPIES`, `setup.rs:55`; la elección es `stale_copies`, `setup.rs:812`, pura sobre los nombres), el reporte MUST nombrar cada copia borrada, y las copias de otro nombre y cualquier otro archivo del directorio MUST NOT tocarse. Un paso que falla no detiene los otros (`apply`, `setup.rs:759`). El reporte (`report`, `setup.rs:947`) da un renglón por paso, en el idioma preferido del perfil que `read_state` lee en `State.language` (en inglés sin preferencia; [`specs/preferences`](../preferences/spec.md), CL2 y CL3), con los comandos, las rutas y los nombres de servidor y de evento tal cual, y el código de salida MUST ser 1 ante un conflicto, el paso manual sin `claude`, un `claude` que falló, un archivo que no se pudo escribir o una copia que no se pudo borrar, y 0 si no.
 
 #### Escenario: un `settings.json` enlazado
 - GIVEN `settings.json` como enlace simbólico a un archivo de otro directorio, con modo 0600
@@ -148,7 +148,12 @@ daemon del perfil ([`specs/usage`](../usage/spec.md), U11):
 y `OTEL_EXPORTER_OTLP_LOGS_HEADERS=Authorization=Bearer <secreto>`, con el
 secreto de `<data>/otlp-token`, que crea `0600` en Unix cuando falta
 (`crates/clawg-cli/src/setup/telemetry.rs`). Conserva el orden y las claves
-ajenas de `env`, y el reporte da un renglón para ellas.
+ajenas de `env`, y el reporte da un renglón para ellas. Sin ese archivo, el
+secreto se recupera de las variables del perfil; uno vacío o en blanco MUST
+descartarse y escribirse uno nuevo. En Unix, el `settings.json` que se escribe
+con el secreto MUST quedar sólo para su dueño: pierde los permisos del grupo y
+de los demás, también si es el destino de un enlace, y uno nuevo se crea
+`0600`.
 
 - Las variables son del perfil cuando el endpoint es el de su daemon: sólo
   entonces se reescriben o se quitan. Si el endpoint es el del otro perfil,
@@ -162,6 +167,10 @@ ajenas de `env`, y el reporte da un renglón para ellas.
   archivo. Sin la opción se mantiene lo elegido antes, y sin elección se
   escriben. La elección no va en `preferences.json`, que un clawg anterior
   rechaza entero si encuentra una clave que no conoce.
+- `--telemetry off` y `--remove` MUST borrar también `<data>/otlp-token`,
+  salvo que las variables sean del otro perfil: sin ese archivo el daemon
+  responde 401, así que el secreto que haya quedado en una copia de
+  `settings.json` deja de servir. Volver a encenderla escribe uno nuevo.
 - `--remove` MUST quitar las variables del perfil, y `env` si queda vacío.
   `--remove` y `--telemetry off` MUST dejar `CLAUDE_CODE_ENABLE_TELEMETRY`
   cuando `env` tiene otra variable `OTEL_` que no es de setup: esa llave

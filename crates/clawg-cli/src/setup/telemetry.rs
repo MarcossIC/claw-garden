@@ -79,12 +79,14 @@ pub enum TelemetryStep {
 }
 
 /// What setup does to the telemetry: the step, the secret to write to the
-/// data directory and whether to remember it off (`Some(true)`), forget
-/// that (`Some(false)`) or leave the choice as it is.
+/// data directory or whether to take away the one there, and whether to
+/// remember it off (`Some(true)`), forget that (`Some(false)`) or leave the
+/// choice as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TelemetryPlan {
     pub step: TelemetryStep,
     pub secret: Option<String>,
+    pub forget_secret: bool,
     pub remember_off: Option<bool>,
 }
 
@@ -108,6 +110,12 @@ fn values(profile: Profile, secret: &str) -> [(&'static str, String); 5] {
 pub(crate) fn endpoint_in(text: &str) -> Option<String> {
     let settings: Value = serde_json::from_str(text).ok()?;
     settings.get("env")?.get(ENDPOINT)?.as_str().map(str::to_string)
+}
+
+/// Whether `text`, a file setup writes, names the secret of a profile's
+/// receiver.
+pub(crate) fn holds_secret(text: &str) -> bool {
+    endpoint_in(text).is_some_and(|to| [Profile::Dev, Profile::Prod].map(endpoint).contains(&to))
 }
 
 /// Plans the variables in `settings`, changing it when they change. Only
@@ -134,10 +142,14 @@ pub fn plan(
     };
     let remember_off = telemetry.asked.filter(|_| install).map(|on| !on);
     if found(ENDPOINT) == Some(endpoint(other)) {
-        return Ok(TelemetryPlan { step: TelemetryStep::OtherProfile(other.as_str()), secret: None, remember_off });
+        return Ok(TelemetryPlan { step: TelemetryStep::OtherProfile(other.as_str()), secret: None, forget_secret: false, remember_off });
     }
     let ours = found(ENDPOINT) == Some(endpoint(profile));
-    let from_settings = found(HEADERS).filter(|_| ours).and_then(|h| h.strip_prefix(BEARER).map(str::to_string));
+    // A blank one would be read back as no secret, and every export refused.
+    let from_settings = found(HEADERS)
+        .filter(|_| ours)
+        .and_then(|h| h.strip_prefix(BEARER).map(str::to_string))
+        .filter(|secret| !secret.trim().is_empty());
     let secret = telemetry.secret.clone().or(from_settings).unwrap_or_else(|| telemetry.fresh_secret.clone());
     let planned = values(profile, &secret);
 
@@ -153,32 +165,37 @@ pub fn plan(
             conflicts.push((ANY_ENDPOINT, any));
         }
         if !conflicts.is_empty() {
-            return Ok(TelemetryPlan { step: TelemetryStep::Conflict(conflicts), secret: None, remember_off });
+            return Ok(TelemetryPlan { step: TelemetryStep::Conflict(conflicts), secret: None, forget_secret: false, remember_off });
         }
         let missing: Vec<&(&str, String)> =
             planned.iter().filter(|(name, value)| found(name).as_ref() != Some(value)).collect();
         let to_write = telemetry.secret.is_none().then_some(secret.clone());
         if missing.is_empty() {
-            return Ok(TelemetryPlan { step: TelemetryStep::Unchanged, secret: to_write, remember_off });
+            return Ok(TelemetryPlan { step: TelemetryStep::Unchanged, secret: to_write, forget_secret: false, remember_off });
         }
         let mut env = env;
         for (name, value) in missing {
             env.insert((*name).to_string(), Value::String(value.clone()));
         }
         settings.insert("env".into(), Value::Object(env));
-        return Ok(TelemetryPlan { step: TelemetryStep::Added, secret: to_write, remember_off });
+        return Ok(TelemetryPlan { step: TelemetryStep::Added, secret: to_write, forget_secret: false, remember_off });
     }
+    // Nothing of this profile's names it from here on, and without the file
+    // the daemon refuses whatever a copy of the settings still holds.
+    let forget_secret = telemetry.secret.is_some();
 
     let idle = if install { TelemetryStep::Off } else { TelemetryStep::Absent };
     if !ours {
-        return Ok(TelemetryPlan { step: idle, secret: None, remember_off });
+        return Ok(TelemetryPlan { step: idle, secret: None, forget_secret, remember_off });
     }
     // The switch turns every signal on, so another `OTEL_` variable of the
     // user's says it was theirs before setup wrote the rest.
     let shared_switch = env.keys().any(|name| name.starts_with("OTEL_") && !planned.iter().any(|(own, _)| own == name));
+    // Whatever secret the header holds, it is of this profile's endpoint.
+    let bearer = |name: &str| name == HEADERS && found(name).is_some_and(|h| h.starts_with(BEARER));
     let setups: Vec<&str> = planned
         .iter()
-        .filter(|(name, value)| found(name).as_ref() == Some(value))
+        .filter(|(name, value)| found(name).as_ref() == Some(value) || bearer(name))
         .filter(|(name, _)| !(*name == ENABLE && shared_switch))
         .map(|(name, _)| *name)
         .collect();
@@ -191,16 +208,26 @@ pub fn plan(
     } else {
         settings.insert("env".into(), Value::Object(env));
     }
-    Ok(TelemetryPlan { step: TelemetryStep::Removed, secret: None, remember_off })
+    Ok(TelemetryPlan { step: TelemetryStep::Removed, secret: None, forget_secret, remember_off })
 }
 
 /// Writes what the plan keeps in the data directory: the secret, before the
-/// settings that name it, and the choice. Each failure, as a line.
+/// settings that name it, or its removal, and the choice. Each failure, as a
+/// line.
 pub fn apply(plan: &TelemetryPlan, base_dir: &Path) -> Vec<String> {
     let mut failures = Vec::new();
     if let Some(secret) = &plan.secret {
         if let Err(e) = crate::daemon::lifecycle::write_otlp_secret(base_dir, secret) {
             failures.push(e.to_string());
+        }
+    }
+    if plan.forget_secret {
+        let secret = clawg_core::paths::otlp_secret_file(base_dir);
+        match std::fs::remove_file(&secret) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                failures.push(format!("cannot take the telemetry secret away, {}: {e}", secret.display()));
+            }
+            _ => {}
         }
     }
     let marker = usage_telemetry_off_file(base_dir);
@@ -223,7 +250,7 @@ const OFF_NOTE: &str = "clawg setup claude-code --telemetry off was chosen; --te
 
 /// Whether the plan writes nothing in the data directory.
 pub fn keeps_nothing(plan: &TelemetryPlan) -> bool {
-    plan.secret.is_none() && plan.remember_off.is_none()
+    plan.secret.is_none() && !plan.forget_secret && plan.remember_off.is_none()
 }
 
 /// The report's line on the telemetry in the settings file at `path`, and
