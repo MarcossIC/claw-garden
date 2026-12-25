@@ -282,8 +282,10 @@ impl Named {
         if self.0 { [" instructions |", " --- |"] } else { ["", ""] }
     }
 
+    /// A run without instructions reads `(none)`, which no file of
+    /// instructions can be named: `-` could be one.
     fn cell(&self, instructions: &Option<String>) -> String {
-        if self.0 { format!(" {} |", instructions.as_deref().unwrap_or("-")) } else { String::new() }
+        if self.0 { format!(" {} |", instructions.as_deref().unwrap_or("(none)")) } else { String::new() }
     }
 }
 
@@ -1118,9 +1120,13 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[0].ends_with("| facts used | instructions |"), "{text}");
         assert!(lines[1].ends_with("| ---: | --- |"), "{text}");
-        assert!(lines[2].starts_with("| short | K1 | a3 | split | 0 | 2 | 0 | 0/2 |") && lines[2].ends_with("| - |"), "{text}");
+        assert!(lines[2].starts_with("| short | K1 | a3 | split | 0 | 2 | 0 | 0/2 |") && lines[2].ends_with("| (none) |"), "{text}");
         assert!(lines[3].starts_with("| short | K1 | a3 | split | 0 | 1 | 0 | 1/1 |") && lines[3].ends_with("| search-list |"), "{text}");
         assert!(lines[4].starts_with("| short | K1 | a3 | split | 0 | 2 | 0 | 1/2 |") && lines[4].ends_with("| search-plain |"), "{text}");
+
+        let dash = render(&aggregate(&[with(None, true), with(Some("-"), true)]));
+        let last: Vec<&str> = dash.lines().skip(2).take(2).filter_map(|l| l.rsplit(" | ").next()).collect();
+        assert_eq!(last, ["(none) |", "- |"], "instructions named `-` are told apart from none");
 
         let plain = render(&aggregate(&[with(None, true)]));
         assert!(!plain.contains("instructions"), "a table of runs without instructions is the table it was: {plain}");
@@ -1238,7 +1244,7 @@ mod tests {
         let text = render_pairs(&found);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[0].ends_with("| rereads of the continued | instructions |"), "{text}");
-        assert!(lines[2].starts_with("| relay | a3 | 2 |") && lines[2].ends_with("| - |"), "{text}");
+        assert!(lines[2].starts_with("| relay | a3 | 2 |") && lines[2].ends_with("| (none) |"), "{text}");
         assert!(lines[3].starts_with("| relay | a3 | 2 |") && lines[3].ends_with("| continuity |"), "{text}");
 
         let plain = render_pairs(&pairs(&named("r1", None, (true, true))));
