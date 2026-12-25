@@ -1863,6 +1863,8 @@ Una corrida paga MUST negarse, antes de preparar nada, si `--claude-version` es 
 
 El registro de cada sesión MUST llevar `outside_reads`: las llamadas, las de los subagentes incluidas, que leen fuera del directorio de trabajo y de los directorios adicionales del plan. Leen una ruta: `Read` por `file_path`; `Grep` y `Glob` por `path`, y por `pattern` cuando es una ruta absoluta; `LSP` por su archivo; y `Bash` por cada palabra de su comando que es una ruta absoluta (empieza con `/`, `~` o una letra de unidad) o tiene `..`. Una ruta relativa se resuelve desde el directorio de trabajo, y todas se comparan resueltas, sin importar separadores ni mayúsculas. Cada una MUST llevar la herramienta, la ruta y si el cliente la negó (su resultado vino marcado como error). Una ruta que contiene el `session_id` del `init` de la sesión MUST no listarse: son archivos que el cliente escribe para esa sesión y le pide leer.
 
+Las rutas se comparan como texto, sin seguir enlaces: una corrida se puede puntuar mucho después, cuando un enlace ya lleva a otro lado. Para que el directorio de trabajo nombrado con sus enlaces resueltos no cuente como fuera (en macOS `/var` es un enlace a `/private/var`), `run.json` MUST registrar en `resolved_dirs`, antes de correr, ese nombre del directorio de trabajo y de los adicionales, y una lectura bajo uno de ellos MUST no listarse. Una corrida sin `resolved_dirs` conserva listadas las lecturas que llegaron por un enlace.
+
 Una lectura fuera que el cliente no negó es el artefacto `read_outside` (AS21); una negada se lista y no lo es.
 
 ##### Escenario: tres lecturas
@@ -1870,7 +1872,7 @@ Una lectura fuera que el cliente no negó es el artefacto `read_outside` (AS21);
 - WHEN se puntúa
 - THEN `outside_reads` lista las dos primeras, la segunda negada, y `result.json` lleva `read_outside` sólo por la primera
 
-**Tests:** `a_read_outside_the_working_directory_is_listed_whatever_the_tool`, `a_denied_read_outside_is_listed_and_is_no_artifact`, `the_files_the_client_writes_for_the_session_are_not_outside` (`run.rs`).
+**Tests:** `a_read_outside_the_working_directory_is_listed_whatever_the_tool`, `a_denied_read_outside_is_listed_and_is_no_artifact`, `the_files_the_client_writes_for_the_session_are_not_outside`, `the_resolved_working_directory_is_taken_before_the_run`, `a_link_changed_after_the_run_takes_no_read_away` (`run.rs`).
 
 ### AS18. Los intentos de un comando (modifica AS3)
 

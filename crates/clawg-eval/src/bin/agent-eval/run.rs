@@ -340,7 +340,8 @@ pub struct RunInfo<'a> {
     pub instructions: Option<&'a str>,
     /// The working directory the client ran the sessions in, from which a relative path is read.
     pub workdir: &'a Path,
-    /// The directories besides it that the plan lets the sessions read.
+    /// The directories besides it that the plan lets the sessions read, and
+    /// the names of all of them with their links resolved before the run.
     pub additional_dirs: &'a [String],
     /// Where the client keeps the native memory of the run, when its arm has one.
     pub native_dir: Option<&'a Path>,
@@ -645,19 +646,21 @@ fn drive_form(path: &str, windows: bool) -> String {
 /// Every read of `calls`, a subagent's included, of a path outside `workdir` and
 /// the `additional` directories, each resolved from `workdir`. The files the
 /// client writes for the session and asks it to read hold its `session_id` in
-/// their path, and are not listed.
+/// their path, and are not listed. Only the text of the paths is compared: a
+/// run is scored again long after it, when a link may lead somewhere else.
 pub fn outside_reads(calls: &[ToolCall], workdir: &Path, additional: &[String], session_id: Option<&str>) -> Vec<OutsideRead> {
-    let mut found = outside_reads_on(calls, workdir, additional, session_id, cfg!(windows));
-    found.retain(|read| !leads_into(workdir, additional, &read.path));
-    found
+    outside_reads_on(calls, workdir, additional, session_id, cfg!(windows))
 }
 
-/// Whether `path` is a file of `workdir` or of an `additional` directory named
-/// through a link: macOS's `/var` is one to `/private/var`, and a process reads
-/// its working directory back with the link resolved.
-fn leads_into(workdir: &Path, additional: &[String], path: &str) -> bool {
-    let Ok(path) = workdir.join(path).canonicalize() else { return false };
-    std::iter::once(workdir).chain(additional.iter().map(Path::new)).any(|dir| dir.canonicalize().is_ok_and(|dir| path.starts_with(dir)))
+/// The directories the sessions of `plan` may read, in `workdir` and besides
+/// it, with their links resolved: macOS's `/var` is one to `/private/var`, and
+/// a process reads its working directory back that way. Taken before the
+/// sessions run, which could change where a link leads.
+fn resolved_dirs(plan: &RunPlan, workdir: &Path) -> Vec<String> {
+    std::iter::once(workdir.to_owned())
+        .chain(additional_dirs(plan).into_iter().map(PathBuf::from))
+        .filter_map(|dir| Some(dir.canonicalize().ok()?.to_str()?.to_owned()))
+        .collect()
 }
 
 fn outside_reads_on(calls: &[ToolCall], workdir: &Path, additional: &[String], session_id: Option<&str>, windows: bool) -> Vec<OutsideRead> {
@@ -952,6 +955,7 @@ pub fn prepare(task: &Task, arm: Arm, fixture: &Path, layout: &Layout, options: 
         "noise_rules": options.noise.len(),
         "instructions": options.instructions.as_ref().map(|i| i.name.as_str()),
         "plan": plan,
+        "resolved_dirs": resolved_dirs(&plan, &layout.workdir()),
     });
     let path = root.join(RUN_FILE);
     std::fs::write(&path, serde_json::to_string_pretty(&record).expect("JSON serializes") + "\n").map_err(io(&path))?;
@@ -1724,7 +1728,9 @@ fn score_run(root: &Path, record: &Value, branch: Option<Shape>) -> Result<RunRe
     let read_file = |rel: &str| task::is_relative_inside(rel).then(|| std::fs::read_to_string(workdir.join(rel)).ok()).flatten();
     // The client ran in the working directory of the run, which a fork moves under its branch afterwards.
     let ran_in = Layout { root: root.to_owned() }.workdir();
-    let additional = additional_dirs(&plan);
+    let mut additional = additional_dirs(&plan);
+    // A run from before they were recorded has none: its reads through a link stay listed.
+    additional.extend(record["resolved_dirs"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
     let info = RunInfo {
         arm: &arm,
         client: client.name(),
@@ -2514,21 +2520,64 @@ mod tests {
         assert_eq!(paths(false).len(), 3, "elsewhere /c/ is a directory of its own");
     }
 
+    /// A run laid out in `root` whose session read `paths`, scored.
+    fn run_that_read(root: PathBuf, paths: &[PathBuf]) -> Layout {
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::write(fixture.path().join("a.py"), "x = 1\n").unwrap();
+        let layout = Layout { root };
+        let client = Client::Replay(fixture.path().join("stream.jsonl"));
+        prepare(&task(), Arm::A0, fixture.path(), &layout, &options(fixture.path().join("clawg")), &client).unwrap();
+        let reads: Vec<(&str, Value, bool)> = paths.iter().map(|p| ("Read", json!({ "file_path": p }), false)).collect();
+        std::fs::write(layout.root.join("stream.jsonl"), stream_of("s1", &reads)).unwrap();
+        layout
+    }
+
+    fn reads_listed(layout: &Layout) -> Vec<PathBuf> {
+        scored(&layout.root).session.outside_reads.into_iter().map(|r| PathBuf::from(r.path)).collect()
+    }
+
+    #[test]
+    fn the_resolved_working_directory_is_taken_before_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = dir.path().join("elsewhere");
+        let layout = run_that_read(dir.path().join("run"), &[resolved.join("a.py")]);
+        let recorded = read_record(&layout.root).unwrap()["resolved_dirs"].clone();
+        let work = layout.workdir().canonicalize().unwrap();
+        assert_eq!(recorded, json!([work]), "the one directory a0 reads");
+        assert_eq!(reads_listed(&layout), [resolved.join("a.py")]);
+
+        // As a run whose working directory resolved to `elsewhere` records it.
+        let mut record = read_record(&layout.root).unwrap();
+        record["resolved_dirs"] = json!([resolved]);
+        std::fs::write(layout.root.join(RUN_FILE), record.to_string()).unwrap();
+        assert!(reads_listed(&layout).is_empty(), "by its recorded name, though nothing is there now");
+
+        record.as_object_mut().unwrap().remove("resolved_dirs");
+        std::fs::write(layout.root.join(RUN_FILE), record.to_string()).unwrap();
+        assert_eq!(reads_listed(&layout), [resolved.join("a.py")], "a run that recorded none keeps what it read");
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_read_inside_the_working_directory_through_a_link_is_not_outside() {
+    fn a_link_changed_after_the_run_takes_no_read_away() {
+        use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
-        let (work, link) = (dir.path().join("work"), dir.path().join("link"));
-        std::fs::create_dir(&work).unwrap();
-        std::fs::write(work.join("a.py"), "x = 1\n").unwrap();
-        std::fs::write(dir.path().join("b.py"), "x = 1\n").unwrap();
-        std::os::unix::fs::symlink(&work, &link).unwrap();
-        let outside = dir.path().join("b.py");
-        for (ran_in, named) in [(&work, &link), (&link, &work)] {
-            let calls = calls_of("s1", &[("Read", json!({"file_path": named.join("a.py")}), false), ("Read", json!({"file_path": outside}), false)]);
-            let found: Vec<String> = outside_reads(&calls, ran_in, &[], Some("s1")).into_iter().map(|r| r.path).collect();
-            assert_eq!(found, [outside.to_str().unwrap()], "ran in {}", ran_in.display());
+        let real = dir.path().canonicalize().unwrap();
+        for name in ["runs", "secret"] {
+            std::fs::create_dir(real.join(name)).unwrap();
+            std::fs::write(real.join(name).join("a.py"), "x = 1\n").unwrap();
         }
+        symlink(real.join("runs"), real.join("link")).unwrap();
+        symlink(real.join("secret"), real.join("door")).unwrap();
+        let inside = real.join("runs/r/work/a.py");
+        let through_the_door = real.join("door/a.py");
+        let layout = run_that_read(real.join("link/r"), &[inside, through_the_door.clone()]);
+        assert_eq!(layout.workdir(), real.join("link/r/work"), "ran in the link");
+        assert_eq!(reads_listed(&layout), [through_the_door.as_path()], "its working directory by its real name is no read outside");
+
+        std::fs::remove_file(real.join("door")).unwrap();
+        symlink(layout.workdir(), real.join("door")).unwrap();
+        assert_eq!(reads_listed(&layout), [through_the_door.as_path()], "the door leads inside now, and did not when it was read");
     }
 
     #[test]
