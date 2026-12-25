@@ -46,9 +46,9 @@ Fuente de verdad del comportamiento actual de `clawg setup <cliente>`: el subcom
 
 ## R1. `clawg setup claude-code`
 
-`clawg setup claude-code [--profile P] [--dry-run] [--remove]` (`Command::Setup`, `crates/clawg-cli/src/cli.rs:289`) MUST resolver el perfil como los otros subcomandos (un build debug MUST rechazar `prod`), MUST rechazar una ruta del binario que no sea absoluta (`exe_text`, que `plan` llama, `setup.rs:253-257`), y MUST NOT abrir el store ni arrancar un daemon. Antes de escribir MUST leer los tres archivos; si uno no se puede leer, no es JSON válido o no tiene la forma que escribe Claude Code (los dos JSON, `parse_object`, `setup.rs:283`), o tiene un marcador sin su par (el `CLAUDE.md`, `find_block`, `setup.rs:612`), MUST fallar sin escribir ninguno.
+`clawg setup claude-code [--profile P] [--dry-run] [--remove]` (`Command::Setup`, `crates/clawg-cli/src/cli.rs:289`) MUST resolver el perfil como los otros subcomandos (un build debug MUST rechazar `prod`), MUST rechazar una ruta del binario que no sea absoluta o un binario que no se llame `clawg` (o `clawg.exe`), el nombre por el que una corrida posterior y `--remove` reconocen lo suyo (`exe_text`, que `plan` llama, y `named_clawg`), y MUST NOT abrir el store ni arrancar un daemon. Antes de escribir MUST leer los tres archivos; si uno no se puede leer, no es JSON válido o no tiene la forma que escribe Claude Code (los dos JSON, `parse_object`, `setup.rs:283`), o tiene un marcador sin su par (el `CLAUDE.md`, `find_block`, `setup.rs:612`), MUST fallar sin escribir ninguno.
 
-**Tests:** `setup_takes_a_client_a_profile_dry_run_and_remove` (`cli.rs`), `a_relative_binary_path_is_refused`, `an_invalid_settings_file_writes_nothing`, `a_lone_marker_writes_nothing` (`setup.rs`).
+**Tests:** `setup_takes_a_client_a_profile_dry_run_and_remove` (`cli.rs`), `a_relative_binary_path_is_refused`, `a_binary_setup_would_not_find_again_is_refused`, `an_invalid_settings_file_writes_nothing`, `a_lone_marker_writes_nothing` (`setup.rs`).
 
 ## R2. El servidor MCP
 
@@ -323,14 +323,14 @@ Un sello cuya variante este binario no conoce (la `lean` leída por un binario a
 
 ## CU1. `clawg setup cursor`
 
-`clawg setup cursor [--profile P] [--dry-run] [--remove]` MUST resolver el perfil como los otros subcomandos (un build debug MUST rechazar `prod`), MUST rechazar una ruta del binario que no sea absoluta y MUST NOT abrir el store ni arrancar un daemon. Antes de escribir MUST leer `mcp.json` y `hooks.json`; si uno no se puede leer, no es JSON válido o no tiene la forma que Cursor lee (un objeto; `mcpServers` y `hooks` objetos; `hooks.sessionStart` y `hooks.sessionEnd`, si están, listas), MUST fallar sin escribir ninguno. MUST NOT escribir un archivo de reglas ni ningún otro archivo de Cursor.
+`clawg setup cursor [--profile P] [--dry-run] [--remove]` MUST resolver el perfil como los otros subcomandos (un build debug MUST rechazar `prod`), MUST rechazar una ruta del binario que no sea absoluta o un binario que no se llame `clawg` (o `clawg.exe`), el nombre por el que una corrida posterior y `--remove` reconocen lo suyo, y MUST NOT abrir el store ni arrancar un daemon. Antes de escribir MUST leer `mcp.json` y `hooks.json`; si uno no se puede leer, no es JSON válido o no tiene la forma que Cursor lee (un objeto; `mcpServers` y `hooks` objetos; `hooks.sessionStart` y `hooks.sessionEnd`, si están, listas), MUST fallar sin escribir ninguno. MUST NOT escribir un archivo de reglas ni ningún otro archivo de Cursor.
 
 #### Escenario: un `hooks.json` roto
 - GIVEN un `mcp.json` válido y un `hooks.json` que no es JSON
 - WHEN corre `clawg setup cursor`
 - THEN sale con error nombrando `hooks.json`, y ninguno de los dos archivos cambia ni aparece una copia
 
-**Tests:** `setup_takes_a_client_a_profile_dry_run_and_remove` (`cli.rs`), `an_invalid_file_writes_nothing`, `a_relative_binary_path_is_refused` (`setup/cursor.rs`).
+**Tests:** `setup_takes_a_client_a_profile_dry_run_and_remove` (`cli.rs`), `an_invalid_file_writes_nothing`, `a_relative_binary_path_is_refused` (`setup/cursor.rs`), `a_binary_setup_would_not_find_again_is_refused` (`setup.rs`).
 
 ## CU2. El servidor en `mcp.json`
 
@@ -430,9 +430,9 @@ El reporte MUST dar el renglón de los hooks de R7 con la ruta del archivo local
 
 ## AG1. `clawg setup antigravity`
 
-`clawg setup antigravity [--profile P] [--dry-run] [--remove] [--protocol full|short|lean|off]` MUST resolver el perfil como los otros subcomandos (un build debug MUST rechazar `prod`), MUST rechazar una ruta del binario relativa, o en `Shell::Cmd` una con `"` o con dos o más `%` (`cmd` lee lo que hay entre ellos como una variable, también entre comillas, y `cmd /c` no tiene cómo escaparlo; uno solo queda como está), y MUST NOT abrir el store ni arrancar un daemon. `--local`, `--path` y `--telemetry` MUST salir con 1 nombrando `clawg setup antigravity` sin escribir ningún archivo (`FolderForAntigravity`, `TelemetryForAntigravity`). `--protocol` MUST ser un error de uso con `--remove`, `--local` y `--path`. Antes de escribir MUST leer `mcp_config.json`, `hooks.json` y `GEMINI.md`; si alguno no se puede leer, no es JSON válido, no tiene la forma que Antigravity lee (`mcpServers` objeto; grupo del perfil objeto y sus eventos listas) o tiene un marcador suelto en `GEMINI.md`, MUST fallar sin escribir ninguno ni crear copias.
+`clawg setup antigravity [--profile P] [--dry-run] [--remove] [--protocol full|short|lean|off]` MUST resolver el perfil como los otros subcomandos (un build debug MUST rechazar `prod`), MUST rechazar una ruta del binario relativa, un binario que no se llame `clawg` (o `clawg.exe`), como R1, o en `Shell::Cmd` una con `"` o con dos o más `%` (`cmd` lee lo que hay entre ellos como una variable, también entre comillas, y `cmd /c` no tiene cómo escaparlo; uno solo queda como está), y MUST NOT abrir el store ni arrancar un daemon. `--local`, `--path` y `--telemetry` MUST salir con 1 nombrando `clawg setup antigravity` sin escribir ningún archivo (`FolderForAntigravity`, `TelemetryForAntigravity`). `--protocol` MUST ser un error de uso con `--remove`, `--local` y `--path`. Antes de escribir MUST leer `mcp_config.json`, `hooks.json` y `GEMINI.md`; si alguno no se puede leer, no es JSON válido, no tiene la forma que Antigravity lee (`mcpServers` objeto; grupo del perfil objeto y sus eventos listas) o tiene un marcador suelto en `GEMINI.md`, MUST fallar sin escribir ninguno ni crear copias.
 
-**Tests:** `setup_takes_antigravity_and_its_protocol` (`cli.rs`), `a_relative_binary_path_is_refused`, `a_path_cmd_would_expand_is_refused_before_anything_is_planned`, `cmd_runs_a_path_with_one_percent_and_not_one_with_a_variable`, `an_invalid_file_writes_nothing`, `a_lone_marker_writes_nothing` (`setup/antigravity.rs`), `setup_antigravity_refuses_folder_and_telemetry` (`tests/binary.rs`).
+**Tests:** `setup_takes_antigravity_and_its_protocol` (`cli.rs`), `a_relative_binary_path_is_refused`, `a_path_cmd_would_expand_is_refused_before_anything_is_planned`, `cmd_runs_a_path_with_one_percent_and_not_one_with_a_variable`, `an_invalid_file_writes_nothing`, `a_lone_marker_writes_nothing` (`setup/antigravity.rs`), `a_binary_setup_would_not_find_again_is_refused` (`setup.rs`), `setup_antigravity_refuses_folder_and_telemetry` (`tests/binary.rs`).
 
 ## AG2. El servidor en `mcp_config.json`
 

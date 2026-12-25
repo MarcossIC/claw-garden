@@ -115,6 +115,11 @@ pub enum SetupError {
     RelativeExe(PathBuf),
     #[error("the path of this clawg binary, {0}, is not valid Unicode")]
     NonUnicodeExe(PathBuf),
+    #[error(
+        "this clawg binary, {0}, is not named clawg, the name setup finds its own server and hooks by; rename it to clawg \
+         (clawg.exe on Windows), nothing was changed"
+    )]
+    RenamedExe(PathBuf),
     #[error("the path of this clawg binary, {0}, contains a double quote, which cmd.exe cannot quote")]
     QuotedExe(PathBuf),
     #[error(
@@ -1479,10 +1484,21 @@ fn now_ms() -> i64 {
 pub fn current_exe() -> Result<PathBuf, SetupError> {
     let exe = std::env::current_exe().map_err(SetupError::CurrentExe)?;
     let text = exe.to_string_lossy();
-    Ok(match text.strip_prefix(r"\\?\") {
+    named_clawg(match text.strip_prefix(r"\\?\") {
         Some(rest) => PathBuf::from(rest),
         None => exe,
     })
+}
+
+/// `exe`, when it has the name a later run finds the server and the hooks by:
+/// under another one, setup would add its hooks again and `--remove` would
+/// leave them.
+fn named_clawg(exe: PathBuf) -> Result<PathBuf, SetupError> {
+    if is_clawg_program(&exe.to_string_lossy()) {
+        Ok(exe)
+    } else {
+        Err(SetupError::RenamedExe(exe))
+    }
 }
 
 #[cfg(test)]
@@ -1945,6 +1961,12 @@ mod tests {
         let mut s = state(None, None, None);
         s.exe = PathBuf::from("target/debug/clawg");
         assert!(matches!(plan(&s, Mode::Install), Err(SetupError::RelativeExe(_))));
+    }
+
+    #[test]
+    fn a_binary_setup_would_not_find_again_is_refused() {
+        assert_eq!(named_clawg(exe()).unwrap(), exe());
+        assert!(matches!(named_clawg(exe().with_file_name("clawg-dev")), Err(SetupError::RenamedExe(_))));
     }
 
     #[test]
