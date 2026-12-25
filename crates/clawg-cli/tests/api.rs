@@ -7421,6 +7421,66 @@ async fn otlp_logs_store_the_api_requests() {
 }
 
 #[tokio::test]
+async fn otlp_logs_that_cannot_be_kept_ask_to_be_sent_again() {
+    let h = Harness::start_with_usage().await;
+    with_otlp_secret(&h);
+    let usage = h.ctx.runtime.base_dir.join(clawg_core::usage::store::USAGE_FILE);
+    let other = rusqlite::Connection::open(&usage).expect("usage.db");
+    let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON api_request BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+    other.execute_batch(refuse).expect("a table that takes nothing");
+    let body = otlp_body("req_1", "sess-otlp");
+
+    assert_eq!(post_otlp(&h, &body, Some(OTLP_SECRET), "application/json").await, 503);
+    assert!(api_requests_of(&h).is_empty());
+
+    other.execute_batch("DROP TRIGGER refuse").expect("the table takes rows again");
+    assert_eq!(post_otlp(&h, &body, Some(OTLP_SECRET), "application/json").await, 200, "the batch sent again");
+    assert_eq!(api_requests_of(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn otlp_logs_are_taken_when_the_usage_is_not_kept() {
+    let h = Harness::start().await;
+    with_otlp_secret(&h);
+    let body = otlp_body("req_1", "sess-otlp");
+    assert_eq!(post_otlp(&h, &body, Some(OTLP_SECRET), "application/json").await, 200, "off by choice is no failure");
+}
+
+#[tokio::test]
+async fn otlp_logs_of_an_ended_session_keep_its_project() {
+    let h = Harness::start_with_usage().await;
+    h.ctx.runtime.metrics.set_writing(true);
+    with_otlp_secret(&h);
+    let (app, lib) = (registered(&h, "/work/app").await, registered(&h, "/work/lib").await);
+    let start = |session: &str, project: Option<&str>| {
+        json!({ "agent_id": "claude-code", "project_id": project, "session_id": session, "event": "start",
+                "source": "startup", "client": "claude-code" })
+    };
+    for (session, project) in [("sess-ended", Some(app.as_str())), ("sess-none", None)] {
+        assert_eq!(h.post_json("/v1/sessions", start(session, project)).await.0, 204);
+    }
+    h.ctx.sessions.forget("sess-ended");
+    h.ctx.runtime.metrics.sessions().end("sess-ended", 1_796_292_000_000, "logout");
+    let sent = |request: &'static str, session: &'static str| {
+        let h = &h;
+        async move { post_otlp(h, &otlp_body(request, session), Some(OTLP_SECRET), "application/json").await }
+    };
+
+    assert_eq!(sent("req_1", "sess-ended").await, 200);
+    assert_eq!(sent("req_2", "sess-none").await, 200);
+    assert_eq!(sent("req_3", "sess-unknown").await, 200);
+    let (status, answer) = h.post_json("/v1/projects/merge", json!({ "source": app, "target": lib })).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(sent("req_4", "sess-ended").await, 200);
+
+    let mut kept: Vec<_> = api_requests_of(&h).into_iter().map(|r| (r.request_id, r.project_id)).collect();
+    kept.sort();
+    let row = |request: &str, project: Option<&str>| (request.to_string(), project.map(str::to_string));
+    let expected = [row("req_1", Some(&lib)), row("req_2", None), row("req_3", None), row("req_4", Some(&lib))];
+    assert_eq!(kept, expected, "what came before the merge moved, and what comes after follows it");
+}
+
+#[tokio::test]
 async fn otlp_logs_without_the_secret_are_refused() {
     let h = Harness::start_with_usage().await;
     let body = otlp_body("req_1", "sess-otlp");
@@ -7453,6 +7513,7 @@ async fn otlp_logs_refuse_protobuf_and_compression() {
         .expect("request");
     assert_eq!(gzipped.status().as_u16(), 415);
     assert_eq!(post_otlp(&h, &json!("not logs"), Some(OTLP_SECRET), "application/json").await, 400);
+    assert_eq!(post_otlp(&h, &json!({ "resourceLogs": {} }), Some(OTLP_SECRET), "application/json").await, 400);
 
     assert!(api_requests_of(&h).is_empty());
 }

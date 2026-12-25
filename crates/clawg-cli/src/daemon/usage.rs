@@ -362,11 +362,26 @@ fn pass_with(
     write_reads(db, reads, &stamp, input.stopped)
 }
 
-/// The record a running daemon writes, shared by its pass and its routes;
-/// empty when [`super::metrics::METRICS_VAR`] turned it off or it could not
-/// be opened.
+/// The record a running daemon writes, shared by its pass and its routes.
 #[derive(Clone, Default)]
-pub struct UsageLink(Option<Arc<Shared>>);
+pub struct UsageLink(Link);
+
+#[derive(Clone, Default)]
+enum Link {
+    /// [`super::metrics::METRICS_VAR`] turned it off: nothing is meant to be
+    /// kept.
+    #[default]
+    Off,
+    /// It is on and could not be opened: what comes is not kept, and whoever
+    /// asked for it is told.
+    Unopened,
+    Open(Arc<Shared>),
+}
+
+/// The record is on and did not take what it was given; the log says why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the usage record could not be written")]
+pub struct NotRecorded;
 
 struct Shared {
     db: Mutex<UsageDb>,
@@ -379,11 +394,11 @@ impl UsageLink {
     /// opened leaves the record off until the next start, with one `warn`.
     pub fn open(base_dir: &Path, enabled: bool, now_ms: i64) -> Self {
         if !enabled {
-            return Self(None);
+            return Self(Link::Off);
         }
         let path = base_dir.join(USAGE_FILE);
         match UsageDb::open(&path, now_ms) {
-            Ok(db) => Self(Some(Arc::new(Shared {
+            Ok(db) => Self(Link::Open(Arc::new(Shared {
                 db: Mutex::new(db),
                 wake: Notify::new(),
             }))),
@@ -393,50 +408,77 @@ impl UsageLink {
                      start: {e}",
                     path.display()
                 );
-                Self(None)
+                Self(Link::Unopened)
             }
         }
     }
 
+    fn shared(&self) -> Option<&Arc<Shared>> {
+        match &self.0 {
+            Link::Open(shared) => Some(shared),
+            Link::Off | Link::Unopened => None,
+        }
+    }
+
     /// Runs `write` on the record off the runtime's threads, logging a
-    /// failure; nothing when the record is off.
+    /// failure; `None` when there is no record to write to.
     fn write_with(
         &self,
         what: &'static str,
         write: impl FnOnce(&mut UsageDb) -> Result<(), UsageError>
             + Send
             + 'static,
-    ) -> Option<JoinHandle<()>> {
-        let shared = self.0.clone()?;
+    ) -> Option<JoinHandle<Result<(), NotRecorded>>> {
+        let shared = self.shared()?.clone();
         Some(tokio::task::spawn_blocking(move || {
             let mut db = shared.db.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = write(&mut db) {
+            write(&mut db).map_err(|e| {
                 log::warn!("could not record {what} in the usage record: {e}");
-            }
+                NotRecorded
+            })
         }))
     }
 
     /// [`Self::write_with`], answered once the write is in: a merge, a
     /// delete or an undo is answered after it, so an undo the user asks for
-    /// next finds what its merge or delete noted.
+    /// next finds what its merge or delete noted. A record that is off takes
+    /// nothing and is no failure.
     async fn write_awaited(
         &self,
         what: &'static str,
         write: impl FnOnce(&mut UsageDb) -> Result<(), UsageError>
             + Send
             + 'static,
-    ) {
-        let Some(writing) = self.write_with(what, write) else { return };
-        if let Err(e) = writing.await {
+    ) -> Result<(), NotRecorded> {
+        let Some(writing) = self.write_with(what, write) else {
+            return match self.0 {
+                Link::Unopened => Err(NotRecorded),
+                Link::Off | Link::Open(_) => Ok(()),
+            };
+        };
+        writing.await.unwrap_or_else(|e| {
             log::warn!("could not record {what} in the usage record: {e}");
-        }
+            Err(NotRecorded)
+        })
+    }
+
+    /// [`Self::write_awaited`] for a project change: it is already made in
+    /// the memory store, so a failure stays in the log and changes no answer.
+    async fn follow(
+        &self,
+        what: &'static str,
+        write: impl FnOnce(&mut UsageDb) -> Result<(), UsageError>
+            + Send
+            + 'static,
+    ) {
+        let _ = self.write_awaited(what, write).await;
     }
 
     /// The rows of `from` are `into`'s from now on, noted under merge
     /// `merge_id`.
     pub async fn merge_project(&self, from: &str, into: &str, merge_id: i64) {
         let (from, into) = (from.to_string(), into.to_string());
-        self.write_awaited("a project merge", move |db| {
+        self.follow("a project merge", move |db| {
             db.merge_project(&from, &into, merge_id)
         })
         .await;
@@ -446,7 +488,7 @@ impl UsageLink {
     /// `delete_id`.
     pub async fn delete_project(&self, project_id: &str, delete_id: i64) {
         let project_id = project_id.to_string();
-        self.write_awaited("a project delete", move |db| {
+        self.follow("a project delete", move |db| {
             db.delete_project(&project_id, delete_id)
         })
         .await;
@@ -455,7 +497,7 @@ impl UsageLink {
     /// Gives `source` back the rows merge `merge_id` moved to `target`.
     pub async fn undo_merge(&self, merge_id: i64, source: &str, target: &str) {
         let (source, target) = (source.to_string(), target.to_string());
-        self.write_awaited("a project merge's undo", move |db| {
+        self.follow("a project merge's undo", move |db| {
             db.undo_merge(merge_id, &source, &target)
         })
         .await;
@@ -464,7 +506,7 @@ impl UsageLink {
     /// Gives `project_id` back the rows delete `delete_id` left without it.
     pub async fn undo_delete(&self, delete_id: i64, project_id: &str) {
         let project_id = project_id.to_string();
-        self.write_awaited("a project delete's undo", move |db| {
+        self.follow("a project delete's undo", move |db| {
             db.undo_delete(delete_id, &project_id)
         })
         .await;
@@ -479,8 +521,15 @@ impl UsageLink {
     }
 
     /// Keeps the requests a client's telemetry reported, answered once
-    /// they are written; nothing when the record is off.
-    pub async fn record_api_requests(&self, mut rows: Vec<ApiRequestRow>) {
+    /// they are written; nothing when the record is off. `project_of` gives
+    /// the project of a session and is asked with the record held: a merge or
+    /// a delete changes what it answers before it moves the rows, so a row is
+    /// written either under the project it ends in or in time to be moved.
+    pub async fn record_api_requests(
+        &self,
+        mut rows: Vec<ApiRequestRow>,
+        project_of: impl Fn(&str) -> Option<String> + Send + 'static,
+    ) -> Result<(), NotRecorded> {
         self.write_awaited("a client's requests", move |db| {
             let machine_id = db.machine_id().to_string();
             for row in &mut rows {
@@ -488,12 +537,12 @@ impl UsageLink {
             }
             db.write_api_requests(&rows).map(drop)
         })
-        .await;
+        .await
     }
 
     /// Asks for a pass now.
     pub fn wake(&self) {
-        if let Some(shared) = &self.0 {
+        if let Some(shared) = self.shared() {
             shared.wake.notify_one();
         }
     }
@@ -505,6 +554,7 @@ pub struct UsageTask {
     stopping: Arc<Notify>,
     task: JoinHandle<()>,
 }
+                row.project_id = project_of(&row.session_id);
 
 impl UsageTask {
     /// Runs a pass over the transcripts in `dir` at once and then every
@@ -514,7 +564,7 @@ impl UsageTask {
         store: Arc<MemoryStore>,
         dir: Option<PathBuf>,
     ) -> Option<Self> {
-        let shared = link.0.clone()?;
+        let shared = link.shared()?.clone();
         let dir = dir?;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopping = Arc::new(Notify::new());
@@ -901,7 +951,7 @@ mod tests {
                 .unwrap();
         }
         let link = UsageLink::open(dir.path(), true, NOW);
-        let shared = link.0.clone().unwrap();
+        let shared = link.shared().unwrap().clone();
         let (locked, is_locked) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         // A pass holding the record while the merge comes in.
@@ -948,6 +998,75 @@ mod tests {
         let mut f = Fixture::new();
         f.append("s1", &response_line("msg_1", "/nowhere/known"));
         f.pass(PASS_BUDGET);
+    fn request_row(id: &str) -> ApiRequestRow {
+        ApiRequestRow {
+            agent: CLAUDE_CODE.into(),
+            request_id: id.into(),
+            at_ms: NOW,
+            utc_offset_s: 0,
+            session_id: "s1".into(),
+            project_id: None,
+            machine_id: String::new(),
+            model: "claude-haiku-5-5".into(),
+            query_source: None,
+            tokens: Default::default(),
+            cost_usd_micros: Some(1),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_waits_behind_a_merge_goes_to_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = UsageLink::open(dir.path(), true, NOW);
+        let shared = link.shared().unwrap().clone();
+        let current = Arc::new(Mutex::new("old"));
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let merge = std::thread::spawn({
+            let (shared, current) = (shared.clone(), current.clone());
+            move || {
+                let _db = shared.db.lock().unwrap();
+                locked.send(()).unwrap();
+                released.recv().ok();
+                *current.lock().unwrap() = "new";
+            }
+        });
+        is_locked.recv().unwrap();
+        let project_of =
+            move |_: &str| Some(current.lock().unwrap().to_string());
+        let mut writing = Box::pin(
+            link.record_api_requests(vec![request_row("r")], project_of),
+        );
+
+        // The export is in flight while the merge changes the registry.
+        let early =
+            tokio::time::timeout(Duration::from_millis(100), &mut writing)
+                .await;
+        release.send(()).unwrap();
+        merge.join().unwrap();
+
+        assert!(early.is_err(), "written before the merge let the record go");
+        assert_eq!(writing.await, Ok(()));
+
+        let kept = shared.db.lock().unwrap().api_requests_since(0).unwrap();
+        assert_eq!(kept[0].project_id.as_deref(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_is_told_apart_from_a_record_that_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder where the file goes cannot be opened as one.
+        std::fs::create_dir(dir.path().join(USAGE_FILE)).unwrap();
+        let sent = |link: UsageLink| async move {
+            link.record_api_requests(vec![request_row("r")], |_| None).await
+        };
+
+        let unopened = UsageLink::open(dir.path(), true, NOW);
+        assert_eq!(sent(unopened).await, Err(NotRecorded));
+        let off = UsageLink::open(dir.path(), false, NOW);
+        assert_eq!(sent(off).await, Ok(()));
+    }
+
         let rows = f.db.responses_since(0).unwrap();
         assert_eq!(rows[0].project_id, None);
     }

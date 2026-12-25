@@ -45,7 +45,8 @@ pub(super) async fn receive_logs(State(app): State<Arc<AppCtx>>, headers: Header
         .into_iter()
         .map(|r| ApiRequestRow {
             agent: CLAUDE_CODE.to_string(),
-            project_id: app.sessions.who(&r.session_id).and_then(|(_, project)| project),
+            // Filled in with the record held, as the machine is.
+            project_id: None,
             request_id: r.request_id,
             at_ms: r.at_ms,
             utc_offset_s,
@@ -58,10 +59,26 @@ pub(super) async fn receive_logs(State(app): State<Arc<AppCtx>>, headers: Header
         })
         .collect::<Vec<_>>();
     if !rows.is_empty() {
-        app.usage.record_api_requests(rows).await;
+        let ctx = app.clone();
+        let recorded = app.usage.record_api_requests(rows, move |session| project_of(&ctx, session)).await;
+        if let Err(e) = recorded {
+            // 503 is one of the statuses an OTLP exporter sends the batch again for.
+            return ApiError { retryable: Some(true), ..ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()) }.into_response();
+        }
     }
-    // An empty `ExportLogsServiceResponse`: everything was taken.
+    // An empty `ExportLogsServiceResponse`: everything was taken, or the
+    // record is off and nothing is meant to be.
     (StatusCode::OK, Json(serde_json::json!({}))).into_response()
+}
+
+/// The project of `session`: the one it is registered for, or, once it ended
+/// or before a restarted daemon hears of it again, the one of its row in the
+/// session log. The last batch of a session comes after its end.
+fn project_of(app: &AppCtx, session: &str) -> Option<String> {
+    match app.sessions.who(session) {
+        Some((_, project)) => project,
+        None => app.runtime.metrics.sessions().project_of(session),
+    }
 }
 
 /// Why a body that is not uncompressed JSON is refused; `None` for one that

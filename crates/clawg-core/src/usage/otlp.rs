@@ -33,21 +33,33 @@ pub struct NotLogs(String);
 
 /// The `api_request` events of an OTLP JSON logs body. A record of another
 /// event, or one without a request id, a session, a model or a time, is
-/// left out; a body that is not JSON logs at all is an error.
+/// left out; a body that is not JSON logs at all, or one whose lists of
+/// records are something else, is an error.
 pub fn api_requests(body: &[u8]) -> Result<Vec<ApiRequest>, NotLogs> {
     let value: Value =
         serde_json::from_slice(body).map_err(|e| NotLogs(e.to_string()))?;
-    let Some(resource_logs) = value.get("resourceLogs") else {
-        return match value.as_object() {
-            Some(_) => Ok(Vec::new()),
-            None => Err(NotLogs("not a JSON object".into())),
-        };
-    };
-    let records = list(Some(resource_logs))
-        .iter()
-        .flat_map(|r| list(r.get("scopeLogs")))
-        .flat_map(|s| list(s.get("logRecords")));
-    Ok(records.filter_map(api_request).collect())
+    if !value.is_object() {
+        return Err(NotLogs("not a JSON object".into()));
+    }
+    let mut requests = Vec::new();
+    for resource in container(&value, "resourceLogs")? {
+        for scope in container(resource, "scopeLogs")? {
+            let records = container(scope, "logRecords")?;
+            requests.extend(records.iter().filter_map(api_request));
+        }
+    }
+    Ok(requests)
+}
+
+/// The list `parent` has under `key`: empty when it is missing or `null`,
+/// as OTLP JSON leaves out an empty list, and an error when it is anything
+/// else, whose records would be lost as if there were none.
+fn container<'a>(parent: &'a Value, key: &str) -> Result<&'a [Value], NotLogs> {
+    match parent.get(key) {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items),
+        Some(_) => Err(NotLogs(format!("{key} is not a list"))),
+    }
 }
 
 fn list(value: Option<&Value>) -> &[Value] {
@@ -296,5 +308,33 @@ mod tests {
         assert!(api_requests(b"not json").is_err());
         assert!(api_requests(b"[1, 2]").is_err());
         assert!(api_requests(b"{}").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_container_of_another_type_is_refused() {
+        for (body, named) in [
+            (json!({ "resourceLogs": {} }), "resourceLogs"),
+            (json!({ "resourceLogs": [{ "scopeLogs": "x" }] }), "scopeLogs"),
+            (
+                json!({ "resourceLogs": [{ "scopeLogs": [
+                    { "logRecords": [api_request_record()] },
+                    { "logRecords": 7 }
+                ] }] }),
+                "logRecords",
+            ),
+        ] {
+            let refused = api_requests(body.to_string().as_bytes());
+            let said = refused.unwrap_err().to_string();
+            assert!(said.contains(named), "{said}");
+        }
+        for empty in [
+            json!({ "resourceLogs": [] }),
+            json!({ "resourceLogs": null }),
+            json!({ "resourceLogs": [{}] }),
+            json!({ "resourceLogs": [{ "scopeLogs": [{}] }] }),
+        ] {
+            let read = api_requests(empty.to_string().as_bytes());
+            assert!(read.unwrap().is_empty(), "{empty}");
+        }
     }
 }

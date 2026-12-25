@@ -497,6 +497,17 @@ impl SessionLog {
         )
     }
 
+    /// The project of `session_id`, whether its row is open or closed in this
+    /// run, past any merge since; `None` when it has none, this run never had
+    /// a row of it or the log is off.
+    pub fn project_of(&self, session_id: &str) -> Option<String> {
+        let state = self.lock();
+        match state.open.get(session_id) {
+            Some(open) => open.row.project_id.clone(),
+            None => state.gone.get(session_id)?.project_id.clone(),
+        }
+    }
+
     /// Waits for a change that must reach the file before the minute turns.
     pub async fn changed(&self) {
         self.changed.notified().await;

@@ -191,12 +191,23 @@ Claude Code manda su telemetría por OpenTelemetry (OTLP `http/json`) a
   `<data>/otlp-token`, y sin él, con otro o sin ese archivo MUST responder
   401 sin guardar nada; el token de la API no lo abre;
 - un cuerpo que no es `application/json`, o con un `Content-Encoding` que no
-  es `identity`, MUST responder 415, y uno que no es JSON de logs, 400;
+  es `identity`, MUST responder 415, y uno que no es JSON de logs, 400.
+  `resourceLogs`, `scopeLogs` y `logRecords` MUST ser listas: ausentes o
+  `null` valen como vacías, y con otro tipo el pedido MUST responder 400;
+- si el registro está encendido y no se pudo abrir, o la escritura falla,
+  MUST responder 503 con `retryable`, que un exportador OTLP reintenta. Con
+  el registro apagado (`CLAWG_METRICS=off`) MUST responder 200: no hay nada
+  que guardar;
 - de cada registro `claude_code.api_request` MUST guardarse una fila en la
   tabla `api_request`, con su `request_id`, la sesión, el modelo, los cuatro
   tokens, `cost_usd_micros` (o `cost_usd` en millonésimas, cuando falta),
   `query_source` tal como llega, la hora del evento, la máquina y el proyecto
-  con que la sesión se registró en el daemon (ninguno si no se registró);
+  con que la sesión se registró en el daemon. De una sesión que ya terminó,
+  o que un daemon recién arrancado todavía no volvió a oír, el proyecto MUST
+  salir de su fila en el registro de sesiones, que sigue las uniones y los
+  borrados (`SessionLog::project_of`); sin registro ni fila, ninguno. El
+  proyecto MUST resolverse con `usage.db` ya tomada para escribir: una unión o
+  un borrado que llega a la vez mueve la fila o es lo que la fila ya lee;
 - de un registro MUST NOT guardarse ningún otro atributo: ni `user.email`,
   `user.account_uuid`, `user.account_id`, `user.id`, `organization.id`, el
   plan, el prompt ni la respuesta. Los registros de otros eventos MUST
@@ -233,6 +244,9 @@ importa como siempre.
   transacción de esa escritura no deja nada, así que esas filas quedan como
   con un clawg anterior a la anotación.
 - Un proyecto borrado que vuelve por un save, sin deshacer el borrado, no
+- La telemetría que llega después de reiniciar el daemon, de una sesión que
+  terminó antes, se guarda sin proyecto: el registro de sesiones sólo recupera
+  las que quedaron abiertas.
   recupera su uso.
 - Lo anotado de un borrado que se purgó queda en `project_change`, aunque ese
   borrado ya no se puede deshacer.
