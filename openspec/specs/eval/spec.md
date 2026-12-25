@@ -1993,14 +1993,14 @@ El parámetro que le da a una corrida un texto de instrucciones propio, para med
 
 ### EI1. Las instrucciones de una corrida
 
-`--instructions FILE` MUST poner el texto del archivo como instrucciones de usuario de la corrida, en el `CLAUDE.md` de su configuración: antes del bloque del protocolo en un brazo que lo tiene, tal como `setup` suma su bloque a un archivo que ya tiene texto, y solo en un brazo sin bloque. Sin el parámetro, el `CLAUDE.md` de un brazo con bloque MUST ser el bloque solo, y un brazo sin bloque no tiene ninguno. Un archivo con CRLF se lee con LF.
+`--instructions FILE` MUST poner el texto del archivo como instrucciones de usuario de la corrida, en el `CLAUDE.md` de su configuración: antes del bloque del protocolo en un brazo que lo tiene, tal como `setup` suma su bloque a un archivo que ya tiene texto, y solo en un brazo sin bloque. El bloque MUST ser el del brazo sin instrucciones, diga lo que diga el texto: uno pegado en él, o un marcador suelto, no elige el protocolo. Sin el parámetro, el `CLAUDE.md` de un brazo con bloque MUST ser el bloque solo, y un brazo sin bloque no tiene ninguno. Un archivo con CRLF se lee con LF.
 
 ##### Escenario
 - GIVEN una tarea y un archivo de instrucciones
 - WHEN se planean `a3` y `a0` con él
 - THEN el `CLAUDE.md` de `a3` es el texto, una línea en blanco y el bloque de `a3` sin instrucciones, y el de `a0` es el texto
 
-**Tests:** `the_instructions_go_before_the_protocol_block`, `an_arm_without_the_block_gets_the_instructions_alone`, `a_run_without_instructions_writes_the_block_alone` (`arm.rs`); `a_replayed_run_carries_its_instructions` (`tests/agent_eval.rs`).
+**Tests:** `the_instructions_go_before_the_protocol_block`, `a_block_in_the_instructions_chooses_no_protocol`, `an_arm_without_the_block_gets_the_instructions_alone`, `a_run_without_instructions_writes_the_block_alone` (`arm.rs`); `a_replayed_run_carries_its_instructions` (`tests/agent_eval.rs`).
 
 ### EI2. El nombre y el texto
 

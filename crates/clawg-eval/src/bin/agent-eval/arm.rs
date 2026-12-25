@@ -297,6 +297,13 @@ fn add_hook(settings: &mut Value, event: &str, hook: Value) {
     }
 }
 
+/// `own`, the user's text, and after it the protocol `block`, as `setup` adds
+/// it to a file that has text.
+fn before_block(own: &str, block: &str) -> String {
+    let eol = if own.ends_with('\n') { "" } else { "\n" };
+    format!("{own}{eol}\n{block}")
+}
+
 pub fn plan(task: &Task, arm: Arm, layout: &Layout, options: &Options) -> Result<RunPlan, ArmError> {
     let prompts = task.prompts();
     options.shape.check(prompts.len()).map_err(ArmError::Shape)?;
@@ -311,7 +318,7 @@ pub fn plan(task: &Task, arm: Arm, layout: &Layout, options: &Options) -> Result
     let mut settings = json!({});
     let memories = seed::seeded(&task.memories, &options.noise);
     let instructions = layout.config_dir().join("CLAUDE.md");
-    let own = options.instructions.as_ref().map(|i| i.text.clone());
+    let own = options.instructions.as_ref().map(|i| i.text.as_str());
 
     if arm.has_clawg() {
         let state = State {
@@ -319,8 +326,8 @@ pub fn plan(task: &Task, arm: Arm, layout: &Layout, options: &Options) -> Result
             profile: options.profile,
             servers: setup::File { path: layout.config_dir().join(".claude.json"), text: None },
             settings: setup::File { path: layout.config_dir().join("settings.json"), text: None },
-            // The block goes after the user's text, as `setup` adds it to a file that has some.
-            instructions: setup::File { path: instructions.clone(), text: own.clone() },
+            // Planned over no file: a block in the user's text would choose the arm's protocol.
+            instructions: setup::File { path: instructions.clone(), text: None },
             language: options.lang,
             version: setup::own_version()?,
             protocol: match arm {
@@ -348,8 +355,8 @@ pub fn plan(task: &Task, arm: Arm, layout: &Layout, options: &Options) -> Result
             }
         }
         let body = match setup_plan.instructions {
-            FileStep::Write(body) if arm.has_protocol() => Some(body),
-            _ => own,
+            FileStep::Write(block) if arm.has_protocol() => Some(own.map_or_else(|| block.clone(), |own| before_block(own, &block))),
+            _ => own.map(str::to_owned),
         };
         files.extend(body.map(|body| (instructions, body)));
         let data = layout.data_dir(options.profile);
@@ -374,7 +381,7 @@ pub fn plan(task: &Task, arm: Arm, layout: &Layout, options: &Options) -> Result
         }
         after.push(Step { program: clawg, args: ["stop", "--profile", options.profile.as_str()].map(String::from).to_vec() });
     } else if let Some(text) = own {
-        files.push((instructions, text));
+        files.push((instructions, text.to_owned()));
     }
     let native_dir = layout.config_dir().join("projects").join(seed::project_slug(&workdir)).join("memory");
     if arm == Arm::A4 && !memories.is_empty() {
@@ -605,6 +612,22 @@ mod tests {
             let block = file(&alone, "CLAUDE.md").unwrap();
             assert_eq!(file(&both, "CLAUDE.md").unwrap(), format!("{}\n{block}", house_rules().text), "{arm:?}: the block follows as setup adds it to a file that has text");
             assert_eq!(both.files.len(), alone.files.len(), "{arm:?}: one CLAUDE.md");
+        }
+    }
+
+    #[test]
+    fn a_block_in_the_instructions_chooses_no_protocol() {
+        let short = plan(&task(true), Arm::A3Short, &layout(), &options(None)).unwrap();
+        let pasted = file(&short, "CLAUDE.md").unwrap().to_owned();
+        for text in [format!("Use tabs.\n\n{pasted}"), format!("Use tabs.\n{}\n", setup::BEGIN_MARKER), "Use tabs.".to_owned()] {
+            let mut with_block = options(None);
+            with_block.instructions = Some(crate::task::Instructions { name: "pasted".into(), text: text.clone() });
+            for arm in [Arm::A3, Arm::A3Eager, Arm::A3Full, Arm::A3NoTools, Arm::B] {
+                let alone = plan(&task(true), arm, &layout(), &options(None)).unwrap();
+                let both = plan(&task(true), arm, &layout(), &with_block).unwrap();
+                let block = file(&alone, "CLAUDE.md").unwrap();
+                assert_eq!(file(&both, "CLAUDE.md").unwrap(), format!("{}\n\n{block}", text.trim_end_matches('\n')), "{arm:?}");
+            }
         }
     }
 
