@@ -955,6 +955,7 @@ pub fn prepare(task: &Task, arm: Arm, fixture: &Path, layout: &Layout, options: 
         "noise_rules": options.noise.len(),
         "instructions": options.instructions.as_ref().map(|i| i.name.as_str()),
         "plan": plan,
+        "workdir": layout.workdir(),
         "resolved_dirs": resolved_dirs(&plan, &layout.workdir()),
     });
     let path = root.join(RUN_FILE);
@@ -1727,7 +1728,8 @@ fn score_run(root: &Path, record: &Value, branch: Option<Shape>) -> Result<RunRe
     let workdir = Layout { root: out_dir.clone() }.workdir();
     let read_file = |rel: &str| task::is_relative_inside(rel).then(|| std::fs::read_to_string(workdir.join(rel)).ok()).flatten();
     // The client ran in the working directory of the run, which a fork moves under its branch afterwards.
-    let ran_in = Layout { root: root.to_owned() }.workdir();
+    // Its recorded name is the one the session's paths have: `root` may be another, through a link.
+    let ran_in = record["workdir"].as_str().map_or_else(|| Layout { root: root.to_owned() }.workdir(), PathBuf::from);
     let mut additional = additional_dirs(&plan);
     // A run from before they were recorded has none: its reads through a link stay listed.
     additional.extend(record["resolved_dirs"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
@@ -2555,6 +2557,20 @@ mod tests {
         record.as_object_mut().unwrap().remove("resolved_dirs");
         std::fs::write(layout.root.join(RUN_FILE), record.to_string()).unwrap();
         assert_eq!(reads_listed(&layout), [resolved.join("a.py")], "a run that recorded none keeps what it read");
+    }
+
+    #[test]
+    fn a_run_scored_by_another_name_reads_from_the_one_it_ran_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("run");
+        let layout = run_that_read(root.clone(), &[root.join("work").join("a.py")]);
+        // As a run whose working directory was reached through a link records it.
+        let mut record = read_record(&layout.root).unwrap();
+        record["resolved_dirs"] = json!([dir.path().join("elsewhere")]);
+        std::fs::write(layout.root.join(RUN_FILE), record.to_string()).unwrap();
+        let renamed = Layout { root: dir.path().join("renamed") };
+        std::fs::rename(&layout.root, &renamed.root).unwrap();
+        assert!(reads_listed(&renamed).is_empty(), "the session named its working directory as the run did");
     }
 
     #[cfg(unix)]
