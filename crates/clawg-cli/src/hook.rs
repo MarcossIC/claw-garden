@@ -734,16 +734,28 @@ fn version_text(version: &serde_json::Value) -> Option<String> {
     version.as_str().map(|v| hook_log::cut(v, hook_log::VERSION_CHARS))
 }
 
-/// Registers the session of a Cursor conversation with several roots under no
+/// What the daemon is told of the session for `event`: a start with its
+/// source, or a prompt.
+fn reported(event: HookEvent, host: HookClient, input: &HookInput) -> SessionEvent<'_> {
+    match event {
+        HookEvent::SessionStart => SessionEvent { event: "start", source: input.source.as_deref(), client: client_name(host) },
+        HookEvent::UserPromptSubmit
+        | HookEvent::SessionEnd
+        | HookEvent::PostToolUse
+        | HookEvent::PostToolUseFailure
+        | HookEvent::Stop => SessionEvent { event: "prompt", source: None, client: client_name(host) },
+    }
+}
+
+/// Registers the session of a conversation with several roots under no
 /// project, so that it, its calls and the saves no other session of its agent
 /// takes are counted. No root is registered, which would guess the project and
 /// wake the model, and nothing is printed for it.
-async fn register_without_project(host: HookClient, agent: &str, base_dir: &Path, input: &HookInput) {
+async fn register_without_project(event: HookEvent, host: HookClient, agent: &str, base_dir: &Path, input: &HookInput) {
     let Some(session) = input.session_id.as_deref() else { return };
     let data_dir = base_dir.to_path_buf();
     let Some(client) = blocking(move || DaemonClient::from_data_dir(&data_dir)).await.flatten() else { return };
-    let start = SessionEvent { event: "start", source: input.source.as_deref(), client: client_name(host) };
-    let _ = client.register_session(agent, None, session, start).await;
+    let _ = client.register_session(agent, None, session, reported(event, host, input)).await;
 }
 
 /// Why Cursor's or Antigravity's input names no folder: more than one root is
@@ -939,8 +951,8 @@ async fn answer(
     let language = own.language;
     let Some(dir) = folder(host, input, || std::env::current_dir().ok()) else {
         let outcome = missing_folder(host, input);
-        if outcome == Outcome::SeveralFolders && event == HookEvent::SessionStart {
-            register_without_project(host, agent, base_dir, input).await;
+        if outcome == Outcome::SeveralFolders && matches!(event, HookEvent::SessionStart | HookEvent::UserPromptSubmit) {
+            register_without_project(event, host, agent, base_dir, input).await;
         }
         return (None, outcome);
     };
@@ -952,14 +964,7 @@ async fn answer(
     // Both events register: a daemon started since the session began learns
     // it at the next prompt. A refusal changes nothing the hook prints.
     // `session-end` and `stop` never get here: `respond_reading` answers them first.
-    let reported = match event {
-        HookEvent::SessionStart => SessionEvent { event: "start", source: input.source.as_deref(), client: client_name(host) },
-        HookEvent::UserPromptSubmit
-        | HookEvent::SessionEnd
-        | HookEvent::PostToolUse
-        | HookEvent::PostToolUseFailure
-        | HookEvent::Stop => SessionEvent { event: "prompt", source: None, client: client_name(host) },
-    };
+    let reported = reported(event, host, input);
     let register = async {
         if let Some(session) = input.session_id.as_deref() {
             let _ = client.register_session(agent, Some(&project), session, reported).await;
@@ -2802,6 +2807,31 @@ mod tests {
         let row = rows.iter().find(|r| r.session_id == "conv-multi").expect("session registered without project");
         assert_eq!(row.project_id, None);
         assert_eq!(row.client, "antigravity");
+    }
+
+    #[tokio::test]
+    async fn an_antigravity_prompt_with_several_roots_is_counted_without_a_project() {
+        let d = daemon_keeping_sessions().await;
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let input = serde_json::json!({
+            "conversationId": "conv-multi-prompt",
+            "workspacePaths": [first.path(), second.path()],
+            "invocationNum": 0,
+        })
+        .to_string();
+
+        let (_, run) =
+            respond_with_run(HookEvent::UserPromptSubmit, HookClient::Antigravity, "antigravity", d.dir.path(), input.as_bytes(), TEST_DEADLINE)
+                .await;
+
+        assert_eq!(run.expect("run").outcome, Outcome::SeveralFolders);
+        let client = DaemonClient::from_data_dir(d.dir.path()).unwrap();
+        assert!(client.list_projects().await.unwrap().projects.is_empty(), "no project registered");
+        let rows = d.metrics.sessions().take().rows;
+        let row = rows.iter().find(|r| r.session_id == "conv-multi-prompt").expect("session registered without project");
+        assert_eq!((row.project_id.as_deref(), row.client.as_str()), (None, "antigravity"));
+        assert_eq!(row.prompts, 1, "a prompt");
+        assert!(row.counts.is_empty(), "and no start: {:?}", row.counts);
     }
 
     #[tokio::test]
