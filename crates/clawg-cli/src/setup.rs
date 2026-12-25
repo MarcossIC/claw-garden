@@ -117,6 +117,11 @@ pub enum SetupError {
     NonUnicodeExe(PathBuf),
     #[error("the path of this clawg binary, {0}, contains a double quote, which cmd.exe cannot quote")]
     QuotedExe(PathBuf),
+    #[error(
+        "the path of this clawg binary, {0}, contains two percent signs, and cmd.exe would read what is between them as a \
+         variable; move clawg to another folder, nothing was changed"
+    )]
+    PercentExe(PathBuf),
     #[error("cannot locate the running clawg binary: {0}")]
     CurrentExe(std::io::Error),
     #[error("cannot find the home directory")]

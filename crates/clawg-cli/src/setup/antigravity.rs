@@ -103,10 +103,15 @@ fn split_cmd(command: &str) -> Vec<String> {
 /// `Program Files (x86)`), breaking the path or splitting on `&`; with `@`,
 /// the command does not start with `"` so both `cmd /c <line>` and
 /// `cmd /d /s /c "<line>"` preserve the quotes. A path holding `"` is refused
-/// because `cmd /c` cannot escape it inside `"..."`.
+/// because `cmd /c` cannot escape it inside `"..."`. So is one with two `%`:
+/// `cmd` reads what is between them as a variable even in quotes, and a line
+/// given to `/c` has no way to escape it; a single `%` stays as it is.
 fn cmd_word(word: &str) -> Result<String, SetupError> {
     if word.contains('"') {
         return Err(SetupError::QuotedExe(PathBuf::from(word)));
+    }
+    if word.matches('%').count() > 1 {
+        return Err(SetupError::PercentExe(PathBuf::from(word)));
     }
     if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:\\".contains(c)) {
         return Ok(word.to_string());
@@ -697,6 +702,47 @@ mod tests {
         let quoted = State { exe: PathBuf::from(r#"C:\bad"dir\clawg.exe"#), ..state(None, None, None) };
         let res = hook_line(quoted.exe.to_str().unwrap(), "session-start", Profile::Dev, Shell::Cmd);
         assert!(matches!(res, Err(SetupError::QuotedExe(_))));
+    }
+
+    #[test]
+    fn a_path_cmd_would_expand_is_refused_before_anything_is_planned() {
+        let exe = std::env::temp_dir().join("%OS%").join("clawg.exe");
+        let s = State { exe, ..state(None, None, None) };
+        for mode in [Mode::Install, Mode::Remove] {
+            assert!(matches!(plan(&s, mode, Shell::Cmd), Err(SetupError::PercentExe(_))), "{mode:?}");
+        }
+        assert!(plan(&s, Mode::Install, Shell::Posix).is_ok(), "sh reads no variable there");
+        let one = hook_line(r"C:\100% mine\clawg.exe", "session-start", Profile::Dev, Shell::Cmd).unwrap();
+        assert_eq!(one, format!(r#"@"C:\100% mine\clawg.exe" {START_ARGS}"#));
+    }
+
+    /// Runs `line` as Antigravity does on Windows and gives what it printed.
+    #[cfg(windows)]
+    fn run_by_cmd(line: &str) -> String {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("cmd.exe").raw_arg("/c ").raw_arg(line).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cmd_runs_a_path_with_one_percent_and_not_one_with_a_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let program_in = |folder: &str| {
+            let folder = dir.path().join(folder);
+            std::fs::create_dir(&folder).unwrap();
+            let program = folder.join("clawg.cmd");
+            std::fs::write(&program, "@echo ran %*\r\n").unwrap();
+            program.to_str().unwrap().to_owned()
+        };
+
+        let single = program_in("100% mine");
+        let line = hook_line(&single, "session-start", Profile::Dev, Shell::Cmd).unwrap();
+        assert_eq!(run_by_cmd(&line).trim(), format!("ran {START_ARGS}"), "{line}");
+
+        let paired = program_in("%OS%");
+        assert!(matches!(hook_line(&paired, "session-start", Profile::Dev, Shell::Cmd), Err(SetupError::PercentExe(_))));
+        assert_eq!(run_by_cmd(&format!("@\"{paired}\" {START_ARGS}")), "", "quotes do not keep cmd from expanding it");
     }
 
     #[test]
