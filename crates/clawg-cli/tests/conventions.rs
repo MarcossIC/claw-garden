@@ -1294,10 +1294,10 @@ fn the_release_workflow_builds_only_the_cli_with_the_dist_mark() {
     assert!(build.key("needs").is_some_and(|n| n.contains("plan")));
     assert!(build.key("if").is_some_and(|c| c.contains("needs.plan.outputs.publish == 'true'")));
     assert!(!lines.iter().any(|l| l.contains("-latest")), "runners are pinned, not `-latest`");
-    for runner in ["os: windows-2022", "os: ubuntu-24.04"] {
+    for runner in ["os: windows-2022", "os: ubuntu-24.04", "os: macos-15"] {
         assert!(lines.iter().any(|l| l.trim().trim_start_matches("- ") == runner), "the matrix lacks `{runner}`");
     }
-    for target in ["target: x86_64-pc-windows-msvc", "target: x86_64-unknown-linux-gnu"] {
+    for target in ["target: x86_64-pc-windows-msvc", "target: x86_64-unknown-linux-gnu", "target: aarch64-apple-darwin"] {
         assert!(lines.iter().any(|l| l.trim() == target), "the matrix lacks `{target}`");
     }
 
@@ -1333,6 +1333,27 @@ fn the_release_workflow_builds_only_the_cli_with_the_dist_mark() {
     let linkage = linkage.join("\n");
     assert!(linkage.contains("libssl") && linkage.contains("libcrypto"));
     assert!(linkage.contains("runner.os == 'Linux'"));
+
+    // A Mac has no package manager to bring a missing library, so the binary
+    // may link only what every macOS ships.
+    let mac = steps.iter().find(|s| s.iter().any(|l| l.contains("otool -L"))).expect("a step runs otool -L");
+    let mac = mac.join("\n");
+    assert!(!mac.contains("ldd"), "the macOS step is its own: {mac}");
+    assert!(mac.contains("runner.os == 'macOS'"));
+    assert!(mac.contains("/usr/lib/") && mac.contains("/System/Library/"), "{mac}");
+}
+
+#[test]
+fn the_published_targets_are_the_ones_the_release_builds() {
+    let lines = workflow_code("release.yml");
+    let jobs = jobs_of(&lines);
+    let build = job(&jobs, "build");
+    let mut built: Vec<&str> =
+        build.lines.iter().filter_map(|l| l.trim().trim_start_matches("- ").strip_prefix("target: ")).collect();
+    built.sort_unstable();
+    let mut published = clawg_cli::update::eligibility::PUBLISHED_TARGETS.to_vec();
+    published.sort_unstable();
+    assert_eq!(built, published, "`clawg update` accepts exactly the targets release.yml builds");
 }
 
 #[test]
@@ -1364,6 +1385,7 @@ fn the_release_workflow_publishes_last() {
     for asset in [
         "dist/clawg-x86_64-pc-windows-msvc.exe",
         "dist/clawg-x86_64-unknown-linux-gnu",
+        "dist/clawg-aarch64-apple-darwin",
         "dist/install.ps1",
         "dist/SHA256SUMS",
         "dist/SHA256SUMS.minisig",
@@ -1467,7 +1489,7 @@ fn ignored_paths(lines: &[String], event: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_ci_workflow_ignores_only_non_code_paths_and_runs_on_both_platforms() {
+fn the_ci_workflow_ignores_only_non_code_paths_and_runs_on_every_platform() {
     let lines = workflow_code("ci.yml");
     let non_code = ["docs/**", "openspec/**", ".claude/**", ".cursor/**", ".gemini/**", "scripts/**", "README.md", "AGENTS.md"];
     for event in ["push", "pull_request"] {
@@ -1475,8 +1497,8 @@ fn the_ci_workflow_ignores_only_non_code_paths_and_runs_on_both_platforms() {
     }
     let has = |wanted: &str| lines.iter().any(|l| l.trim() == wanted);
     assert!(has("branches: [main]"), "the push trigger is main");
-    assert!(has("os: [ubuntu-latest, windows-latest]"), "both platforms run");
-    assert!(has("fail-fast: false"), "one platform failing must not stop the other");
+    assert!(has("os: [ubuntu-latest, windows-latest, macos-latest]"), "Linux, Windows and macOS run");
+    assert!(has("fail-fast: false"), "one platform failing must not stop the others");
     assert!(has("- run: cargo clippy --locked --workspace --all-targets -- -D warnings"));
     assert!(has("- run: cargo test --locked --workspace"));
 

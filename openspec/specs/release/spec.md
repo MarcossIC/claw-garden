@@ -36,11 +36,16 @@ El repositorio MUST llevar un `LICENSE` MIT cuyo titular es «The Claw Garden co
 - WHEN el paso de humo corre `ldd` sobre él
 - THEN la salida no contiene `libssl`
 
-**Pruebas:** `reqwest_uses_rustls_with_the_system_roots` (convención, `conventions.rs`); el paso `ldd` de `release.yml`, fuera de la suite.
+#### Escenario: binario de macOS
+- GIVEN el binario de macOS construido por el workflow
+- WHEN su paso de enlace corre `otool -L` sobre él
+- THEN cada biblioteca está bajo `/usr/lib/` o `/System/Library/`, las que trae todo macOS, y si no, el paso falla
+
+**Pruebas:** `reqwest_uses_rustls_with_the_system_roots` (convención, `conventions.rs`); los pasos `ldd` y `otool -L` de `release.yml`, fuera de la suite, y `the_release_workflow_builds_only_the_cli_with_the_dist_mark`, que exige el de macOS.
 
 ## R3. Sólo `clawg-cli`, con marca
 
-`release.yml` MUST compilar con `cargo build --release -p clawg-cli` y MUST NOT usar `--workspace`: `clawg-eval` enciende la feature `eval` de clawg-core (`crates/clawg-eval/Cargo.toml:34`), que los builds de producción no enlazan (`crates/clawg-core/Cargo.toml:16-19`), y la unificación de features la llevaría al binario. Cada build MUST poner `CLAWG_DIST_TARGET` con su triple. Linux MUST compilarse en `ubuntu-24.04` fijo: el ONNX Runtime precompilado que `ort-sys` enlaza estático llama símbolos de glibc 2.38 (`__isoc23_strtol`, `__isoc23_strtoll`, `__isoc23_strtoull`), que `ubuntu-22.04` (glibc 2.35) no tiene y el enlace falla.
+`release.yml` MUST compilar con `cargo build --release -p clawg-cli` y MUST NOT usar `--workspace`: `clawg-eval` enciende la feature `eval` de clawg-core (`crates/clawg-eval/Cargo.toml:34`), que los builds de producción no enlazan (`crates/clawg-core/Cargo.toml:16-19`), y la unificación de features la llevaría al binario. Cada build MUST poner `CLAWG_DIST_TARGET` con su triple. Linux MUST compilarse en `ubuntu-24.04` fijo: el ONNX Runtime precompilado que `ort-sys` enlaza estático llama símbolos de glibc 2.38 (`__isoc23_strtol`, `__isoc23_strtoll`, `__isoc23_strtoull`), que `ubuntu-22.04` (glibc 2.35) no tiene y el enlace falla. macOS MUST compilarse sólo para `aarch64-apple-darwin`, en `macos-15` fijo, con `MACOSX_DEPLOYMENT_TARGET` en `13.4`: los 1136 objetos del ONNX Runtime 1.24.2 que `ort-sys` enlaza estático declaran `minos 13.4`, y con el mínimo por defecto de Rust (11.0) el binario diría correr en versiones donde no corre. `ort-sys` no publica ONNX Runtime para `x86_64-apple-darwin`, así que no hay binario para Mac Intel.
 
 El build MUST usar el toolchain fijado en `rust-toolchain.toml` (`toolchain:` de `dtolnay/rust-toolchain`, `.github/workflows/release.yml:90`; [`specs/install`](../install/spec.md), «Toolchain fijado») y MUST reintentar `cargo build --release --locked -p clawg-cli --target <triple>` hasta tres veces con espera creciente (`release.yml:102-111`): `ort-sys` baja ONNX Runtime de `cdn.pyke.io` mientras compila, con su SHA-256 fijado, y un pedido fallido ahí no tiene que frenar un release.
 
@@ -48,7 +53,7 @@ El build MUST usar el toolchain fijado en `rust-toolchain.toml` (`toolchain:` de
 - GIVEN `.github/workflows/release.yml`
 - WHEN el test lo lee
 - THEN todo `cargo build` lleva `-p clawg-cli`, `--release` y `--locked`, ninguno lleva `--workspace`, cada build define `CLAWG_DIST_TARGET` y se reintenta
-- AND el job de Linux corre en `ubuntu-24.04`
+- AND el job de Linux corre en `ubuntu-24.04` y el de macOS en `macos-15`
 
 **Test:** `the_release_workflow_builds_only_the_cli_with_the_dist_mark` (convención, `conventions.rs`).
 
@@ -75,12 +80,12 @@ El build MUST usar el toolchain fijado en `rust-toolchain.toml` (`toolchain:` de
 
 ## R5. Assets y publicación atómica
 
-Cada release MUST llevar exactamente `clawg-x86_64-pc-windows-msvc.exe`, `clawg-x86_64-unknown-linux-gnu`, `install.ps1`, `SHA256SUMS` (de los tres anteriores) y `SHA256SUMS.minisig`, sin comprimir, y la atestación de procedencia de GitHub. El release MUST crearse cuando todos los archivos existen: `releases/latest` MUST NOT ver nunca un release a medias. Si un paso falla, MUST NOT quedar ni tag ni release.
+Cada release MUST llevar exactamente `clawg-x86_64-pc-windows-msvc.exe`, `clawg-x86_64-unknown-linux-gnu`, `clawg-aarch64-apple-darwin`, `install.ps1`, `SHA256SUMS` (de los cuatro anteriores) y `SHA256SUMS.minisig`, sin comprimir, y la atestación de procedencia de GitHub. El release MUST crearse cuando todos los archivos existen: `releases/latest` MUST NOT ver nunca un release a medias. Si un paso falla, MUST NOT quedar ni tag ni release.
 
 #### Escenario: release completo
-- GIVEN un build exitoso en las dos plataformas
+- GIVEN un build exitoso en las tres plataformas
 - WHEN el workflow publica
-- THEN el release aparece con los cinco archivos y su atestación
+- THEN el release aparece con los seis archivos y su atestación
 
 #### Escenario: una plataforma falla
 - GIVEN que el build de Windows falla

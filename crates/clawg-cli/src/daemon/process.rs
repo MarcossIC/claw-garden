@@ -11,10 +11,12 @@ pub struct ProcessSample {
     pub rss_bytes: Option<u64>,
     pub rss_peak_bytes: Option<u64>,
     /// Memory only this process holds: `RssAnon` on Linux, `PrivateUsage`
-    /// (what Task Manager shows) on Windows.
+    /// (what Task Manager shows) on Windows, `phys_footprint` (what Activity
+    /// Monitor shows) on macOS.
     pub private_bytes: Option<u64>,
     /// The most `private_bytes` ever reached, between two samples too:
-    /// `PeakPagefileUsage` on Windows. Linux keeps no peak of `RssAnon`.
+    /// `PeakPagefileUsage` on Windows, `lifetime_max_phys_footprint` on
+    /// macOS. Linux keeps no peak of `RssAnon`.
     pub private_peak_bytes: Option<u64>,
     pub threads: Option<u64>,
     pub open_files: Option<u64>,
@@ -127,7 +129,37 @@ fn os_sample() -> ProcessSample {
     sample
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+fn os_sample() -> ProcessSample {
+    let mut sample = ProcessSample::default();
+    // SAFETY: each call writes only into the local it is given, whose size the
+    // flavor fixes or the call is told.
+    unsafe {
+        let pid = libc::getpid();
+        let mut usage: libc::rusage_info_v4 = std::mem::zeroed();
+        let buffer = &mut usage as *mut libc::rusage_info_v4 as *mut libc::rusage_info_t;
+        if libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, buffer) == 0 {
+            sample.rss_bytes = Some(usage.ri_resident_size);
+            sample.private_bytes = Some(usage.ri_phys_footprint);
+            sample.private_peak_bytes = Some(usage.ri_lifetime_max_phys_footprint);
+        }
+        let mut rusage: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut rusage) == 0 {
+            // In bytes on macOS, where Linux counts KiB.
+            sample.rss_peak_bytes = u64::try_from(rusage.ru_maxrss).ok();
+        }
+        let mut task: libc::proc_taskinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        let buffer = &mut task as *mut libc::proc_taskinfo as *mut libc::c_void;
+        if libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, buffer, size) == size {
+            sample.threads = u64::try_from(task.pti_threadnum).ok();
+        }
+    }
+    sample.open_files = std::fs::read_dir("/dev/fd").ok().map(|dir| dir.count() as u64);
+    sample
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn os_sample() -> ProcessSample {
     ProcessSample::default()
 }
@@ -226,7 +258,7 @@ mod tests {
         assert_eq!(ratio(Duration::from_secs(1), Duration::from_secs(1), 0), None);
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn the_sample_of_this_process_has_its_memory() {
         let sample = sample();
@@ -236,11 +268,14 @@ mod tests {
         assert!(sample.cpu.is_some(), "{sample:?}");
         if cfg!(windows) {
             assert!(sample.handles.is_some_and(|h| h > 0), "{sample:?}");
-            assert!(sample.private_peak_bytes >= sample.private_bytes, "{sample:?}");
         } else {
-            assert_eq!(sample.private_peak_bytes, None, "{sample:?}");
             assert!(sample.threads.is_some_and(|t| t > 0), "{sample:?}");
             assert!(sample.open_files.is_some_and(|f| f > 0), "{sample:?}");
+        }
+        if cfg!(target_os = "linux") {
+            assert_eq!(sample.private_peak_bytes, None, "{sample:?}");
+        } else {
+            assert!(sample.private_peak_bytes >= sample.private_bytes, "{sample:?}");
         }
     }
 

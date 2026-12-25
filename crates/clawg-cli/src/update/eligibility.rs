@@ -5,7 +5,7 @@ use std::path::Path;
 use clawg_core::paths::Profile;
 
 /// The targets `release.yml` publishes a binary for.
-pub const PUBLISHED_TARGETS: [&str; 2] = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"];
+pub const PUBLISHED_TARGETS: [&str; 3] = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"];
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Refusal {
@@ -83,19 +83,21 @@ mod update_eligibility_cases {
             decide(false, Some("x86_64-pc-windows-msvc"), false, Profile::Prod),
             Ok("x86_64-pc-windows-msvc")
         );
+        assert_eq!(decide(false, Some("aarch64-apple-darwin"), false, Profile::Prod), Ok("aarch64-apple-darwin"));
     }
 
     #[test]
     fn every_refusal_has_its_own_reason() {
         let debug = decide(true, Some(LINUX), false, Profile::Prod).unwrap_err();
         let unmarked = decide(false, None, false, Profile::Prod).unwrap_err();
-        let unpublished = decide(false, Some("aarch64-apple-darwin"), false, Profile::Prod).unwrap_err();
+        // The ONNX Runtime that ort-sys downloads has no build for Intel Macs.
+        let unpublished = decide(false, Some("x86_64-apple-darwin"), false, Profile::Prod).unwrap_err();
         let in_target = decide(false, Some(LINUX), true, Profile::Prod).unwrap_err();
         let other_profile = decide(false, Some(LINUX), false, Profile::Dev).unwrap_err();
 
         assert_eq!(debug, Refusal::DebugBuild);
         assert_eq!(unmarked, Refusal::NotDistributed);
-        assert_eq!(unpublished, Refusal::NoReleaseForTarget("aarch64-apple-darwin".into()));
+        assert_eq!(unpublished, Refusal::NoReleaseForTarget("x86_64-apple-darwin".into()));
         assert_eq!(in_target, Refusal::InCargoTarget);
         assert_eq!(other_profile, Refusal::OtherProfile { running: Profile::Dev, built: Profile::Prod });
         let reasons: Vec<String> = [debug, unmarked, unpublished, in_target, other_profile]
