@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 
 use super::claude_code::CallResult;
+use super::projects::Undone;
 use super::Tokens;
 use crate::metrics::store::{create_private, is_unreadable, set_aside_path};
 
@@ -48,6 +49,21 @@ const LATER_TABLES: [&str; 2] = ["api_request", "response_request"];
 /// The kinds of project change the journal notes.
 const MERGE: &str = "merge";
 const DELETE: &str = "delete";
+
+/// The table whose rows are noted under a kind of their own.
+const REQUEST_TABLE: &str = "api_request";
+
+/// The kind the rows of `table` are noted under for a change of `kind`. A
+/// clawg from before `api_request` undoes a change by moving the rows of the
+/// tables it knows and forgetting all it finds noted under `kind`: under
+/// another one the requests stay noted, and [`UsageDb::settle_undone`] gives
+/// them back.
+fn noted_kind(kind: &str, table: &str) -> String {
+    match table {
+        REQUEST_TABLE => format!("{kind}_request"),
+        _ => kind.to_string(),
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum UsageError {
@@ -405,6 +421,26 @@ impl UsageDb {
         self.give_back(DELETE, delete_id, project_id, None)
     }
 
+    /// Undoes each of `undone`, the changes the memory store has undone, that
+    /// still has rows noted: an older clawg undid it without knowing all of
+    /// them, or its write here failed.
+    pub fn settle_undone(
+        &mut self,
+        undone: &[Undone],
+    ) -> Result<(), UsageError> {
+        for change in undone {
+            match change {
+                Undone::Merge { id, source, target } => {
+                    self.undo_merge(*id, source, target)?
+                }
+                Undone::Delete { id, project } => {
+                    self.undo_delete(*id, project)?
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Gives `owner` back the rows change `change_id` of `kind` noted as its
     /// own and that are where the change left them, `now_in`, and forgets
     /// what the change noted: the memory store undoes a change only once.
@@ -425,13 +461,10 @@ impl UsageDb {
                        WHERE kind = ?1 AND change_id = ?2 \
                        AND row_table = '{table}' AND project_id = ?3)"
                 ),
-                params![kind, change_id, owner, now_in],
+                params![noted_kind(kind, table), change_id, owner, now_in],
             )?;
         }
-        tx.execute(
-            "DELETE FROM project_change WHERE kind = ?1 AND change_id = ?2",
-            params![kind, change_id],
-        )?;
+        forget_change(&tx, kind, change_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -764,10 +797,7 @@ fn note_rows(
     change_id: i64,
     project_id: &str,
 ) -> rusqlite::Result<()> {
-    tx.execute(
-        "DELETE FROM project_change WHERE kind = ?1 AND change_id = ?2",
-        params![kind, change_id],
-    )?;
+    forget_change(tx, kind, change_id)?;
     for (table, id) in ROW_TABLES {
         tx.execute(
             &format!(
@@ -776,9 +806,22 @@ fn note_rows(
                  SELECT ?1, ?2, project_id, '{table}', agent, {id} \
                  FROM {table} WHERE project_id = ?3"
             ),
-            params![kind, change_id, project_id],
+            params![noted_kind(kind, table), change_id, project_id],
         )?;
     }
+    Ok(())
+}
+
+/// Forgets every row noted under change `change_id` of `kind`.
+fn forget_change(
+    tx: &rusqlite::Transaction<'_>,
+    kind: &str,
+    change_id: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM project_change WHERE kind IN (?1, ?2) AND change_id = ?3",
+        params![kind, noted_kind(kind, REQUEST_TABLE), change_id],
+    )?;
     Ok(())
 }
 
@@ -1393,6 +1436,71 @@ mod tests {
         db.undo_delete(2, "x").unwrap();
         assert_eq!(projects(&db), [Some("a".into()), Some("x".into())]);
         assert_eq!(owners(&db), [owned("msg_a", "a")]);
+    }
+
+    fn request_projects(db: &UsageDb) -> Vec<Option<String>> {
+        let requests = db.api_requests_since(0).unwrap();
+        requests.into_iter().map(|r| r.project_id).collect()
+    }
+
+    /// What a clawg from before the api requests does to undo change 1 of
+    /// `kind`: the rows of its two tables go back to `a`, and all it finds
+    /// noted under the change is forgotten.
+    fn undone_by_an_older_clawg(db: &UsageDb, kind: &str) {
+        let tables = [("response", "response_id"), ("clawg_call", "call_id")];
+        for (table, id) in tables {
+            let back = format!(
+                "UPDATE {table} SET project_id = 'a' WHERE (agent, {id}) IN \
+                 (SELECT agent, row_id FROM project_change WHERE kind = ?1 \
+                 AND change_id = 1 AND row_table = '{table}')"
+            );
+            db.conn.execute(&back, [kind]).unwrap();
+        }
+        let forget =
+            "DELETE FROM project_change WHERE kind = ?1 AND change_id = 1";
+        db.conn.execute(forget, [kind]).unwrap();
+    }
+
+    #[test]
+    fn an_undo_by_an_older_clawg_is_settled_for_the_api_requests() {
+        let (source, target) = ("a".to_string(), "b".to_string());
+        let merge = Undone::Merge { id: 1, source, target };
+        let delete = Undone::Delete { id: 1, project: "a".into() };
+        for (kind, undone) in [(MERGE, merge), (DELETE, delete)] {
+            let dir = crate::test_dir::test_dir();
+            let mut db = opened(&dir);
+            db.write(&responses(vec![response("msg_a", Some("a"))])).unwrap();
+            db.write_api_requests(&[request("req_a", Some("a"))]).unwrap();
+            match kind {
+                MERGE => db.merge_project("a", "b", 1).unwrap(),
+                _ => db.delete_project("a", 1).unwrap(),
+            }
+
+            undone_by_an_older_clawg(&db, kind);
+            assert_eq!(owners(&db), [owned("msg_a", "a")], "{kind}");
+            assert_ne!(request_projects(&db), [Some("a".into())], "{kind}");
+            db.settle_undone(std::slice::from_ref(&undone)).unwrap();
+
+            assert_eq!(request_projects(&db), [Some("a".into())], "{kind}");
+            let count = "SELECT COUNT(*) FROM project_change";
+            let noted: i64 =
+                db.conn.query_row(count, [], |r| r.get(0)).unwrap();
+            assert_eq!(noted, 0, "{kind}: nothing is left to settle");
+        }
+    }
+
+    #[test]
+    fn settling_leaves_a_request_that_moved_on() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        db.write_api_requests(&[request("req_a", Some("a"))]).unwrap();
+        db.merge_project("a", "b", 1).unwrap();
+        db.merge_project("b", "c", 2).unwrap();
+
+        let (source, target) = ("a".to_string(), "b".to_string());
+        db.settle_undone(&[Undone::Merge { id: 1, source, target }]).unwrap();
+
+        assert_eq!(request_projects(&db), [Some("c".into())]);
     }
 
     /// Schema 1 as a clawg from before the api requests wrote it.

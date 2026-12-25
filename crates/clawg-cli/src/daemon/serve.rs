@@ -242,6 +242,7 @@ pub async fn run(profile: Profile, port: Option<u16>) -> Result<(), ServeError> 
             .await
             .map_err(|e| ServeError::Server(std::io::Error::other(e)))?
     };
+    usage.settle_undone(&runtime.store).await;
     let transcripts = transcripts_dir(
         clawg_core::paths::home_dir().as_deref(),
         std::env::var_os(CLAUDE_CONFIG_VAR),

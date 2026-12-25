@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use clawg_core::memory::db::MemoryStore;
 use clawg_core::usage::claude_code::{self, Read, Source};
-use clawg_core::usage::projects::project_of_folder;
+use clawg_core::usage::projects::{project_of_folder, undone_changes};
 use clawg_core::usage::store::{
     ApiRequestRow, Batch, CallRow, ResponseRequest, ResponseRow, SourceKey,
     UnreadRow, UsageDb, UsageError, USAGE_FILE,
@@ -512,6 +512,26 @@ impl UsageLink {
         .await;
     }
 
+    /// Gives back the rows still noted under a project change `store` has
+    /// undone, as an older clawg leaves the requests of one it undoes.
+    pub async fn settle_undone(&self, store: &MemoryStore) {
+        if self.shared().is_none() {
+            return;
+        }
+        match undone_changes(store).await {
+            Ok(undone) => {
+                self.follow("the project changes undone", move |db| {
+                    db.settle_undone(&undone)
+                })
+                .await
+            }
+            Err(e) => log::warn!(
+                "could not read the project changes undone for the usage \
+                 record: {e}"
+            ),
+        }
+    }
+
     /// Keeps what a run that reports its own usage spent, as one response.
     pub fn record(&self, mut row: ResponseRow) {
         self.write_with("a run", move |db| {
@@ -534,6 +554,7 @@ impl UsageLink {
             let machine_id = db.machine_id().to_string();
             for row in &mut rows {
                 row.machine_id.clone_from(&machine_id);
+                row.project_id = project_of(&row.session_id);
             }
             db.write_api_requests(&rows).map(drop)
         })
@@ -554,7 +575,6 @@ pub struct UsageTask {
     stopping: Arc<Notify>,
     task: JoinHandle<()>,
 }
-                row.project_id = project_of(&row.session_id);
 
 impl UsageTask {
     /// Runs a pass over the transcripts in `dir` at once and then every
@@ -978,26 +998,6 @@ mod tests {
         drop(link);
     }
 
-    #[tokio::test]
-    async fn an_unknown_folder_registers_no_project() {
-        let store = MemoryStore::new_for_test().await.unwrap();
-        let folder = tempfile::tempdir().unwrap();
-        let projects = || {
-            store.conn_for_test().call(|c| {
-                c.query_row("SELECT COUNT(*) FROM project", [], |r| {
-                    r.get::<_, i64>(0)
-                })
-            })
-        };
-        let before = projects().await.unwrap();
-
-        let found = project_of_folder(&store, folder.path()).await.unwrap();
-
-        assert_eq!(found, None);
-        assert_eq!(projects().await.unwrap(), before);
-        let mut f = Fixture::new();
-        f.append("s1", &response_line("msg_1", "/nowhere/known"));
-        f.pass(PASS_BUDGET);
     fn request_row(id: &str) -> ApiRequestRow {
         ApiRequestRow {
             agent: CLAUDE_CODE.into(),
@@ -1067,6 +1067,26 @@ mod tests {
         assert_eq!(sent(off).await, Ok(()));
     }
 
+    #[tokio::test]
+    async fn an_unknown_folder_registers_no_project() {
+        let store = MemoryStore::new_for_test().await.unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let projects = || {
+            store.conn_for_test().call(|c| {
+                c.query_row("SELECT COUNT(*) FROM project", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            })
+        };
+        let before = projects().await.unwrap();
+
+        let found = project_of_folder(&store, folder.path()).await.unwrap();
+
+        assert_eq!(found, None);
+        assert_eq!(projects().await.unwrap(), before);
+        let mut f = Fixture::new();
+        f.append("s1", &response_line("msg_1", "/nowhere/known"));
+        f.pass(PASS_BUDGET);
         let rows = f.db.responses_since(0).unwrap();
         assert_eq!(rows[0].project_id, None);
     }

@@ -98,6 +98,15 @@ después de que su escritura en `usage.db` terminó, así un deshacer que se
 pide después encuentra lo que anotó su unión o su borrado. La tabla se suma al esquema 1: un archivo que no la tiene MUST
 abrirse con sus filas y recibirla.
 
+Las filas de `api_request` (U11) MUST anotarse con un tipo propio
+(`merge_request`, `delete_request`). Un clawg anterior a esa tabla deshace un
+cambio devolviendo las filas que conoce y olvidando todo lo anotado con
+`merge` o `delete`: con el tipo propio, las peticiones siguen anotadas. Al
+arrancar, el daemon MUST devolver lo que quedó anotado de cada unión o borrado
+que `memory.db` tiene como deshecho (`usage::projects::undone_changes`,
+`UsageDb::settle_undone`), en el orden en que se deshicieron, salvo que el
+proyecto se haya vuelto a unir o a borrar.
+
 ## U6. La pasada
 
 El daemon MUST hacer una pasada al arrancar, cada minuto y al cerrarse una
@@ -235,6 +244,9 @@ importa como siempre.
 - La pasada resuelve el proyecto de cada carpeta antes de escribir: una
   unión o un borrado que llega entre los dos momentos deja las filas de esa
   pasada con el id del proyecto anterior.
+- La telemetría que llega después de reiniciar el daemon, de una sesión que
+  terminó antes, se guarda sin proyecto: el registro de sesiones sólo recupera
+  las que quedaron abiertas.
 - Un clawg anterior a la anotación abre el archivo y la ignora: lo que ese
   clawg una o borre queda sin anotar, y deshacerlo después devuelve las
   memorias pero no el uso.
@@ -242,11 +254,9 @@ importa como siempre.
   el log como `warn` y no cambia la respuesta: la operación ya está en
   `memory.db`, y responderla como fallida invitaría a repetirla. La
   transacción de esa escritura no deja nada, así que esas filas quedan como
-  con un clawg anterior a la anotación.
+  con un clawg anterior a la anotación. Un deshacer que falló así se completa
+  en el arranque siguiente (U5).
 - Un proyecto borrado que vuelve por un save, sin deshacer el borrado, no
-- La telemetría que llega después de reiniciar el daemon, de una sesión que
-  terminó antes, se guarda sin proyecto: el registro de sesiones sólo recupera
-  las que quedaron abiertas.
   recupera su uso.
 - Lo anotado de un borrado que se purgó queda en `project_change`, aunque ese
   borrado ya no se puede deshacer.
