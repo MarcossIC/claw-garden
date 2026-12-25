@@ -104,8 +104,9 @@ cambio devolviendo las filas que conoce y olvidando todo lo anotado con
 `merge` o `delete`: con el tipo propio, las peticiones siguen anotadas. Al
 arrancar, el daemon MUST devolver lo que quedó anotado de cada unión o borrado
 que `memory.db` tiene como deshecho (`usage::projects::undone_changes`,
-`UsageDb::settle_undone`), en el orden en que se deshicieron, salvo que el
-proyecto se haya vuelto a unir o a borrar.
+`UsageDb::settle_undone`), en el orden en que se deshicieron, y en un empate
+los borrados antes que las uniones, salvo que el proyecto se haya vuelto a
+unir o a borrar.
 
 ## U6. La pasada
 
