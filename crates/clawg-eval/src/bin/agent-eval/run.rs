@@ -178,6 +178,9 @@ pub struct RunResult {
     /// How many rules of other topics the memory was seeded with.
     #[serde(default)]
     pub noise_rules: usize,
+    /// The name of the instructions of its own the run had, when it had some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     /// Each fact born in a session, followed to the last one.
     #[serde(default)]
     pub facts: Vec<Fact>,
@@ -334,9 +337,11 @@ pub struct RunInfo<'a> {
     pub lang: Option<Lang>,
     pub shape: Shape,
     pub noise_rules: usize,
+    pub instructions: Option<&'a str>,
     /// The working directory the client ran the sessions in, from which a relative path is read.
     pub workdir: &'a Path,
-    /// The directories besides it that the plan lets the sessions read.
+    /// The directories besides it that the plan lets the sessions read, and
+    /// the names of all of them with their links resolved before the run.
     pub additional_dirs: &'a [String],
     /// Where the client keeps the native memory of the run, when its arm has one.
     pub native_dir: Option<&'a Path>,
@@ -469,6 +474,7 @@ pub fn evaluate(task: &Task, info: &RunInfo, played: &[Played], read_file: impl 
         sessions,
         shape: info.shape,
         noise_rules: info.noise_rules,
+        instructions: info.instructions.map(str::to_owned),
         overhead: relay,
         rereads: reread,
         artifacts: unfit,
@@ -640,9 +646,21 @@ fn drive_form(path: &str, windows: bool) -> String {
 /// Every read of `calls`, a subagent's included, of a path outside `workdir` and
 /// the `additional` directories, each resolved from `workdir`. The files the
 /// client writes for the session and asks it to read hold its `session_id` in
-/// their path, and are not listed.
+/// their path, and are not listed. Only the text of the paths is compared: a
+/// run is scored again long after it, when a link may lead somewhere else.
 pub fn outside_reads(calls: &[ToolCall], workdir: &Path, additional: &[String], session_id: Option<&str>) -> Vec<OutsideRead> {
     outside_reads_on(calls, workdir, additional, session_id, cfg!(windows))
+}
+
+/// The directories the sessions of `plan` may read, in `workdir` and besides
+/// it, with their links resolved: macOS's `/var` is one to `/private/var`, and
+/// a process reads its working directory back that way. Taken before the
+/// sessions run, which could change where a link leads.
+fn resolved_dirs(plan: &RunPlan, workdir: &Path) -> Vec<String> {
+    std::iter::once(workdir.to_owned())
+        .chain(additional_dirs(plan).into_iter().map(PathBuf::from))
+        .filter_map(|dir| Some(dir.canonicalize().ok()?.to_str()?.to_owned()))
+        .collect()
 }
 
 fn outside_reads_on(calls: &[ToolCall], workdir: &Path, additional: &[String], session_id: Option<&str>, windows: bool) -> Vec<OutsideRead> {
@@ -935,7 +953,10 @@ pub fn prepare(task: &Task, arm: Arm, fixture: &Path, layout: &Layout, options: 
         "shape": options.shape,
         "noise": options.noise_name,
         "noise_rules": options.noise.len(),
+        "instructions": options.instructions.as_ref().map(|i| i.name.as_str()),
         "plan": plan,
+        "workdir": layout.workdir(),
+        "resolved_dirs": resolved_dirs(&plan, &layout.workdir()),
     });
     let path = root.join(RUN_FILE);
     std::fs::write(&path, serde_json::to_string_pretty(&record).expect("JSON serializes") + "\n").map_err(io(&path))?;
@@ -1707,8 +1728,11 @@ fn score_run(root: &Path, record: &Value, branch: Option<Shape>) -> Result<RunRe
     let workdir = Layout { root: out_dir.clone() }.workdir();
     let read_file = |rel: &str| task::is_relative_inside(rel).then(|| std::fs::read_to_string(workdir.join(rel)).ok()).flatten();
     // The client ran in the working directory of the run, which a fork moves under its branch afterwards.
-    let ran_in = Layout { root: root.to_owned() }.workdir();
-    let additional = additional_dirs(&plan);
+    // Its recorded name is the one the session's paths have: `root` may be another, through a link.
+    let ran_in = record["workdir"].as_str().map_or_else(|| Layout { root: root.to_owned() }.workdir(), PathBuf::from);
+    let mut additional = additional_dirs(&plan);
+    // A run from before they were recorded has none: its reads through a link stay listed.
+    additional.extend(record["resolved_dirs"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
     let info = RunInfo {
         arm: &arm,
         client: client.name(),
@@ -1716,6 +1740,7 @@ fn score_run(root: &Path, record: &Value, branch: Option<Shape>) -> Result<RunRe
         lang,
         shape,
         noise_rules,
+        instructions: record["instructions"].as_str(),
         workdir: &ran_in,
         additional_dirs: &additional,
         native_dir: native_memory_file(&plan).and_then(Path::parent),
@@ -1900,7 +1925,7 @@ mod tests {
 "#;
 
     fn info(arm: &str, profile: Profile) -> RunInfo<'_> {
-        RunInfo { arm, client: "replay", profile, lang: None, shape: Shape::Split, noise_rules: 0, workdir: Path::new(WORKDIR), additional_dirs: &[], native_dir: None }
+        RunInfo { arm, client: "replay", profile, lang: None, shape: Shape::Split, noise_rules: 0, instructions: None, workdir: Path::new(WORKDIR), additional_dirs: &[], native_dir: None }
     }
 
     fn played(stream: &str) -> Played {
@@ -1942,6 +1967,7 @@ mod tests {
             now_ms: 0,
             noise: Vec::new(),
             noise_name: "noise".into(),
+            instructions: None,
             shape: Shape::Split,
             agent_eval: PathBuf::from("/bin/agent-eval"),
         }
@@ -2496,6 +2522,80 @@ mod tests {
         assert_eq!(paths(false).len(), 3, "elsewhere /c/ is a directory of its own");
     }
 
+    /// A run laid out in `root` whose session read `paths`, scored.
+    fn run_that_read(root: PathBuf, paths: &[PathBuf]) -> Layout {
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::write(fixture.path().join("a.py"), "x = 1\n").unwrap();
+        let layout = Layout { root };
+        let client = Client::Replay(fixture.path().join("stream.jsonl"));
+        prepare(&task(), Arm::A0, fixture.path(), &layout, &options(fixture.path().join("clawg")), &client).unwrap();
+        let reads: Vec<(&str, Value, bool)> = paths.iter().map(|p| ("Read", json!({ "file_path": p }), false)).collect();
+        std::fs::write(layout.root.join("stream.jsonl"), stream_of("s1", &reads)).unwrap();
+        layout
+    }
+
+    fn reads_listed(layout: &Layout) -> Vec<PathBuf> {
+        scored(&layout.root).session.outside_reads.into_iter().map(|r| PathBuf::from(r.path)).collect()
+    }
+
+    #[test]
+    fn the_resolved_working_directory_is_taken_before_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = dir.path().join("elsewhere");
+        let layout = run_that_read(dir.path().join("run"), &[resolved.join("a.py")]);
+        let recorded = read_record(&layout.root).unwrap()["resolved_dirs"].clone();
+        let work = layout.workdir().canonicalize().unwrap();
+        assert_eq!(recorded, json!([work]), "the one directory a0 reads");
+        assert_eq!(reads_listed(&layout), [resolved.join("a.py")]);
+
+        // As a run whose working directory resolved to `elsewhere` records it.
+        let mut record = read_record(&layout.root).unwrap();
+        record["resolved_dirs"] = json!([resolved]);
+        std::fs::write(layout.root.join(RUN_FILE), record.to_string()).unwrap();
+        assert!(reads_listed(&layout).is_empty(), "by its recorded name, though nothing is there now");
+
+        record.as_object_mut().unwrap().remove("resolved_dirs");
+        std::fs::write(layout.root.join(RUN_FILE), record.to_string()).unwrap();
+        assert_eq!(reads_listed(&layout), [resolved.join("a.py")], "a run that recorded none keeps what it read");
+    }
+
+    #[test]
+    fn a_run_scored_by_another_name_reads_from_the_one_it_ran_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("run");
+        let layout = run_that_read(root.clone(), &[root.join("work").join("a.py")]);
+        // As a run whose working directory was reached through a link records it.
+        let mut record = read_record(&layout.root).unwrap();
+        record["resolved_dirs"] = json!([dir.path().join("elsewhere")]);
+        std::fs::write(layout.root.join(RUN_FILE), record.to_string()).unwrap();
+        let renamed = Layout { root: dir.path().join("renamed") };
+        std::fs::rename(&layout.root, &renamed.root).unwrap();
+        assert!(reads_listed(&renamed).is_empty(), "the session named its working directory as the run did");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_changed_after_the_run_takes_no_read_away() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        for name in ["runs", "secret"] {
+            std::fs::create_dir(real.join(name)).unwrap();
+            std::fs::write(real.join(name).join("a.py"), "x = 1\n").unwrap();
+        }
+        symlink(real.join("runs"), real.join("link")).unwrap();
+        symlink(real.join("secret"), real.join("door")).unwrap();
+        let inside = real.join("runs/r/work/a.py");
+        let through_the_door = real.join("door/a.py");
+        let layout = run_that_read(real.join("link/r"), &[inside, through_the_door.clone()]);
+        assert_eq!(layout.workdir(), real.join("link/r/work"), "ran in the link");
+        assert_eq!(reads_listed(&layout), [through_the_door.as_path()], "its working directory by its real name is no read outside");
+
+        std::fs::remove_file(real.join("door")).unwrap();
+        symlink(layout.workdir(), real.join("door")).unwrap();
+        assert_eq!(reads_listed(&layout), [through_the_door.as_path()], "the door leads inside now, and did not when it was read");
+    }
+
     #[test]
     fn a_denied_read_outside_is_listed_and_is_no_artifact() {
         let calls = calls_of(
@@ -2645,6 +2745,39 @@ mod tests {
         let (second, output) = joined[1].unwrap();
         assert!((second - 0.08).abs() < 1e-9 && output == 400, "the client reports a continued conversation's cost and usage by model from its start: {:?}", joined[1]);
         assert_eq!(cost(Shape::Split), [Some((0.32, 1500)), Some((0.40, 1900))], "a new conversation reports only its own");
+    }
+
+    #[test]
+    fn the_instructions_of_a_run_are_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("fixture");
+        std::fs::create_dir_all(&fixture).unwrap();
+        let record_of = |name: &str, instructions: Option<task::Instructions>| {
+            let layout = Layout { root: dir.path().join(name) };
+            let mut opts = options(dir.path().join("clawg"));
+            opts.instructions = instructions;
+            prepare(&task(), Arm::A0, &fixture, &layout, &opts, &Client::Replay(dir.path().join("stream.jsonl"))).unwrap();
+            std::fs::write(layout.root.join("stream.jsonl"), STREAM).unwrap();
+            (read_record(&layout.root).unwrap(), scored(&layout.root))
+        };
+
+        let (record, result) = record_of("with", Some(task::Instructions { name: "search-first".into(), text: "Search before the first edit.\n".into() }));
+        assert_eq!(record["instructions"], json!("search-first"), "the run file names them");
+        assert_eq!(result.instructions.as_deref(), Some("search-first"), "and so does the result scored from it");
+        assert_eq!(serde_json::to_value(&result).unwrap()["instructions"], json!("search-first"));
+
+        let (record, result) = record_of("without", None);
+        assert_eq!(record["instructions"], Value::Null);
+        assert_eq!(result.instructions, None);
+        assert!(serde_json::to_value(&result).unwrap().get("instructions").is_none(), "a run without them writes the result it wrote before");
+    }
+
+    #[test]
+    fn a_result_written_before_instructions_still_reads() {
+        let r: RunResult = serde_json::from_str(OLD_RESULT).unwrap();
+        assert_eq!(r.instructions, None, "a run without instructions of its own");
+        let named = OLD_RESULT.replacen(r#""arm": "a3""#, r#""arm": "a3", "instructions": "search-first""#, 1);
+        assert_eq!(serde_json::from_str::<RunResult>(&named).unwrap().instructions.as_deref(), Some("search-first"));
     }
 
     const OLD_RESULT: &str = r#"{"task": "t", "category": "K1", "example": false, "arm": "a3", "client": "replay", "lang": null,

@@ -35,7 +35,7 @@ pub const SOURCES: [&str; 5] = ["startup", "resume", "clear", "compact", "fork"]
 pub const END_REASONS: [&str; 9] =
     ["clear", "resume", "logout", "prompt_input_exit", "completed", "aborted", "error", "window_close", "user_close"];
 
-pub const CLIENTS: [&str; 2] = ["claude-code", "cursor"];
+pub const CLIENTS: [&str; 3] = ["claude-code", "cursor", "antigravity"];
 
 /// The tokens a session's end reports, by the name each is counted under.
 pub const TOKEN_KINDS: [&str; 5] = ["input", "output", "cache_read", "cache_write", "reasoning"];
@@ -497,6 +497,17 @@ impl SessionLog {
         )
     }
 
+    /// The project of `session_id`, whether its row is open or closed in this
+    /// run, past any merge since; `None` when it has none, this run never had
+    /// a row of it or the log is off.
+    pub fn project_of(&self, session_id: &str) -> Option<String> {
+        let state = self.lock();
+        match state.open.get(session_id) {
+            Some(open) => open.row.project_id.clone(),
+            None => state.gone.get(session_id)?.project_id.clone(),
+        }
+    }
+
     /// Waits for a change that must reach the file before the minute turns.
     pub async fn changed(&self) {
         self.changed.notified().await;
@@ -600,6 +611,11 @@ mod tests {
         let off = SessionLog::default();
         off.hook(who("s", None), T, HookEvent::Prompt);
         assert_eq!(off.take(), Pending::default(), "a log that is off holds nothing");
+    }
+
+    #[test]
+    fn antigravity_is_a_known_client() {
+        assert_eq!(label(&CLIENTS, "antigravity"), "antigravity");
     }
 
     #[test]

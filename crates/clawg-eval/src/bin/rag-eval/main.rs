@@ -1722,6 +1722,55 @@ mod tests {
     use super::*;
     use clawg_core::eval_api::{production_lexical_budget, sha256_hex, EvalIngest, EvalSave};
 
+    /// The UTC dates a results file of a run that just ended can carry: today,
+    /// or yesterday when the run started before midnight and the test reads
+    /// its file after it.
+    fn run_dates(now_secs: u64) -> [String; 2] {
+        [now_secs, now_secs.saturating_sub(86_400)].map(|secs| {
+            let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+            format!("{y:04}-{m:02}-{d:02}")
+        })
+    }
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock after 1970").as_secs()
+    }
+
+    /// The results file `<date>-<name>` a run that ended by `now_secs` wrote
+    /// in `out_dir`, if there is one.
+    fn results_file_at(out_dir: &std::path::Path, name: &str, now_secs: u64) -> Option<std::path::PathBuf> {
+        run_dates(now_secs).into_iter().map(|date| out_dir.join(format!("{date}-{name}"))).find(|path| path.exists())
+    }
+
+    fn find_results_file(out_dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+        results_file_at(out_dir, name, now_secs())
+    }
+
+    fn results_file(out_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        find_results_file(out_dir, name).unwrap_or_else(|| panic!("no results file {name} in {}", out_dir.display()))
+    }
+
+    #[test]
+    fn results_file_accepts_the_date_on_either_side_of_the_run() {
+        let out_dir = temp_path("results-dates");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let now = now_secs();
+        let [today, yesterday] = run_dates(now);
+        let (y, m, d) = civil_from_days((now / 86_400) as i64 - 2);
+        let older = format!("{y:04}-{m:02}-{d:02}");
+
+        std::fs::write(out_dir.join(format!("{older}-fake-older.json")), "{}").unwrap();
+        std::fs::write(out_dir.join(format!("{yesterday}-fake-yesterday.json")), "{}").unwrap();
+        std::fs::write(out_dir.join(format!("{today}-fake-today.json")), "{}").unwrap();
+        std::fs::write(out_dir.join("fake-undated.json"), "{}").unwrap();
+
+        assert_eq!(results_file_at(&out_dir, "fake-today.json", now), Some(out_dir.join(format!("{today}-fake-today.json"))));
+        assert_eq!(results_file_at(&out_dir, "fake-yesterday.json", now), Some(out_dir.join(format!("{yesterday}-fake-yesterday.json"))));
+        assert_eq!(results_file_at(&out_dir, "fake-older.json", now), None);
+        assert_eq!(results_file_at(&out_dir, "fake-undated.json", now), None);
+        assert_eq!(run_dates(86_400 * 10_957), ["2000-01-01".to_string(), "1999-12-31".to_string()]);
+    }
+
     #[test]
     fn civil_from_days_matches_known_reference_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
@@ -2529,8 +2578,8 @@ mod tests {
         assert_eq!(ranked.len(), 5, "only the five rows carrying the token match: {ranked:?}");
         assert!(ranked.iter().all(|r| ["c1", "c2", "c3", "c4", "c5"].contains(r)), "{ranked:?}");
 
-        let full_path = out_dir.join(format!("{}-fake-full.json", current_date_string()));
-        let lexical_path = out_dir.join(format!("{}-fake-{LEXICAL_ONLY_SLUG}.json", current_date_string()));
+        let full_path = results_file(&out_dir, "fake-full.json");
+        let lexical_path = results_file(&out_dir, &format!("fake-{LEXICAL_ONLY_SLUG}.json"));
         diff::diff_files(&lexical_path, &full_path).expect("the two arms compare");
 
         std::fs::remove_file(&golden_path).ok();
@@ -2662,9 +2711,7 @@ mod tests {
         let code = run(args.into_iter()).await;
         assert_eq!(code, EXIT_OK, "a valid --fake run must exit 0");
 
-        let expected_filename = format!("{}-fake.json", current_date_string());
-        let results_path = out_dir.join(&expected_filename);
-        assert!(results_path.exists(), "results file must exist at {}", results_path.display());
+        let results_path = results_file(&out_dir, "fake.json");
 
         let contents = std::fs::read_to_string(&results_path).expect("must read the results file");
         let json: serde_json::Value = serde_json::from_str(&contents).expect("results must be valid JSON");
@@ -2895,9 +2942,7 @@ mod tests {
     }
 
     fn read_results(out_dir: &std::path::Path, tag: &str) -> serde_json::Value {
-        let filename = format!("{}-fake-{tag}.json", current_date_string());
-        let raw = std::fs::read_to_string(out_dir.join(&filename))
-            .unwrap_or_else(|e| panic!("{filename} must exist: {e}"));
+        let raw = std::fs::read_to_string(results_file(out_dir, &format!("fake-{tag}.json"))).unwrap();
         serde_json::from_str(&raw).unwrap()
     }
 
@@ -2995,10 +3040,7 @@ mod tests {
 
         let entries: Vec<_> = std::fs::read_dir(&out_dir).expect("out dir must exist").collect();
         assert_eq!(entries.len(), 1, "zero sweep flags must write exactly one file, got {entries:?}");
-        let expected_filename = format!("{}-fake.json", current_date_string());
-        assert!(out_dir.join(&expected_filename).exists());
-
-        let written = std::fs::read_to_string(out_dir.join(&expected_filename)).unwrap();
+        let written = std::fs::read_to_string(results_file(&out_dir, "fake.json")).unwrap();
         let json: serde_json::Value = serde_json::from_str(&written).unwrap();
         assert!(json.get("scoring_config").is_some());
         // Derived from EvalScoringConfig::default() rather than a bare
@@ -3136,13 +3178,12 @@ mod tests {
              'results file already exists' and leaves the comparison with one half of its data"
         );
 
-        let date = current_date_string();
         let default_run: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(out_dir.join(format!("{date}-fake.json"))).unwrap(),
+            &std::fs::read_to_string(results_file(&out_dir, "fake.json")).unwrap(),
         )
         .unwrap();
         let trigram_run: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(out_dir.join(format!("{date}-fake-tok-trigram.json"))).unwrap(),
+            &std::fs::read_to_string(results_file(&out_dir, "fake-tok-trigram.json")).unwrap(),
         )
         .unwrap();
 
@@ -3251,9 +3292,7 @@ mod tests {
     }
 
     fn read_follow_up_results(out_dir: &std::path::Path, arm: &str) -> serde_json::Value {
-        let filename = format!("{}-fake-followup-{arm}.json", current_date_string());
-        let raw = std::fs::read_to_string(out_dir.join(&filename))
-            .unwrap_or_else(|e| panic!("{filename} must exist: {e}"));
+        let raw = std::fs::read_to_string(results_file(out_dir, &format!("fake-followup-{arm}.json"))).unwrap();
         serde_json::from_str(&raw).unwrap()
     }
 
@@ -3380,17 +3419,16 @@ mod tests {
             "a gap the golden set cannot resolve must be a hard error, not a weak result"
         );
 
-        let date = current_date_string();
         assert!(
-            out_dir.join(format!("{date}-fake-followup-ceiling.json")).exists(),
+            find_results_file(&out_dir, "fake-followup-ceiling.json").is_some(),
             "the ceiling arm was computed, so its results file must still be written"
         );
         assert!(
-            out_dir.join(format!("{date}-fake-followup-floor.json")).exists(),
+            find_results_file(&out_dir, "fake-followup-floor.json").is_some(),
             "the floor arm was computed, so its results file must still be written"
         );
         assert!(
-            !out_dir.join(format!("{date}-fake-followup-treatment.json")).exists(),
+            find_results_file(&out_dir, "fake-followup-treatment.json").is_none(),
             "the treatment arm must never be scored on a void run — a treatment file here means \
              the gate was evaluated AFTER it instead of before"
         );
@@ -3467,12 +3505,11 @@ mod tests {
         let code = run(agent_view_args(&golden_path, &out_dir, &[]).into_iter()).await;
         assert_eq!(code, EXIT_OK);
 
-        let date = current_date_string();
         assert!(
-            !out_dir.join(format!("{date}-fake.json")).exists(),
+            find_results_file(&out_dir, "fake.json").is_none(),
             "an agent-view run must not pose as the ordinary retrieval baseline"
         );
-        let path = out_dir.join(format!("{date}-fake-agent-view.json"));
+        let path = results_file(&out_dir, "fake-agent-view.json");
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("results file")).expect("valid JSON");
         assert_eq!(json["tag"], "agent-view");
@@ -3502,7 +3539,7 @@ mod tests {
 
         assert_eq!(run(agent_view_args(&golden_path, &out_dir, &[]).into_iter()).await, EXIT_OK);
 
-        let path = out_dir.join(format!("{}-fake-agent-view.json", current_date_string()));
+        let path = results_file(&out_dir, "fake-agent-view.json");
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("results file")).expect("valid JSON");
         let per_case = &json["agent_view"]["per_case"];

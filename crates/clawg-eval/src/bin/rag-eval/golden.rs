@@ -814,13 +814,9 @@ mod tests {
 
     #[test]
     fn malformed_json_is_a_parse_error() {
-        let path = std::env::temp_dir().join(format!(
-            "rag-eval-golden-test-malformed-{}.json",
-            std::process::id()
-        ));
+        let path = crate::test_temp::temp_path("golden-malformed.json");
         std::fs::write(&path, "{ this is not valid json").expect("write temp fixture");
         let result = load(&path);
-        std::fs::remove_file(&path).ok();
         match result {
             Err(GoldenError::Parse { .. }) => {}
             other => panic!("expected Parse error, got {other:?}"),
@@ -831,10 +827,7 @@ mod tests {
 
     #[test]
     fn missing_file_is_an_io_error() {
-        let path = std::env::temp_dir().join(format!(
-            "rag-eval-golden-test-missing-{}-does-not-exist.json",
-            std::process::id()
-        ));
+        let path = crate::test_temp::temp_path("golden-missing.json");
         assert!(!path.exists(), "fixture path must not exist for this test");
         let result = load(&path);
         match result {
@@ -847,14 +840,10 @@ mod tests {
 
     #[test]
     fn loaded_golden_carries_the_sha256_of_its_own_raw_bytes() {
-        let path = std::env::temp_dir().join(format!(
-            "rag-eval-golden-test-hash-{}.json",
-            std::process::id()
-        ));
+        let path = crate::test_temp::temp_path("golden-hash.json");
         std::fs::write(&path, VALID_MINIMAL).expect("write temp fixture");
 
         let loaded = load(&path).expect("valid fixture must load");
-        std::fs::remove_file(&path).ok();
 
         assert_eq!(
             loaded.content_sha256,
@@ -878,14 +867,10 @@ mod tests {
     /// start including the new field's default value and drift.
     #[test]
     fn an_added_optional_field_does_not_change_content_sha256() {
-        let path = std::env::temp_dir().join(format!(
-            "rag-eval-golden-test-history-hash-{}.json",
-            std::process::id()
-        ));
+        let path = crate::test_temp::temp_path("golden-history-hash.json");
         std::fs::write(&path, VALID_MINIMAL).expect("write temp fixture");
 
         let loaded = load(&path).expect("valid fixture must load");
-        std::fs::remove_file(&path).ok();
 
         assert_eq!(
             loaded.content_sha256,

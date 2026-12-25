@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 
 use super::claude_code::CallResult;
+use super::projects::Undone;
 use super::Tokens;
 use crate::metrics::store::{create_private, is_unreadable, set_aside_path};
 
@@ -35,12 +36,34 @@ const RECORD_TABLES: [&str; 3] = ["response", "clawg_call", "unread_line"];
 
 /// The tables whose rows belong to a project, each with the column that,
 /// beside `agent`, keys a row.
-const ROW_TABLES: [(&str, &str); 2] =
-    [("response", "response_id"), ("clawg_call", "call_id")];
+const ROW_TABLES: [(&str, &str); 3] = [
+    ("response", "response_id"),
+    ("clawg_call", "call_id"),
+    ("api_request", "request_id"),
+];
+
+/// The tables a copy made before them may lack: imported only when the copy
+/// has them.
+const LATER_TABLES: [&str; 2] = ["api_request", "response_request"];
 
 /// The kinds of project change the journal notes.
 const MERGE: &str = "merge";
 const DELETE: &str = "delete";
+
+/// The table whose rows are noted under a kind of their own.
+const REQUEST_TABLE: &str = "api_request";
+
+/// The kind the rows of `table` are noted under for a change of `kind`. A
+/// clawg from before `api_request` undoes a change by moving the rows of the
+/// tables it knows and forgetting all it finds noted under `kind`: under
+/// another one the requests stay noted, and [`UsageDb::settle_undone`] gives
+/// them back.
+fn noted_kind(kind: &str, table: &str) -> String {
+    match table {
+        REQUEST_TABLE => format!("{kind}_request"),
+        _ => kind.to_string(),
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum UsageError {
@@ -93,6 +116,32 @@ pub struct CallRow {
     pub response_chars: Option<u64>,
 }
 
+/// One request a client reported making to a model, with what it cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiRequestRow {
+    pub agent: String,
+    pub request_id: String,
+    pub at_ms: i64,
+    pub utc_offset_s: i64,
+    pub session_id: String,
+    pub project_id: Option<String>,
+    pub machine_id: String,
+    pub model: String,
+    /// What the request was for, as the client names it.
+    pub query_source: Option<String>,
+    /// Never a reasoning count: the client does not report one apart.
+    pub tokens: Tokens,
+    pub cost_usd_micros: Option<u64>,
+}
+
+/// The request a response of a transcript answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseRequest {
+    pub agent: String,
+    pub response_id: String,
+    pub request_id: String,
+}
+
 /// A response line that could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadRow {
@@ -116,6 +165,7 @@ pub struct SourceKey {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Batch {
     pub responses: Vec<ResponseRow>,
+    pub requests: Vec<ResponseRequest>,
     pub calls: Vec<CallRow>,
     pub results: Vec<CallResult>,
     pub unread: Vec<UnreadRow>,
@@ -136,6 +186,7 @@ pub struct Imported {
     pub responses: u64,
     pub calls: u64,
     pub unread: u64,
+    pub api_requests: u64,
 }
 
 pub struct UsageDb {
@@ -224,6 +275,13 @@ impl UsageDb {
         for row in &batch.responses {
             insert_response(&tx, row)?;
         }
+        for link in &batch.requests {
+            tx.execute(
+                "INSERT OR IGNORE INTO response_request \
+                 (agent, response_id, request_id) VALUES (?1, ?2, ?3)",
+                params![link.agent, link.response_id, link.request_id],
+            )?;
+        }
         for row in &batch.calls {
             insert_call(&tx, row)?;
         }
@@ -252,6 +310,21 @@ impl UsageDb {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Writes `rows` in one transaction, leaving a request already kept as
+    /// it is, and says how many were new.
+    pub fn write_api_requests(
+        &mut self,
+        rows: &[ApiRequestRow],
+    ) -> Result<usize, UsageError> {
+        let tx = self.conn.transaction()?;
+        let mut added = 0;
+        for row in rows {
+            added += insert_api_request(&tx, row)?;
+        }
+        tx.commit()?;
+        Ok(added)
     }
 
     /// How far each file was read.
@@ -348,6 +421,26 @@ impl UsageDb {
         self.give_back(DELETE, delete_id, project_id, None)
     }
 
+    /// Undoes each of `undone`, the changes the memory store has undone, that
+    /// still has rows noted: an older clawg undid it without knowing all of
+    /// them, or its write here failed.
+    pub fn settle_undone(
+        &mut self,
+        undone: &[Undone],
+    ) -> Result<(), UsageError> {
+        for change in undone {
+            match change {
+                Undone::Merge { id, source, target } => {
+                    self.undo_merge(*id, source, target)?
+                }
+                Undone::Delete { id, project } => {
+                    self.undo_delete(*id, project)?
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Gives `owner` back the rows change `change_id` of `kind` noted as its
     /// own and that are where the change left them, `now_in`, and forgets
     /// what the change noted: the memory store undoes a change only once.
@@ -368,13 +461,10 @@ impl UsageDb {
                        WHERE kind = ?1 AND change_id = ?2 \
                        AND row_table = '{table}' AND project_id = ?3)"
                 ),
-                params![kind, change_id, owner, now_in],
+                params![noted_kind(kind, table), change_id, owner, now_in],
             )?;
         }
-        tx.execute(
-            "DELETE FROM project_change WHERE kind = ?1 AND change_id = ?2",
-            params![kind, change_id],
-        )?;
+        forget_change(&tx, kind, change_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -413,6 +503,71 @@ impl UsageDb {
                     cache_write: count(13)?,
                     reasoning: count(14)?,
                 },
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The requests from `since_ms` on, oldest first.
+    pub fn api_requests_since(
+        &self,
+        since_ms: i64,
+    ) -> Result<Vec<ApiRequestRow>, UsageError> {
+        if !has_table(&self.conn, "api_request")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT agent, request_id, at_ms, utc_offset_s, session_id, \
+             project_id, machine_id, model, query_source, input, output, \
+             cache_read, cache_write, cost_usd_micros FROM api_request \
+             WHERE at_ms >= ?1 ORDER BY at_ms, request_id",
+        )?;
+        let rows = stmt.query_map([since_ms], |r| {
+            let count = |i: usize| -> rusqlite::Result<Option<u64>> {
+                Ok(r.get::<_, Option<i64>>(i)?.map(|n| n as u64))
+            };
+            Ok(ApiRequestRow {
+                agent: r.get(0)?,
+                request_id: r.get(1)?,
+                at_ms: r.get(2)?,
+                utc_offset_s: r.get(3)?,
+                session_id: r.get(4)?,
+                project_id: r.get(5)?,
+                machine_id: r.get(6)?,
+                model: r.get(7)?,
+                query_source: r.get(8)?,
+                tokens: Tokens {
+                    input: count(9)?,
+                    output: count(10)?,
+                    cache_read: count(11)?,
+                    cache_write: count(12)?,
+                    reasoning: None,
+                },
+                cost_usd_micros: count(13)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The request of each response from `since_ms` on.
+    pub fn response_requests_since(
+        &self,
+        since_ms: i64,
+    ) -> Result<Vec<ResponseRequest>, UsageError> {
+        if !has_table(&self.conn, "response_request")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT l.agent, l.response_id, l.request_id \
+             FROM response_request l JOIN response r \
+             ON r.agent = l.agent AND r.response_id = l.response_id \
+             WHERE r.at_ms >= ?1 ORDER BY r.at_ms, l.response_id",
+        )?;
+        let rows = stmt.query_map([since_ms], |r| {
+            Ok(ResponseRequest {
+                agent: r.get(0)?,
+                response_id: r.get(1)?,
+                request_id: r.get(2)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -542,11 +697,34 @@ impl UsageDb {
              SELECT * FROM other.unread_line",
             [],
         )?;
+        let mut api_requests = 0;
+        for table in LATER_TABLES {
+            let present: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM other.sqlite_master \
+                 WHERE type = 'table' AND name = ?1)",
+                [table],
+                |r| r.get(0),
+            )?;
+            if !present {
+                continue;
+            }
+            let added = tx.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO main.{table} \
+                     SELECT * FROM other.{table}"
+                ),
+                [],
+            )?;
+            if table == "api_request" {
+                api_requests = added as u64;
+            }
+        }
         tx.commit()?;
         Ok(Imported {
             responses: responses as u64,
             calls: calls as u64,
             unread: unread as u64,
+            api_requests,
         })
     }
 }
@@ -587,10 +765,27 @@ CREATE TABLE IF NOT EXISTS project_change (
     agent TEXT NOT NULL, row_id TEXT NOT NULL,
     PRIMARY KEY (kind, change_id, row_table, agent, row_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS api_request (
+    agent TEXT NOT NULL, request_id TEXT NOT NULL,
+    at_ms INTEGER NOT NULL, utc_offset_s INTEGER NOT NULL,
+    session_id TEXT NOT NULL, project_id TEXT, machine_id TEXT NOT NULL,
+    model TEXT NOT NULL, query_source TEXT,
+    input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER,
+    cost_usd_micros INTEGER,
+    PRIMARY KEY (agent, request_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS response_request (
+    agent TEXT NOT NULL, response_id TEXT NOT NULL, request_id TEXT NOT NULL,
+    PRIMARY KEY (agent, response_id)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS response_by_time ON response (at_ms);
 CREATE INDEX IF NOT EXISTS response_by_project ON response (project_id);
 CREATE INDEX IF NOT EXISTS call_by_id ON clawg_call (call_id);
 CREATE INDEX IF NOT EXISTS call_by_project ON clawg_call (project_id);
+CREATE INDEX IF NOT EXISTS request_by_time ON api_request (at_ms);
+CREATE INDEX IF NOT EXISTS request_by_project ON api_request (project_id);
+CREATE INDEX IF NOT EXISTS response_by_request
+    ON response_request (agent, request_id);
 ";
 
 /// Notes under change `change_id` of `kind` every row `project_id` has now.
@@ -602,10 +797,7 @@ fn note_rows(
     change_id: i64,
     project_id: &str,
 ) -> rusqlite::Result<()> {
-    tx.execute(
-        "DELETE FROM project_change WHERE kind = ?1 AND change_id = ?2",
-        params![kind, change_id],
-    )?;
+    forget_change(tx, kind, change_id)?;
     for (table, id) in ROW_TABLES {
         tx.execute(
             &format!(
@@ -614,9 +806,22 @@ fn note_rows(
                  SELECT ?1, ?2, project_id, '{table}', agent, {id} \
                  FROM {table} WHERE project_id = ?3"
             ),
-            params![kind, change_id, project_id],
+            params![noted_kind(kind, table), change_id, project_id],
         )?;
     }
+    Ok(())
+}
+
+/// Forgets every row noted under change `change_id` of `kind`.
+fn forget_change(
+    tx: &rusqlite::Transaction<'_>,
+    kind: &str,
+    change_id: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM project_change WHERE kind IN (?1, ?2) AND change_id = ?3",
+        params![kind, noted_kind(kind, REQUEST_TABLE), change_id],
+    )?;
     Ok(())
 }
 
@@ -629,15 +834,20 @@ fn check_version(conn: &Connection) -> Result<(), UsageError> {
     Ok(())
 }
 
+/// Whether the file has table `name`: one opened to read keeps the tables
+/// of the clawg that wrote it.
+fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+         WHERE type = 'table' AND name = ?1)",
+        [name],
+        |r| r.get(0),
+    )
+}
+
 /// A value of `meta`; `None` in a file that has no such table yet.
 fn meta(conn: &Connection, key: &str) -> Result<Option<String>, UsageError> {
-    let has_meta: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
-         WHERE type = 'table' AND name = 'meta')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_meta {
+    if !has_table(conn, "meta")? {
         return Ok(None);
     }
     let value = conn
@@ -709,6 +919,35 @@ fn insert_call(
             row.machine_id,
             row.request_chars as i64,
             count(row.response_chars)
+        ],
+    )
+}
+
+fn insert_api_request(
+    tx: &rusqlite::Transaction<'_>,
+    row: &ApiRequestRow,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT OR IGNORE INTO api_request (agent, request_id, at_ms, \
+         utc_offset_s, session_id, project_id, machine_id, model, \
+         query_source, input, output, cache_read, cache_write, \
+         cost_usd_micros) VALUES \
+         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            row.agent,
+            row.request_id,
+            row.at_ms,
+            row.utc_offset_s,
+            row.session_id,
+            row.project_id,
+            row.machine_id,
+            row.model,
+            row.query_source,
+            count(row.tokens.input),
+            count(row.tokens.output),
+            count(row.tokens.cache_read),
+            count(row.tokens.cache_write),
+            count(row.cost_usd_micros)
         ],
     )
 }
@@ -1114,6 +1353,274 @@ mod tests {
         assert_eq!(journal(&db, "delete", 1).len(), 2);
         db.undo_delete(1, "app").unwrap();
         assert_eq!(owners(&db), [owned("msg_1", "app"), owned("toolu_1", "app")]);
+    }
+
+    fn request(id: &str, project: Option<&str>) -> ApiRequestRow {
+        ApiRequestRow {
+            agent: CLAUDE_CODE.into(),
+            request_id: id.into(),
+            at_ms: NOW,
+            utc_offset_s: -10_800,
+            session_id: "sess-1".into(),
+            project_id: project.map(str::to_string),
+            machine_id: "m1".into(),
+            model: "claude-haiku-5-5".into(),
+            query_source: Some("auxiliary".into()),
+            tokens: Tokens {
+                input: Some(2),
+                output: Some(4),
+                cache_read: Some(28_971),
+                cache_write: Some(0),
+                reasoning: None,
+            },
+            cost_usd_micros: Some(292),
+        }
+    }
+
+    #[test]
+    fn an_api_request_is_stored_once() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        let first = request("req_1", Some("app"));
+        let mut again = first.clone();
+        again.cost_usd_micros = Some(9_999);
+
+        assert_eq!(db.write_api_requests(std::slice::from_ref(&first)).unwrap(), 1);
+        assert_eq!(db.write_api_requests(&[again]).unwrap(), 0);
+
+        assert_eq!(db.api_requests_since(0).unwrap(), [first]);
+    }
+
+    #[test]
+    fn a_response_keeps_the_request_it_answered() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        let link = ResponseRequest {
+            agent: CLAUDE_CODE.into(),
+            response_id: "msg_1".into(),
+            request_id: "req_1".into(),
+        };
+        let batch = Batch {
+            responses: vec![response("msg_1", None)],
+            requests: vec![link.clone()],
+            ..Batch::default()
+        };
+
+        db.write(&batch).unwrap();
+        db.write(&batch).unwrap();
+
+        assert_eq!(db.response_requests_since(0).unwrap(), [link]);
+    }
+
+    #[test]
+    fn merge_and_undo_move_the_api_requests() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        db.write(&responses(vec![response("msg_a", Some("a"))])).unwrap();
+        let requests = [request("req_a", Some("a")), request("req_x", Some("x"))];
+        db.write_api_requests(&requests).unwrap();
+        let projects = |db: &UsageDb| -> Vec<Option<String>> {
+            db.api_requests_since(0)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.project_id)
+                .collect()
+        };
+
+        db.merge_project("a", "b", 1).unwrap();
+        assert_eq!(projects(&db), [Some("b".into()), Some("x".into())]);
+        db.undo_merge(1, "a", "b").unwrap();
+        assert_eq!(projects(&db), [Some("a".into()), Some("x".into())]);
+        db.delete_project("x", 2).unwrap();
+        assert_eq!(projects(&db), [Some("a".into()), None]);
+        db.undo_delete(2, "x").unwrap();
+        assert_eq!(projects(&db), [Some("a".into()), Some("x".into())]);
+        assert_eq!(owners(&db), [owned("msg_a", "a")]);
+    }
+
+    fn request_projects(db: &UsageDb) -> Vec<Option<String>> {
+        let requests = db.api_requests_since(0).unwrap();
+        requests.into_iter().map(|r| r.project_id).collect()
+    }
+
+    /// What a clawg from before the api requests does to undo change 1 of
+    /// `kind`: the rows of its two tables go back to `a`, and all it finds
+    /// noted under the change is forgotten.
+    fn undone_by_an_older_clawg(db: &UsageDb, kind: &str) {
+        let tables = [("response", "response_id"), ("clawg_call", "call_id")];
+        for (table, id) in tables {
+            let back = format!(
+                "UPDATE {table} SET project_id = 'a' WHERE (agent, {id}) IN \
+                 (SELECT agent, row_id FROM project_change WHERE kind = ?1 \
+                 AND change_id = 1 AND row_table = '{table}')"
+            );
+            db.conn.execute(&back, [kind]).unwrap();
+        }
+        let forget =
+            "DELETE FROM project_change WHERE kind = ?1 AND change_id = 1";
+        db.conn.execute(forget, [kind]).unwrap();
+    }
+
+    #[test]
+    fn an_undo_by_an_older_clawg_is_settled_for_the_api_requests() {
+        let (source, target) = ("a".to_string(), "b".to_string());
+        let merge = Undone::Merge { id: 1, source, target };
+        let delete = Undone::Delete { id: 1, project: "a".into() };
+        for (kind, undone) in [(MERGE, merge), (DELETE, delete)] {
+            let dir = crate::test_dir::test_dir();
+            let mut db = opened(&dir);
+            db.write(&responses(vec![response("msg_a", Some("a"))])).unwrap();
+            db.write_api_requests(&[request("req_a", Some("a"))]).unwrap();
+            match kind {
+                MERGE => db.merge_project("a", "b", 1).unwrap(),
+                _ => db.delete_project("a", 1).unwrap(),
+            }
+
+            undone_by_an_older_clawg(&db, kind);
+            assert_eq!(owners(&db), [owned("msg_a", "a")], "{kind}");
+            assert_ne!(request_projects(&db), [Some("a".into())], "{kind}");
+            db.settle_undone(std::slice::from_ref(&undone)).unwrap();
+
+            assert_eq!(request_projects(&db), [Some("a".into())], "{kind}");
+            let count = "SELECT COUNT(*) FROM project_change";
+            let noted: i64 =
+                db.conn.query_row(count, [], |r| r.get(0)).unwrap();
+            assert_eq!(noted, 0, "{kind}: nothing is left to settle");
+        }
+    }
+
+    #[test]
+    fn settling_leaves_a_request_that_moved_on() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        db.write_api_requests(&[request("req_a", Some("a"))]).unwrap();
+        db.merge_project("a", "b", 1).unwrap();
+        db.merge_project("b", "c", 2).unwrap();
+
+        let (source, target) = ("a".to_string(), "b".to_string());
+        db.settle_undone(&[Undone::Merge { id: 1, source, target }]).unwrap();
+
+        assert_eq!(request_projects(&db), [Some("c".into())]);
+    }
+
+    /// Schema 1 as a clawg from before the api requests wrote it.
+    fn schema_before_api_requests() -> String {
+        let journal = "
+        CREATE TABLE project_change (
+            kind TEXT NOT NULL, change_id INTEGER NOT NULL,
+            project_id TEXT NOT NULL, row_table TEXT NOT NULL,
+            agent TEXT NOT NULL, row_id TEXT NOT NULL,
+            PRIMARY KEY (kind, change_id, row_table, agent, row_id)
+        ) WITHOUT ROWID;";
+        format!("{SCHEMA_BEFORE_JOURNAL}{journal}")
+    }
+
+    #[test]
+    fn a_previous_record_opens_and_keeps_its_rows() {
+        let dir = crate::test_dir::test_dir();
+        let path = dir.path().join(USAGE_FILE);
+        let batch = Batch {
+            responses: vec![response("msg_1", Some("app"))],
+            calls: vec![call("toolu_1", Some("app"))],
+            ..Batch::default()
+        };
+        {
+            let mut old = Connection::open(&path).unwrap();
+            old.execute_batch(&schema_before_api_requests()).unwrap();
+            old.pragma_update(None, "user_version", 1).unwrap();
+            let tx = old.transaction().unwrap();
+            insert_response(&tx, &batch.responses[0]).unwrap();
+            insert_call(&tx, &batch.calls[0]).unwrap();
+            tx.execute(
+                "INSERT INTO project_change VALUES \
+                 ('delete', 5, 'gone', 'response', 'claude-code', 'msg_0')",
+                [],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let mut db = UsageDb::open(&path, NOW).unwrap();
+
+        assert_eq!(db.responses_since(0).unwrap(), batch.responses);
+        assert_eq!(db.calls_since(0).unwrap(), batch.calls);
+        assert_eq!(journal(&db, "delete", 5), [noted("gone", "response", "msg_0")]);
+        db.write_api_requests(&[request("req_1", Some("app"))]).unwrap();
+        let copy = dir.path().join("copy.db");
+        db.copy_to(&copy).unwrap();
+        let other = crate::test_dir::test_dir();
+        let mut target = opened(&other);
+        target.import_from(&copy).unwrap();
+        assert_eq!(target.api_requests_since(0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_previous_record_reads_without_api_requests() {
+        let dir = crate::test_dir::test_dir();
+        let path = dir.path().join(USAGE_FILE);
+        {
+            let mut old = Connection::open(&path).unwrap();
+            old.execute_batch(&schema_before_api_requests()).unwrap();
+            old.pragma_update(None, "user_version", 1).unwrap();
+            let tx = old.transaction().unwrap();
+            insert_response(&tx, &response("msg_1", None)).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let db = UsageDb::open_read_only(&path).unwrap();
+
+        assert!(db.api_requests_since(0).unwrap().is_empty());
+        assert!(db.response_requests_since(0).unwrap().is_empty());
+        assert_eq!(db.responses_since(0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_copy_without_the_api_requests_imports() {
+        let dir = crate::test_dir::test_dir();
+        let copy = dir.path().join("copy.db");
+        {
+            let mut old = Connection::open(&copy).unwrap();
+            old.execute_batch(&schema_before_api_requests()).unwrap();
+            old.pragma_update(None, "user_version", 1).unwrap();
+            let tx = old.transaction().unwrap();
+            insert_response(&tx, &response("msg_1", None)).unwrap();
+            tx.commit().unwrap();
+        }
+        let other = crate::test_dir::test_dir();
+        let mut target = opened(&other);
+
+        let added = target.import_from(&copy).unwrap();
+
+        assert_eq!(added.responses, 1);
+        assert!(target.api_requests_since(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_import_carries_the_api_requests_and_their_responses() {
+        let dir = crate::test_dir::test_dir();
+        let mut db = opened(&dir);
+        let link = ResponseRequest {
+            agent: CLAUDE_CODE.into(),
+            response_id: "msg_1".into(),
+            request_id: "req_1".into(),
+        };
+        let batch = Batch {
+            responses: vec![response("msg_1", None)],
+            requests: vec![link.clone()],
+            ..Batch::default()
+        };
+        db.write(&batch).unwrap();
+        db.write_api_requests(&[request("req_1", None)]).unwrap();
+        let copy = dir.path().join("copy.db");
+        db.copy_to(&copy).unwrap();
+        let other = crate::test_dir::test_dir();
+        let mut target = opened(&other);
+
+        let added = target.import_from(&copy).unwrap();
+
+        assert_eq!(added.api_requests, 1);
+        assert_eq!(target.api_requests_since(0).unwrap(), [request("req_1", None)]);
+        assert_eq!(target.response_requests_since(0).unwrap(), [link]);
     }
 
     #[test]

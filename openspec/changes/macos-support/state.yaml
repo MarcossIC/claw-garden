@@ -1,0 +1,10 @@
+change: macos-support
+objective: "4"
+depends_on: []
+phase: apply
+artifacts:
+  plan: done
+  apply: in_progress
+  verify: pending
+  archive: pending
+updated: 2026-12-18

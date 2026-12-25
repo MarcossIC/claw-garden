@@ -28,6 +28,15 @@ fn parse_protocol(raw: &str) -> Result<Variant, String> {
     Variant::parse(raw).ok_or_else(|| format!("`{raw}` is not a protocol variant; use full, short, lean or off"))
 }
 
+/// Reads a `--telemetry` value: `on` or `off`.
+fn parse_switch(raw: &str) -> Result<bool, String> {
+    match raw {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("`{raw}` is neither on nor off")),
+    }
+}
+
 /// Trims an `--agent` value, refusing one with nothing left: a blank id
 /// would be an agent no client could ever name again.
 fn parse_agent(raw: &str) -> Result<String, String> {
@@ -318,8 +327,8 @@ pub enum Command {
     },
     /// Connect clawg to an agent client: register the MCP server with this
     /// binary's absolute path and a pinned agent id, install the lifecycle
-    /// hooks and, for Claude Code, the memory protocol. Safe to run again;
-    /// what differs from the plan is reported and left as it is.
+    /// hooks and, for Claude Code and Antigravity, the memory protocol. Safe to
+    /// run again; what differs from the plan is reported and left as it is.
     Setup {
         client: SetupClient,
         /// Print what would change, and change nothing.
@@ -336,12 +345,18 @@ pub enum Command {
         /// Like `--local`, for the folder at DIR.
         #[arg(long, value_name = "DIR")]
         path: Option<PathBuf>,
-        /// Claude Code only: how much of the memory protocol the block in the
-        /// user's `CLAUDE.md` holds, `full`, `short`, `lean` (what setup
-        /// writes unless told otherwise) or `off`. Without it, setup keeps the
-        /// variant chosen before.
+        /// Claude Code and Antigravity: how much of the memory protocol the
+        /// block in `CLAUDE.md` or `GEMINI.md` holds, `full`, `short`, `lean`
+        /// (what setup writes unless told otherwise) or `off`. Without it,
+        /// setup keeps the variant chosen before.
         #[arg(long, value_name = "VARIANT", value_parser = parse_protocol, conflicts_with_all = ["remove", "local", "path"])]
         protocol: Option<Variant>,
+        /// Claude Code only: whether its usage telemetry (each request's
+        /// tokens and cost) goes to this profile's daemon, `on` (what setup
+        /// does unless told otherwise) or `off`. Without it, setup keeps
+        /// what was chosen before.
+        #[arg(long, value_name = "on|off", value_parser = parse_switch, conflicts_with_all = ["remove", "local", "path"])]
+        telemetry: Option<bool>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -1122,12 +1137,14 @@ pub enum HookEvent {
 }
 
 /// The clients whose hook input and output `clawg hook` speaks: Claude
-/// Code's `cwd` and `hookSpecificOutput`, or Cursor's `workspace_roots` and
-/// `additional_context`.
+/// Code's `cwd` and `hookSpecificOutput`, Cursor's `workspace_roots` and
+/// `additional_context`, or Antigravity's `workspacePaths`/`cwd` and
+/// `injectSteps`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum HookClient {
     ClaudeCode,
     Cursor,
+    Antigravity,
 }
 
 /// The agent clients `clawg setup` knows how to configure.
@@ -1135,6 +1152,7 @@ pub enum HookClient {
 pub enum SetupClient {
     ClaudeCode,
     Cursor,
+    Antigravity,
 }
 
 /// Whether `args`, as the process got them, run `clawg hook`. A client reads
@@ -1674,9 +1692,40 @@ mod tests {
                 profile: ProfileArg { profile: Some("dev".into()) },
             }
         );
+        assert_eq!(
+            parse(&["clawg", "hook", "session-start", "--agent", "antigravity", "--client", "antigravity", "--profile", "dev"]).command,
+            Command::Hook {
+                event: HookEvent::SessionStart,
+                agent: "antigravity".into(),
+                client: HookClient::Antigravity,
+                profile: ProfileArg { profile: Some("dev".into()) },
+            }
+        );
         let named = parse(&["clawg", "hook", "session-start", "--agent", "a", "--client", "claude-code"]).command;
         assert_eq!(named, parse(&["clawg", "hook", "session-start", "--agent", "a"]).command, "claude-code is the default");
         assert!(Cli::try_parse_from(["clawg", "hook", "session-start", "--agent", "a", "--client", "codex"]).is_err());
+    }
+
+    #[test]
+    fn setup_takes_the_telemetry_on_or_off() {
+        let telemetry = |args: &[&str]| {
+            let all: Vec<&str> = ["clawg", "setup", "claude-code"].iter().chain(args).copied().collect();
+            match parse(&all).command {
+                Command::Setup { telemetry, .. } => telemetry,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(telemetry(&[]), None);
+        assert_eq!(telemetry(&["--telemetry", "on"]), Some(true));
+        assert_eq!(telemetry(&["--telemetry=off"]), Some(false));
+        for bad in [&["--telemetry", "yes"][..], &["--telemetry", "OFF"], &["--telemetry"]] {
+            let all: Vec<&str> = ["clawg", "setup", "claude-code"].iter().chain(bad).copied().collect();
+            assert!(Cli::try_parse_from(all).is_err(), "{bad:?}");
+        }
+        for with in ["--remove", "--local"] {
+            assert!(Cli::try_parse_from(["clawg", "setup", "claude-code", "--telemetry", "off", with]).is_err(), "{with}");
+        }
+        assert!(Cli::try_parse_from(["clawg", "setup", "claude-code", "--telemetry", "off", "--path", "x"]).is_err());
     }
 
     #[test]
@@ -1690,6 +1739,7 @@ mod tests {
                 local: false,
                 path: None,
                 protocol: None,
+                telemetry: None,
                 profile: ProfileArg { profile: None }
             }
         );
@@ -1702,6 +1752,7 @@ mod tests {
                 local: false,
                 path: None,
                 protocol: None,
+                telemetry: None,
                 profile: ProfileArg { profile: Some("dev".into()) }
             }
         );
@@ -1714,12 +1765,62 @@ mod tests {
                 local: false,
                 path: None,
                 protocol: None,
+                telemetry: None,
                 profile: ProfileArg { profile: Some("dev".into()) }
             }
         );
         assert!(Cli::try_parse_from(["clawg", "setup"]).is_err(), "the client is required");
         assert!(Cli::try_parse_from(["clawg", "setup", "codex"]).is_err(), "only the clients it knows");
         assert!(!parse(&["clawg", "setup", "claude-code"]).command.loads_the_model());
+    }
+
+    #[test]
+    fn setup_takes_antigravity_and_its_protocol() {
+        assert_eq!(
+            parse(&["clawg", "setup", "antigravity"]).command,
+            Command::Setup {
+                client: SetupClient::Antigravity,
+                dry_run: false,
+                remove: false,
+                local: false,
+                path: None,
+                protocol: None,
+                telemetry: None,
+                profile: ProfileArg { profile: None },
+            }
+        );
+        for (raw, variant) in [("full", Variant::Full), ("short", Variant::Short), ("lean", Variant::Lean), ("off", Variant::Off)] {
+            assert_eq!(
+                parse(&["clawg", "setup", "antigravity", "--profile", "dev", "--dry-run", "--protocol", raw]).command,
+                Command::Setup {
+                    client: SetupClient::Antigravity,
+                    dry_run: true,
+                    remove: false,
+                    local: false,
+                    path: None,
+                    protocol: Some(variant),
+                    telemetry: None,
+                    profile: ProfileArg { profile: Some("dev".into()) },
+                }
+            );
+        }
+        assert_eq!(
+            parse(&["clawg", "setup", "antigravity", "--remove", "--profile", "dev"]).command,
+            Command::Setup {
+                client: SetupClient::Antigravity,
+                dry_run: false,
+                remove: true,
+                local: false,
+                path: None,
+                protocol: None,
+                telemetry: None,
+                profile: ProfileArg { profile: Some("dev".into()) },
+            }
+        );
+        for with in ["--remove", "--local"] {
+            assert!(Cli::try_parse_from(["clawg", "setup", "antigravity", "--protocol", "short", with]).is_err(), "{with}");
+        }
+        assert!(Cli::try_parse_from(["clawg", "setup", "antigravity", "--protocol", "short", "--path", "x"]).is_err());
     }
 
     #[test]

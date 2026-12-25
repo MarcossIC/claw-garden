@@ -1,6 +1,6 @@
 # metrics — Especificación
 
-Fuente de verdad del comportamiento actual de las métricas de uso del daemon: qué registra mientras atiende (las peticiones, el proceso, el store, la búsqueda, el ingest, el embedder y los docs), qué eventos de cada ejecución guarda, qué cuenta de cada sesión del cliente (Claude Code o Cursor), qué guarda de eso en `<data>/metrics.db`, cuánto lo guarda, y cómo se lee (`GET /v1/metrics`, `clawg metrics report`, `clawg metrics sessions`). Las rutas del daemon, el guard y los transportes están en [`specs/daemon-access`](../daemon-access/spec.md); el apagado y sus fases, en [`specs/storage`](../storage/spec.md).
+Fuente de verdad del comportamiento actual de las métricas de uso del daemon: qué registra mientras atiende (las peticiones, el proceso, el store, la búsqueda, el ingest, el embedder y los docs), qué eventos de cada ejecución guarda, qué cuenta de cada sesión del cliente (Claude Code, Cursor o Antigravity), qué guarda de eso en `<data>/metrics.db`, cuánto lo guarda, y cómo se lee (`GET /v1/metrics`, `clawg metrics report`, `clawg metrics sessions`). Las rutas del daemon, el guard y los transportes están en [`specs/daemon-access`](../daemon-access/spec.md); el apagado y sus fases, en [`specs/storage`](../storage/spec.md).
 
 **Origen:**
 - [usage-metrics](../../changes/archive/2026-10-22-usage-metrics/proposal.md), archivado el 2026-10-22.
@@ -23,7 +23,7 @@ Fuente de verdad del comportamiento actual de las métricas de uso del daemon: q
 - **Ejecución:** un `clawg serve`, desde que abre `metrics.db` hasta que se apaga.
 - **Recuento:** lo que cuenta ocurrencias, o lo que no es tiempo ni bytes, se registra como gauge, y el recuento es su número de muestras (`samples` de `metrics report`). No hay una unidad `count` de histograma: un binario anterior no la reconocería al plegar los minutos y dejaría de escribir métricas.
 - **Evento:** algo raro que hace una ejecución, una fila con su `kind`, de un conjunto cerrado (`EventKind`, `crates/clawg-core/src/metrics/event.rs:11`), y un `detail` de números y valores `&'static str` (`DetailValue`).
-- **Sesión:** una sesión del cliente (Claude Code o Cursor), nombrada por el id que el cliente da en sus hooks.
+- **Sesión:** una sesión del cliente (Claude Code, Cursor o Antigravity), nombrada por el id que el cliente da en sus hooks.
 - **Fila:** una fila de la tabla `session`. Una sesión tiene una fila, o más de una si siguió después de cerrarse (SU3).
 - **Evento de hook:** lo que un hook manda al daemon con el id exacto de la sesión: un arranque (`start`), un prompt (`prompt`) o un cierre.
 - **Actividad atribuida:** lo que llega sin id de sesión y el daemon le asigna a la sesión vigente de un agente y un proyecto (`SessionRegistry::current`, `crates/clawg-cli/src/daemon/sessions.rs:67`): una llamada a una herramienta, un save aceptado o una búsqueda sin hits.
@@ -85,21 +85,21 @@ Un middleware sobre el router entero, por fuera del guard y del token (`time_req
 
 En cada cambio de minuto y al apagarse, el escritor MUST registrar como gauges (`Writer::sample`; las lecturas en `crates/clawg-cli/src/daemon/process.rs`):
 
-| Gauge | Linux | Windows | Otros Unix |
-|---|---|---|---|
-| `process.rss_bytes`, `process.rss_peak_bytes` | `VmRSS`, `VmHWM` de `/proc/self/status` | `WorkingSetSize`, `PeakWorkingSetSize` | — |
-| `process.private_bytes` | `RssAnon` | `PrivateUsage` | — |
-| `process.private_peak_bytes` | — | `PeakPagefileUsage` | — |
-| `process.threads` | `Threads` | — | — |
-| `process.open_files` | entradas de `/proc/self/fd` | — | — |
-| `process.handles` | — | `GetProcessHandleCount` | — |
-| `process.cpu_ratio` | `getrusage` | `GetProcessTimes` | `getrusage` |
+| Gauge | Linux | Windows | macOS | Otros Unix |
+|---|---|---|---|---|
+| `process.rss_bytes`, `process.rss_peak_bytes` | `VmRSS`, `VmHWM` de `/proc/self/status` | `WorkingSetSize`, `PeakWorkingSetSize` | `ri_resident_size` de `proc_pid_rusage` (`RUSAGE_INFO_V4`), `ru_maxrss` de `getrusage` (en bytes) | — |
+| `process.private_bytes` | `RssAnon` | `PrivateUsage` | `ri_phys_footprint` | — |
+| `process.private_peak_bytes` | — | `PeakPagefileUsage` | `ri_lifetime_max_phys_footprint` | — |
+| `process.threads` | `Threads` | — | `pti_threadnum` de `proc_pidinfo` (`PROC_PIDTASKINFO`) | — |
+| `process.open_files` | entradas de `/proc/self/fd` | — | entradas de `/dev/fd` | — |
+| `process.handles` | — | `GetProcessHandleCount` | — | — |
+| `process.cpu_ratio` | `getrusage` | `GetProcessTimes` | `getrusage` | `getrusage` |
 
-`process.cpu_ratio` es el tiempo de CPU del proceso (usuario y sistema) desde la muestra anterior sobre el tiempo de reloj entre las dos, sin dividir por núcleos; falta en la primera muestra. También `embedder.resident` (1 o 0, si hay embedder), `rt.alive_tasks` y `rt.global_queue_depth` de tokio, y `rt.worker_busy_ratio`: el tiempo ocupado de todos los workers desde la muestra anterior sobre el tiempo de reloj por el número de workers. Lo que un sistema no da MUST faltar, nunca valer 0. El desfase local de la ejecución sale de `localtime_r` (`tm_gmtoff`) en Unix y de `GetTimeZoneInformation` en Windows (`utc_offset_s`, `process.rs:162`, `:177`).
+`process.cpu_ratio` es el tiempo de CPU del proceso (usuario y sistema) desde la muestra anterior sobre el tiempo de reloj entre las dos, sin dividir por núcleos; falta en la primera muestra. También `embedder.resident` (1 o 0, si hay embedder), `rt.alive_tasks` y `rt.global_queue_depth` de tokio, y `rt.worker_busy_ratio`: el tiempo ocupado de todos los workers desde la muestra anterior sobre el tiempo de reloj por el número de workers. Lo que un sistema no da MUST faltar, nunca valer 0. El desfase local de la ejecución sale de `localtime_r` (`tm_gmtoff`) en Unix y de `GetTimeZoneInformation` en Windows (`utc_offset_s`, `process.rs:200`, `:215`).
 
-`process.private_peak_bytes` es el máximo de la memoria privada desde que arrancó el proceso, aunque haya durado menos de un minuto. Sale de la misma llamada a `GetProcessMemoryInfo` que da `PrivateUsage` (`ProcessSample::private_peak_bytes`, `process.rs:18`, leído en `:114`; el escritor, `crates/clawg-cli/src/daemon/metrics.rs:179`). Linux no lleva un pico de `RssAnon`, así que allí la serie MUST faltar.
+`process.private_peak_bytes` es el máximo de la memoria privada desde que arrancó el proceso, aunque haya durado menos de un minuto. En Windows sale de la misma llamada a `GetProcessMemoryInfo` que da `PrivateUsage`, y en macOS de la misma llamada a `proc_pid_rusage` que da `ri_phys_footprint` (`ProcessSample::private_peak_bytes`, `process.rs:20`, leído en `:122` y `:144`; el escritor, `crates/clawg-cli/src/daemon/metrics.rs:179`). Linux no lleva un pico de `RssAnon`, así que allí la serie MUST faltar.
 
-**Tests:** `the_linux_status_file_is_read_in_bytes`, `a_ratio_is_the_delta_over_the_wall_time`, `the_sample_of_this_process_has_its_memory` (Linux y Windows; en Windows el pico es mayor o igual que `private_bytes`, en Linux falta), `the_utc_offset_is_within_a_day`, `the_runtime_sample_counts_its_workers` en `process.rs`; `each_minute_and_the_stop_are_written` en `daemon/metrics.rs`.
+**Tests:** `the_linux_status_file_is_read_in_bytes`, `a_ratio_is_the_delta_over_the_wall_time`, `the_sample_of_this_process_has_its_memory` (Linux, Windows y macOS; en Windows y macOS el pico es mayor o igual que `private_bytes`, en Linux falta), `the_utc_offset_is_within_a_day`, `the_runtime_sample_counts_its_workers` en `process.rs`; `each_minute_and_the_stop_are_written` en `daemon/metrics.rs`.
 
 ## R7. `GET /v1/metrics`
 
@@ -261,7 +261,7 @@ Cada `name` y el `client` MUST salir de un conjunto cerrado:
 - `source`: `startup`, `resume`, `clear`, `compact`, `fork`; sin `source`, `unspecified`;
 - herramienta: las del contrato del agente (SU8);
 - tipo de memoria: los de `MemoryType`; un save que no declara tipo, `unspecified`;
-- `client`: `claude-code`, `cursor`;
+- `client`: `claude-code`, `cursor`, `antigravity`;
 - `end_reason`: `clear`, `resume`, `logout`, `prompt_input_exit`, `completed`, `aborted`, `error`, `window_close`, `user_close`, `idle`;
 - veredicto: `clean`, `warnings`, `blocked`, `none`.
 
@@ -271,7 +271,7 @@ Un evento de hook que no dice qué pasó (el cuerpo de `POST /v1/sessions` de un
 
 El proyecto de una fila es el del evento que la abrió y no cambia con los eventos siguientes.
 
-**Tests:** `a_session_opens_on_its_first_event_and_counts_what_follows`, `activity_of_an_unknown_session_is_dropped`, `a_name_outside_its_set_is_other`, `an_end_with_usage_counts_its_tokens`, `an_end_with_usage_counts_its_model_and_verdict` en `crates/clawg-core/src/metrics/sessions.rs`.
+**Tests:** `a_session_opens_on_its_first_event_and_counts_what_follows`, `activity_of_an_unknown_session_is_dropped`, `a_name_outside_its_set_is_other`, `antigravity_is_a_known_client`, `an_end_with_usage_counts_its_tokens`, `an_end_with_usage_counts_its_model_and_verdict` en `crates/clawg-core/src/metrics/sessions.rs`.
 
 ## SU3. El cierre
 
@@ -437,7 +437,7 @@ El reporte trae `doctor` tal como se le da: `{ "errors": N }` o `{ "unknown": mo
 
 - `clawg metrics diff` con pruebas estadísticas no existe; `report --by version` da los números que compararía.
 - Sin etiqueta de agente en las series: el `agent_id` es autodeclarado y abriría series sin cota. El agente aparece sólo en `session` (SU1), una fila por sesión y no una serie por agente.
-- `process.threads` falta en Windows (pediría recorrer un snapshot de Toolhelp) y la memoria falta en macOS.
+- `process.threads` falta en Windows (pediría recorrer un snapshot de Toolhelp).
 - El sobrecoste por petición y el de la sonda del store no se midieron con el modelo real. La sonda no se apaga: `CLAWG_METRICS=off` sólo deja de escribir, así compararla pide un build sin ella.
 - `embedder.batch_tokens` sólo lo da la sesión del modelo real, que la suite no carga.
 - La espera en la conexión es la de una sonda cada 10 s, no la de cada llamada: no dice qué llamada hizo esperar.

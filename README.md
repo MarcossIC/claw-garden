@@ -369,11 +369,12 @@ Con Claude Code instalado (`claude` en el PATH), un solo comando conecta clawg:
 clawg setup claude-code
 ```
 
-Hace tres cosas, y se puede repetir sin miedo:
+Hace cuatro cosas, y se puede repetir sin miedo:
 
 1. **Registra el servidor MCP** a nivel de usuario, así queda disponible en todos tus proyectos. Lo hace con el propio `claude mcp add --scope user`, con la ruta completa del `clawg` que corriste (para no depender del PATH del proceso que lanza Claude Code) y con la identidad del agente fijada en `--agent claude-code` (ver [Fijar la identidad del agente](#fijar-la-identidad-del-agente)).
 2. **Instala seis hooks** en `~/.claude/settings.json`: de inicio de sesión, de cada mensaje, de fin de turno, de fin de sesión y dos de después de cada comando de Bash. Al empezar (y después de compactar) la sesión recibe la memoria del proyecto; a los 30 minutos sin guardar el agente se entera; cuando el agente termina un turno de una sesión que guardó algo que merece un resumen (un `tool_error` solo no alcanza) y todavía no guardó el suyo, clawg se lo pide una vez mientras corra el mismo daemon (si el daemon se reinicia con la sesión abierta, puede pedirlo otra vez); un comando que falla porque el programa no está instalado se avisa en el mismo turno y, si se repite en varias sesiones, al empezar las siguientes; y al salir o hacer `/clear` clawg anota que la sesión terminó y por qué (ver [el uso por sesión](#el-uso-por-sesión)). Si instalaste con una versión anterior, corré `clawg setup claude-code` otra vez: agrega todos los hooks que falten (desde una instalación vieja pueden ser varios, como los dos de Bash y el de fin de turno) y deja los que ya estaban. Claude Code corre el binario directamente, sin pasar por un shell (hace falta Claude Code 2.1.139 o posterior), así que una ruta con espacios o un perfil de shell que imprime no los rompen. Los hooks que ya tenías no se tocan; los que instaló una versión anterior de `clawg setup` se pasan a la forma nueva.
 3. **Agrega el protocolo de memoria** (cuándo guardar, cómo escribir un save, qué no guardar) a `~/.claude/CLAUDE.md`, entre `<!-- BEGIN CLAWG MEMORY PROTOCOL -->` y `<!-- END CLAWG MEMORY PROTOCOL -->`. Lo que escribiste fuera de esas marcas no cambia; lo de adentro lo reescribe clawg cuando el protocolo cambia.
+4. **Enciende la telemetría de uso** de Claude Code hacia el daemon, con cinco variables en el `env` de `~/.claude/settings.json`: de cada petición al modelo, clawg guarda sus tokens y lo que Claude Code estima que costó, y lo suma en `clawg usage`. Sólo va a `127.0.0.1`, con un secreto propio, y clawg descarta todo lo demás que trae cada evento (tu cuenta, el texto de los prompts). Si ya mandás tu telemetría a otro lado, no la toca: lo dice y sale con 1. `clawg setup claude-code --telemetry off` la apaga y lo recuerda, y `--telemetry on` la vuelve a encender.
 
 Antes de cambiar un archivo, guarda una copia en `~/.clawg/backups/setup/` y conserva las cinco más recientes de cada uno. Si `settings.json` o `CLAUDE.md` es un enlace simbólico (por ejemplo, de un repositorio de dotfiles), escribe en el archivo al que apunta y el enlace queda; el archivo conserva sus permisos. Con `--dry-run` muestra lo que haría sin tocar nada. Si `CLAUDE_CONFIG_DIR` está definido, usa ese directorio en vez de `~/.claude`.
 
@@ -471,6 +472,22 @@ La configuración sigue la documentación de Cursor 3.28. Falta comprobarla con 
 
 Si un chat empieza sin memoria, mirá la entrada `hooks.runs` de la salida de `clawg doctor` (lleva las últimas 20 corridas completas) y tachá lo que no quieras compartir antes de pegarla: trae la ruta de la carpeta de cada chat, que puede decir tu usuario o tu correo, y la versión de Cursor.
 
+## Conectar Antigravity
+
+Si usás Antigravity (CLI, App o extensión), corré:
+
+```powershell
+clawg setup antigravity
+```
+
+Hace tres cosas en `~/.gemini/config/`, y se puede repetir o deshacer (`--remove`, `--dry-run`):
+
+1. **Registra el servidor MCP** en `~/.gemini/config/mcp_config.json`, con la ruta absoluta del binario y `--agent antigravity`.
+2. **Instala los hooks** `SessionStart`, `PreInvocation` y `Stop` en `~/.gemini/config/hooks.json`, bajo el grupo del perfil (`clawg` o `clawg-dev`), para inyectar contexto al iniciar, recordar guardar si pasan 30 minutos sin saves y pedir `session_summary` una vez al terminar un turno que guardó algo.
+3. **Escribe el bloque del protocolo de memoria** en `~/.gemini/config/GEMINI.md` (`--protocol full|short|lean|off`, por defecto `lean`).
+
+Como los demás clientes, copia los archivos previos a `~/.clawg/backups/setup/` antes de modificarlos, no sobrescribe entradas ajenas ni en conflicto, y `clawg doctor` revisa tanto si hay corridas registradas en `hooks.runs` como la frescura del bloque en `GEMINI.md` (`antigravity.protocol_block`).
+
 ## Otros clientes MCP
 
 Cualquier cliente que acepte servidores MCP por stdio sirve: hay que darle el comando y sus argumentos, con un `--agent` fijo para ese cliente (ver [Fijar la identidad del agente](#fijar-la-identidad-del-agente)). En los que se configuran con un JSON del estilo `mcpServers`, sería:
@@ -486,7 +503,7 @@ Cualquier cliente que acepte servidores MCP por stdio sirve: hay que darle el co
 }
 ```
 
-A Claude Code y a Cursor los conecta `clawg setup`. La configuración de otros clientes sigue el estándar MCP, pero no está verificada con cada uno.
+A Claude Code, a Cursor y a Antigravity los conecta `clawg setup`. La configuración de otros clientes sigue el estándar MCP, pero no está verificada con cada uno.
 
 ## Si algo falla
 
@@ -533,10 +550,11 @@ clawg stop
 clawg path remove --dir "$env:LOCALAPPDATA\Programs\clawg"
 clawg setup claude-code --remove
 clawg setup cursor --remove
+clawg setup antigravity --remove
 Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\clawg"
 ```
 
-Esto, en orden: detiene el daemon, saca la carpeta del PATH, quita de Claude Code y de Cursor el servidor, los hooks y el protocolo que instaló `clawg setup` (si lo corriste) y borra el binario.
+Esto, en orden: detiene el daemon, saca la carpeta del PATH, quita de Claude Code, Cursor y Antigravity el servidor, los hooks y el protocolo que instaló `clawg setup` (si lo corriste) y borra el binario.
 
 Tus memorias **no se borran**: viven en `~/.clawg`. Si también querés eliminarlas, borrá esa carpeta a mano.
 
@@ -569,6 +587,7 @@ clawg import --undo 3 --profile dev       # deshace la importación 3 y conserva
 clawg setup claude-code --profile dev   # conecta Claude Code: servidor MCP, hooks y protocolo (--dry-run, --remove)
 clawg setup claude-code --local --profile dev   # sólo los hooks, en .claude/settings.local.json de esta carpeta (--path DIR, --dry-run, --remove)
 clawg setup cursor --profile dev        # conecta Cursor: servidor MCP y hooks de inicio y de fin de sesión (--dry-run, --remove)
+clawg setup antigravity --profile dev   # conecta Antigravity: servidor MCP, hooks y protocolo en ~/.gemini/config/ (--dry-run, --remove, --protocol)
 clawg metrics report --metric http.duration --label route=/v1/search --by version   # latencias y memoria del daemon (--by day|hour, --since 7d)
 clawg metrics sessions --by project --since 7d   # el uso por sesión: cuántas, cuánto duran, qué llaman y qué guardan (--by agent|day, --session ID)
 ```
@@ -613,7 +632,7 @@ El daemon también guarda sus propias métricas en `metrics.db`, aparte de la me
 
 ### El uso por sesión
 
-En el mismo `metrics.db`, el daemon lleva una fila por cada sesión de Claude Code o de Cursor: cuándo empezó, cuándo fue su última actividad, cómo terminó, cuántos prompts tuvo, qué herramientas de clawg llamó (y cuántas fallaron), cuántas memorias guardó de cada tipo, cuántas búsquedas no encontraron nada y si cerró con un `session_summary`. Los hooks traen el id de la sesión; el puente le avisa al daemon cada herramienta que corre.
+En el mismo `metrics.db`, el daemon lleva una fila por cada sesión de Claude Code, Cursor o Antigravity: cuándo empezó, cuándo fue su última actividad, cómo terminó, cuántos prompts tuvo, qué herramientas de clawg llamó (y cuántas fallaron), cuántas memorias guardó de cada tipo, cuántas búsquedas no encontraron nada y si cerró con un `session_summary`. Los hooks traen el id de la sesión; el puente le avisa al daemon cada herramienta que corre.
 
 ```
 clawg metrics sessions                 # por proyecto, los últimos 30 días

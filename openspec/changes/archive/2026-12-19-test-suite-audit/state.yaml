@@ -1,0 +1,10 @@
+change: test-suite-audit
+objective: "1"
+depends_on: []
+phase: archive
+artifacts:
+  plan: done  # tres rondas de revisión; la persona lo aprobó sin H13 el 2026-12-19
+  apply: done  # 0a4f5376..a02c287a
+  verify: done  # dos rondas de change-reviewer (clawg review sin cuota de Cursor), cierre en Verificación
+  archive: done  # 2026-12-19
+updated: 2026-12-19

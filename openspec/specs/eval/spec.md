@@ -1863,6 +1863,8 @@ Una corrida paga MUST negarse, antes de preparar nada, si `--claude-version` es 
 
 El registro de cada sesión MUST llevar `outside_reads`: las llamadas, las de los subagentes incluidas, que leen fuera del directorio de trabajo y de los directorios adicionales del plan. Leen una ruta: `Read` por `file_path`; `Grep` y `Glob` por `path`, y por `pattern` cuando es una ruta absoluta; `LSP` por su archivo; y `Bash` por cada palabra de su comando que es una ruta absoluta (empieza con `/`, `~` o una letra de unidad) o tiene `..`. Una ruta relativa se resuelve desde el directorio de trabajo, y todas se comparan resueltas, sin importar separadores ni mayúsculas. Cada una MUST llevar la herramienta, la ruta y si el cliente la negó (su resultado vino marcado como error). Una ruta que contiene el `session_id` del `init` de la sesión MUST no listarse: son archivos que el cliente escribe para esa sesión y le pide leer.
 
+Las rutas se comparan como texto, sin seguir enlaces: una corrida se puede puntuar mucho después, cuando un enlace ya lleva a otro lado. Para que el directorio de trabajo nombrado con sus enlaces resueltos no cuente como fuera (en macOS `/var` es un enlace a `/private/var`), `run.json` MUST registrar en `resolved_dirs`, antes de correr, ese nombre del directorio de trabajo y de los adicionales, y una lectura bajo uno de ellos MUST no listarse. Una corrida sin `resolved_dirs` conserva listadas las lecturas que llegaron por un enlace. `run.json` MUST registrar también, en `workdir`, el directorio de trabajo con el nombre con que corrió, y puntuar la corrida por otro nombre de su directorio MUST comparar contra ése; una corrida sin `workdir` se compara contra el directorio que se puntúa.
+
 Una lectura fuera que el cliente no negó es el artefacto `read_outside` (AS21); una negada se lista y no lo es.
 
 ##### Escenario: tres lecturas
@@ -1870,7 +1872,7 @@ Una lectura fuera que el cliente no negó es el artefacto `read_outside` (AS21);
 - WHEN se puntúa
 - THEN `outside_reads` lista las dos primeras, la segunda negada, y `result.json` lleva `read_outside` sólo por la primera
 
-**Tests:** `a_read_outside_the_working_directory_is_listed_whatever_the_tool`, `a_denied_read_outside_is_listed_and_is_no_artifact`, `the_files_the_client_writes_for_the_session_are_not_outside` (`run.rs`).
+**Tests:** `a_read_outside_the_working_directory_is_listed_whatever_the_tool`, `a_denied_read_outside_is_listed_and_is_no_artifact`, `the_files_the_client_writes_for_the_session_are_not_outside`, `the_resolved_working_directory_is_taken_before_the_run`, `a_run_scored_by_another_name_reads_from_the_one_it_ran_in`, `a_link_changed_after_the_run_takes_no_read_away` (`run.rs`).
 
 ### AS18. Los intentos de un comando (modifica AS3)
 
@@ -1986,3 +1988,39 @@ El brazo que mide `a3` sin los dos hooks de Bash que aprenden los programas ause
 - THEN difieren sólo en que `a3-notools` no tiene los grupos de `PostToolUse` y `PostToolUseFailure`
 
 **Tests:** `a3_notools_is_a3_without_the_tool_hooks`, `a3_notools_reads_and_prints_by_its_name` (`crates/clawg-eval/src/bin/agent-eval/arm.rs`).
+
+## `agent-eval`: las instrucciones de una corrida
+
+El parámetro que le da a una corrida un texto de instrucciones propio, para medir si un texto cambia lo que hace el agente sin escribir un brazo por texto. Sus tests corren con la suite, como los de las secciones anteriores. Origen: [eval-instructions](../../changes/eval-instructions/plan.md).
+
+### EI1. Las instrucciones de una corrida
+
+`--instructions FILE` MUST poner el texto del archivo como instrucciones de usuario de la corrida, en el `CLAUDE.md` de su configuración: antes del bloque del protocolo en un brazo que lo tiene, tal como `setup` suma su bloque a un archivo que ya tiene texto, y solo en un brazo sin bloque. El bloque MUST ser el del brazo sin instrucciones, diga lo que diga el texto: uno pegado en él, o un marcador suelto, no elige el protocolo. Sin el parámetro, el `CLAUDE.md` de un brazo con bloque MUST ser el bloque solo, y un brazo sin bloque no tiene ninguno. Un archivo con CRLF se lee con LF.
+
+##### Escenario
+- GIVEN una tarea y un archivo de instrucciones
+- WHEN se planean `a3` y `a0` con él
+- THEN el `CLAUDE.md` de `a3` es el texto, una línea en blanco y el bloque de `a3` sin instrucciones, y el de `a0` es el texto
+
+**Tests:** `the_instructions_go_before_the_protocol_block`, `a_block_in_the_instructions_chooses_no_protocol`, `an_arm_without_the_block_gets_the_instructions_alone`, `a_run_without_instructions_writes_the_block_alone` (`arm.rs`); `a_replayed_run_carries_its_instructions` (`tests/agent_eval.rs`).
+
+### EI2. El nombre y el texto
+
+Las instrucciones se nombran por su archivo, sin la extensión. Un nombre que no es de letras minúsculas, dígitos y guiones MUST rechazarse como argumento inválido, nombrando `--instructions`. Un archivo que no se puede leer, uno vacío o uno cuyo texto contiene un trazador de cualquier tarea del directorio de datos MUST rechazarse antes de escribir nada de la corrida: el texto le daría a la sesión el hecho que una tarea mide.
+
+`agent-eval tasks` MUST validar igual cada `instructions/*.md` del directorio de datos y listar su nombre y sus bytes; un directorio de datos sin esa carpeta no tiene ninguno.
+
+**Tests:** `the_instructions_hold_no_tracer_of_the_task`, `instructions_are_named_by_their_file` (`task.rs`); `the_instructions_of_a_run_parse` (`main.rs`); `instructions_that_cannot_be_read_lay_nothing_out`, `the_instruction_files_are_valid_and_leak_no_tracer` (`tests/agent_eval.rs`).
+
+### EI3. El registro y el reporte
+
+`run.json` y `result.json` MUST registrar el nombre de las instrucciones en `instructions`. Una corrida sin ellas escribe `null` en `run.json` y ningún campo en `result.json`, y un resultado escrito antes de este parámetro MUST leerse como una corrida sin instrucciones.
+
+`agent-eval report` MUST dar una fila aparte a las corridas de cada nombre (modifica AS22), después de las que no tienen, y la tabla de pares MUST sumar aparte las bifurcaciones de cada nombre. Las dos tablas llevan el nombre en una última columna `instructions`, que aparece sólo cuando alguna fila tiene instrucciones y dice `(none)` en las que no, un texto que ningún nombre puede ser: el reporte de corridas sin ellas es el que era. `agent-eval costs` MUST sumar, con la misma condición, un último campo `instructions` a cada línea, vacío en una corrida sin instrucciones.
+
+##### Escenario
+- GIVEN cinco corridas de una tarea bajo `a3`, dos sin instrucciones y tres con dos nombres
+- WHEN se reportan
+- THEN hay tres filas, la primera sin nombre, cada una con sus corridas y sus aprobadas
+
+**Tests:** `the_instructions_of_a_run_are_recorded`, `a_result_written_before_instructions_still_reads` (`run.rs`); `rows_are_split_by_the_instructions_of_the_run`, `pairs_are_split_by_the_instructions_of_the_run`, `the_costs_name_the_instructions` (`report.rs`).

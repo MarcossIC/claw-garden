@@ -244,6 +244,15 @@ mod tests {
         state_in(folder, std::fs::read_to_string(path).ok().as_deref())
     }
 
+    #[test]
+    fn local_writes_no_telemetry() {
+        let plan = plan(&state(None), Mode::Install).unwrap();
+
+        let FileStep::Write(text) = &plan.settings else { panic!("{:?}", plan.settings) };
+        let written: Value = serde_json::from_str(text).unwrap();
+        assert!(written.get("env").is_none(), "Claude Code reads no exporter from a folder: {written}");
+    }
+
     fn hook(event_arg: &str) -> Value {
         serde_json::json!({
             "type": "command", "command": exe().to_str().unwrap(),

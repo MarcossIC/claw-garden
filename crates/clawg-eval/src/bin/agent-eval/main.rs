@@ -120,6 +120,7 @@ RUN_OPTIONS:
   --task ID --arm a0|a2|a3|a3-eager|a3-short|a3-full|a3-notools|a4|b|l0|l1|l2 --out DIR --clawg PATH --model M
   [--effort E] [--max-budget-usd N] [--claude-version V] [--profile dev|prod]
   [--lang en|es] [--data DIR] [--sessions split|joined|both] [--noise NAME]
+  [--instructions FILE]
 
   --clawg is the absolute path of the clawg binary the arms with clawg run;
   --profile (dev by default) picks its data directory under the run's home.
@@ -128,6 +129,12 @@ RUN_OPTIONS:
   with besides the task's: DIR/NAME.json, where NAME is noise (the default) or
   noise-NAME. An l1 or l2 run refuses one whose rules at startup pass the 10000
   characters the client injects from a hook.
+  --instructions names a file whose text the run has as the user's own
+  instructions: it opens the CLAUDE.md of the run's configuration, before the
+  protocol block of an arm that has one, and it is that file alone in an arm
+  without it. The run is named after the file, without its extension, in
+  lowercase letters, digits and dashes, and a text that holds a tracer of a task
+  is refused.
   --sessions says how a task of several sessions is played: split (the
   default) starts a conversation for each session, joined continues the
   conversation of the one before with --continue, and both plays the second
@@ -161,6 +168,7 @@ struct RunArgs {
     lang: Option<Lang>,
     shape: Shape,
     noise: String,
+    instructions: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -205,8 +213,8 @@ fn required(flags: &mut Vec<(String, String)>, name: &str) -> Result<String, Str
     take(flags, name).ok_or_else(|| format!("--{name} is required"))
 }
 
-const RUN_FLAGS: [&str; 13] =
-    ["task", "arm", "out", "clawg", "model", "effort", "max-budget-usd", "claude-version", "profile", "lang", "data", "sessions", "noise"];
+const RUN_FLAGS: [&str; 14] =
+    ["task", "arm", "out", "clawg", "model", "effort", "max-budget-usd", "claude-version", "profile", "lang", "data", "sessions", "noise", "instructions"];
 
 fn run_args(f: &mut Vec<(String, String)>) -> Result<RunArgs, String> {
     let arm_name = required(f, "arm")?;
@@ -234,6 +242,10 @@ fn run_args(f: &mut Vec<(String, String)>) -> Result<RunArgs, String> {
     };
     let noise = take(f, "noise").unwrap_or_else(|| task::DEFAULT_NOISE.to_owned());
     task::check_noise_name(&noise).map_err(|e| format!("--noise {e}"))?;
+    let instructions = take(f, "instructions").map(PathBuf::from);
+    if let Some(path) = &instructions {
+        task::instructions_name(path).map_err(|e| format!("--instructions {e}"))?;
+    }
     Ok(RunArgs {
         data: take(f, "data").map_or_else(default_data, PathBuf::from),
         task: required(f, "task")?,
@@ -248,6 +260,7 @@ fn run_args(f: &mut Vec<(String, String)>) -> Result<RunArgs, String> {
         lang,
         shape,
         noise,
+        instructions,
     })
 }
 
@@ -332,6 +345,10 @@ fn list_tasks(data: &Path) -> Result<(), String> {
     for (rules, name) in noises {
         println!("{name} rules={rules}");
     }
+    for path in task::instruction_files(data).map_err(|e| e.to_string())? {
+        let instructions = task::load_instructions(&path, &tasks).map_err(|e| e.to_string())?;
+        println!("instructions/{} bytes={}", instructions.name, instructions.text.len());
+    }
     if leaks.is_empty() {
         Ok(())
     } else {
@@ -354,13 +371,24 @@ fn read_files(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) -> std:
     Ok(())
 }
 
-/// The task of the run and the noise every arm with memory is seeded with.
-fn load_task(args: &RunArgs) -> Result<(task::Task, Vec<task::SeedMemory>), String> {
+/// What a run is given besides its arm: the noise every arm with memory is
+/// seeded with, and the user's own instructions, when it names some.
+struct Given {
+    noise: Vec<task::SeedMemory>,
+    instructions: Option<task::Instructions>,
+}
+
+/// The task of the run and what the run is given.
+fn load_task(args: &RunArgs) -> Result<(task::Task, Given), String> {
     let tasks = task::load(&args.data).map_err(|e| e.to_string())?;
     let noise = task::load_noise(&args.data, &args.noise, &tasks).map_err(|e| e.to_string())?;
+    let instructions = match &args.instructions {
+        Some(path) => Some(task::load_instructions(path, &tasks).map_err(|e| format!("--instructions {e}"))?),
+        None => None,
+    };
     let task = task::find(tasks, &args.task).map_err(|e| e.to_string())?;
     check_shape(&task, args.shape)?;
-    Ok((task, noise))
+    Ok((task, Given { noise, instructions }))
 }
 
 /// Why `task` cannot be played the way `shape` says, if it cannot.
@@ -368,7 +396,7 @@ fn check_shape(task: &task::Task, shape: Shape) -> Result<(), String> {
     shape.check(task.prompts().len())
 }
 
-fn prepare(args: &RunArgs, t: &task::Task, noise: Vec<task::SeedMemory>, client: &Client) -> Result<Layout, String> {
+fn prepare(args: &RunArgs, t: &task::Task, given: Given, client: &Client) -> Result<Layout, String> {
     let layout = Layout { root: std::path::absolute(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))? };
     let agent_eval = std::env::current_exe().map_err(|e| format!("cannot locate agent-eval: {e}"))?;
     let options = Options {
@@ -380,8 +408,9 @@ fn prepare(args: &RunArgs, t: &task::Task, noise: Vec<task::SeedMemory>, client:
         max_budget_usd: args.max_budget_usd,
         claude_version: args.claude_version.clone(),
         now_ms: now_ms(),
-        noise,
+        noise: given.noise,
         noise_name: args.noise.clone(),
+        instructions: given.instructions,
         shape: args.shape,
         agent_eval,
     };
@@ -426,14 +455,14 @@ fn execute(command: Command) -> Result<(), String> {
     match command {
         Command::Tasks { data } => list_tasks(&data),
         Command::Prepare(args) => {
-            let (t, noise) = load_task(&args)?;
-            let layout = prepare(&args, &t, noise, &Client::Claude)?;
+            let (t, given) = load_task(&args)?;
+            let layout = prepare(&args, &t, given, &Client::Claude)?;
             println!("prepared {}", layout.root.display());
             Ok(())
         }
         Command::Run { args, replay } => {
             run::check_isolation(cfg!(windows), args.arm, &args.clawg).map_err(|e| e.to_string())?;
-            let (t, noise) = load_task(&args)?;
+            let (t, given) = load_task(&args)?;
             let client = match replay {
                 Some(stream) => Client::Replay(replay_source(&stream, t.prompts().len(), args.shape)?),
                 None => Client::Claude,
@@ -447,7 +476,7 @@ fn execute(command: Command) -> Result<(), String> {
             if client == Client::Claude {
                 run::check_paid_run(&args.out, &t).map_err(|e| e.to_string())?;
             }
-            let layout = prepare(&args, &t, noise, &client)?;
+            let layout = prepare(&args, &t, given, &client)?;
             let exe = std::env::current_exe().map_err(|e| format!("cannot locate agent-eval: {e}"))?;
             if let Err(failed) = run::execute(&layout.root, &exe) {
                 // Every session that left a stream is still a result: it was paid for.
@@ -622,6 +651,26 @@ mod tests {
     }
 
     #[test]
+    fn the_instructions_of_a_run_parse() {
+        let base = ["prepare", "--task", "t", "--arm", "a3", "--out", "r", "--clawg", clawg(), "--model", "m"];
+        let with = |extra: &[&str]| parse_args(args(&[&base[..], extra].concat()));
+        let instructions = |extra: &[&str]| match with(extra) {
+            Ok(Some(Command::Prepare(run))) => run.instructions,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(instructions(&[]), None);
+        assert_eq!(instructions(&["--instructions", "pieces/search-first.md"]), Some(PathBuf::from("pieces/search-first.md")));
+        for refused in ["pieces/Search.md", "search_first.md", "x.v2.md"] {
+            let said = with(&["--instructions", refused]).unwrap_err();
+            assert!(said.starts_with("--instructions ") && said.contains("lowercase letters, digits and dashes"), "{refused}: {said}");
+        }
+        assert!(with(&["--instructions"]).unwrap_err().contains("needs a value"));
+        assert!(HELP_TEXT.contains("--instructions FILE"));
+        let run = parse_args(args(&["run", "--task", "t", "--arm", "a0", "--out", "r", "--clawg", clawg(), "--model", "m", "--instructions", "s.md", "--replay", "s"]));
+        assert!(matches!(run, Ok(Some(Command::Run { args, .. })) if args.instructions == Some(PathBuf::from("s.md"))));
+    }
+
+    #[test]
     fn the_calls_command_parses() {
         assert_eq!(parse_args(args(&["calls", "--runs", "d"])), Ok(Some(Command::Calls { dir: "d".into() })));
         assert!(parse_args(args(&["calls"])).unwrap_err().contains("--runs is required"));
@@ -705,6 +754,7 @@ mod tests {
             lang: None,
             shape: Shape::Split,
             noise: "noise".into(),
+            instructions: None,
         };
         for replay in [dir.path().join("missing.jsonl"), dir.path().to_path_buf()] {
             let err = execute(Command::Run { args: args.clone(), replay: Some(replay.clone()) }).unwrap_err();

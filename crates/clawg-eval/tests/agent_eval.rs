@@ -141,6 +141,151 @@ fn the_example_tasks_are_valid_and_leak_no_tracer() {
 }
 
 #[test]
+fn the_instruction_files_are_valid_and_leak_no_tracer() {
+    let output = agent_eval(&["tasks"]);
+    ok(&output);
+    let listed = stdout(&output);
+    for name in ["continuity", "delegation", "search-mandatory", "search-plain", "search-triggers"] {
+        let bytes = std::fs::read(data().join("instructions").join(format!("{name}.md"))).unwrap().len();
+        assert!(listed.contains(&format!("instructions/{name} bytes={bytes}")), "{name}: {listed}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let write = |rel: &str, text: &str| {
+        let path = dir.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("fixtures/f/a.txt", "a\n");
+    write(
+        "tasks/port.json",
+        r#"{"id": "port", "category": "K1", "fixture": "f", "prompt": "Which port does staging use?",
+            "memories": [{"content": "Staging listens on port 48213"}], "tracers": ["48213"],
+            "checks": [{"kind": "answer_contains", "text": "48213"}]}"#,
+    );
+    let tasks = || agent_eval(&["tasks", "--data", dir.path().to_str().unwrap()]);
+    ok(&tasks());
+
+    write("instructions/fine.md", "Search before the first edit.\n");
+    write("instructions/notes.txt", "Not instructions: staging is 48213.\n");
+    let output = tasks();
+    ok(&output);
+    assert!(stdout(&output).contains("instructions/fine bytes=30") && !stdout(&output).contains("notes"), "{}", stdout(&output));
+
+    write("instructions/leaky.md", "Staging answers on 48213.\n");
+    let output = tasks();
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(stderr(&output).contains("leaky.md") && stderr(&output).contains("the tracer \"48213\" of the task port"), "{}", stderr(&output));
+
+    std::fs::remove_file(dir.path().join("instructions/leaky.md")).unwrap();
+    write("instructions/Bad_Name.md", "Search.\n");
+    let output = tasks();
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(stderr(&output).contains("Bad_Name.md") && stderr(&output).contains("lowercase letters, digits and dashes"), "{}", stderr(&output));
+}
+
+#[test]
+fn instructions_that_cannot_be_read_lay_nothing_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("run");
+    let stream = data().join("replays").join("example-count-lines.a3.jsonl");
+    let run = |instructions: &Path| {
+        agent_eval(&[
+            "run",
+            "--task",
+            "example-count-lines",
+            "--arm",
+            "a0",
+            "--out",
+            out.to_str().unwrap(),
+            "--clawg",
+            clawg().to_str().unwrap(),
+            "--model",
+            "replay",
+            "--replay",
+            stream.to_str().unwrap(),
+            "--instructions",
+            instructions.to_str().unwrap(),
+        ])
+    };
+
+    let missing = dir.path().join("missing.md");
+    let output = run(&missing);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("--instructions") && stderr(&output).contains("missing.md"), "{}", stderr(&output));
+    assert!(!out.exists(), "nothing was laid out");
+
+    let empty = dir.path().join("empty.md");
+    std::fs::write(&empty, "\n \n").unwrap();
+    let output = run(&empty);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("empty.md") && stderr(&output).contains("are empty"), "{}", stderr(&output));
+    assert!(!out.exists(), "nothing was laid out");
+
+    let leaky = dir.path().join("leaky.md");
+    std::fs::write(&leaky, "Staging answers on 48213.\n").unwrap();
+    let output = run(&leaky);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("the tracer \"48213\""), "a tracer of any task of the data: {}", stderr(&output));
+    assert!(!out.exists(), "nothing was laid out");
+
+    let badly_named = dir.path().join("Search_First.md");
+    std::fs::write(&badly_named, "Search.\n").unwrap();
+    let output = run(&badly_named);
+    assert_eq!(output.status.code(), Some(2), "a name is an argument: {}", stderr(&output));
+    assert!(!out.exists(), "nothing was laid out");
+}
+
+#[test]
+fn a_replayed_run_carries_its_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let piece = data().join("instructions").join("search-plain.md");
+    let text = std::fs::read_to_string(&piece).unwrap();
+    let play = |arm: &str| {
+        let out = dir.path().join(arm);
+        let stream = data().join("replays").join("example-count-lines.a3.jsonl");
+        let output = agent_eval(&[
+            "run",
+            "--task",
+            "example-count-lines",
+            "--arm",
+            arm,
+            "--out",
+            out.to_str().unwrap(),
+            "--clawg",
+            clawg().to_str().unwrap(),
+            "--model",
+            "replay",
+            "--replay",
+            stream.to_str().unwrap(),
+            "--instructions",
+            piece.to_str().unwrap(),
+        ]);
+        ok(&output);
+        out
+    };
+
+    let with_block = play("a3");
+    let written = std::fs::read_to_string(with_block.join("claude-config").join("CLAUDE.md")).unwrap();
+    let block = written.strip_prefix(text.as_str()).unwrap_or_else(|| panic!("the instructions open the file: {written}"));
+    assert!(block.starts_with("\n<!-- BEGIN CLAWG MEMORY PROTOCOL -->"), "the block follows them: {block}");
+    let record: Value = serde_json::from_str(&std::fs::read_to_string(with_block.join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["instructions"], "search-plain");
+    let scored = result(&with_block);
+    assert_eq!((scored["instructions"].as_str(), scored["score"]["success"].as_bool()), (Some("search-plain"), Some(true)), "{scored}");
+
+    let alone = play("a0");
+    assert_eq!(std::fs::read_to_string(alone.join("claude-config").join("CLAUDE.md")).unwrap(), text, "an arm without the block has them alone");
+    assert_eq!(result(&alone)["instructions"], "search-plain");
+
+    let report = agent_eval(&["report", "--runs", dir.path().to_str().unwrap()]);
+    ok(&report);
+    let table = stdout(&report);
+    assert!(table.lines().next().unwrap().ends_with("| facts used | instructions |"), "{table}");
+    assert_eq!(table.lines().filter(|l| l.ends_with("| search-plain |")).count(), 2, "{table}");
+}
+
+#[test]
 fn the_large_noise_is_300_distinct_rules_older_than_a_week() {
     let text = std::fs::read_to_string(data().join("noise-300.json")).unwrap();
     let rules: Vec<Value> = serde_json::from_str(&text).unwrap();

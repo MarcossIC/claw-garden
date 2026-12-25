@@ -5,6 +5,7 @@
 //! folder or a user name.
 
 pub mod claude_code;
+pub mod otlp;
 pub mod projects;
 pub mod report;
 pub mod store;

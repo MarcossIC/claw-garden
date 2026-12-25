@@ -526,72 +526,115 @@ pub enum BlockState {
 /// clawg wrote is not offered one, which would take the protocol back. With no
 /// block there is a finding only when `preferred` says a language was chosen.
 pub fn protocol_block(lang: Lang, state: &BlockState, preferred: bool, this_version: Version, path: &Path, profile: Profile) -> Vec<Finding> {
-    let setup = with_profile("clawg setup claude-code", profile);
+    client_protocol_block(lang, state, preferred, preferred, this_version, path, profile, "protocol_block", "CLAUDE.md", "clawg setup claude-code")
+}
+
+/// Whether the installed Antigravity protocol block in `~/.gemini/config/GEMINI.md`
+/// is the one this clawg writes. Emits `not_installed` only when Antigravity's
+/// hook is installed and a preferred language was chosen, so machines that do
+/// not use Antigravity see no noise.
+pub fn antigravity_protocol_block(
+    lang: Lang,
+    state: &BlockState,
+    preferred: bool,
+    hook_installed: bool,
+    this_version: Version,
+    path: &Path,
+    profile: Profile,
+) -> Vec<Finding> {
+    client_protocol_block(
+        lang,
+        state,
+        preferred,
+        preferred && hook_installed,
+        this_version,
+        path,
+        profile,
+        "antigravity.protocol_block",
+        "GEMINI.md",
+        "clawg setup antigravity",
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "shared check over Claude Code's CLAUDE.md and Antigravity's GEMINI.md")]
+fn client_protocol_block(
+    lang: Lang,
+    state: &BlockState,
+    preferred: bool,
+    emit_missing: bool,
+    this_version: Version,
+    path: &Path,
+    profile: Profile,
+    check_id: &'static str,
+    file_name: &str,
+    setup_cmd: &str,
+) -> Vec<Finding> {
+    let setup = with_profile(setup_cmd, profile);
     let evidence = |written_by: Option<Version>| {
         json!({ "path": path, "written_by": written_by.map(|v| v.to_string()), "this_version": this_version.to_string() })
     };
     let finding = match state {
         BlockState::Installed { freshness: Freshness::Current, written_by } => {
             let message = match lang {
-                Lang::En => "the protocol block of CLAUDE.md is the one clawg setup writes",
-                Lang::Es => "el bloque del protocolo de CLAUDE.md es el que escribe clawg setup",
+                Lang::En => format!("the protocol block of {file_name} is the one clawg setup writes"),
+                Lang::Es => format!("el bloque del protocolo de {file_name} es el que escribe clawg setup"),
             };
-            Finding::ok("protocol_block", message).evidence(evidence(*written_by))
+            Finding::ok(check_id, message).evidence(evidence(*written_by))
         }
         BlockState::Installed { freshness: Freshness::Stale, written_by } => {
             let message = match (lang, preferred) {
-                (Lang::En, true) => {
-                    "the protocol block of CLAUDE.md is not the one this clawg writes for the preferred language, \
+                (Lang::En, true) => format!(
+                    "the protocol block of {file_name} is not the one this clawg writes for the preferred language, \
                      so the agent may read other rules there than in the server's instructions"
-                }
-                (Lang::En, false) => {
-                    "the protocol block of CLAUDE.md is not the one this clawg writes, \
+                ),
+                (Lang::En, false) => format!(
+                    "the protocol block of {file_name} is not the one this clawg writes, \
                      so the agent may read other rules there than in the server's instructions"
-                }
-                (Lang::Es, true) => {
-                    "el bloque del protocolo de CLAUDE.md no es el que escribe este clawg para el idioma preferido, \
+                ),
+                (Lang::Es, true) => format!(
+                    "el bloque del protocolo de {file_name} no es el que escribe este clawg para el idioma preferido, \
                      así que el agente puede leer ahí otras reglas que en las instrucciones del servidor"
-                }
-                (Lang::Es, false) => {
-                    "el bloque del protocolo de CLAUDE.md no es el que escribe este clawg, \
+                ),
+                (Lang::Es, false) => format!(
+                    "el bloque del protocolo de {file_name} no es el que escribe este clawg, \
                      así que el agente puede leer ahí otras reglas que en las instrucciones del servidor"
-                }
+                ),
             };
-            Finding::new("protocol_block", Severity::Warn, "stale", message).step(setup).evidence(evidence(*written_by))
+            Finding::new(check_id, Severity::Warn, "stale", message).step(setup).evidence(evidence(*written_by))
         }
         BlockState::Installed { freshness: Freshness::Newer, written_by } => {
             let by = written_by.map(|v| v.to_string()).unwrap_or_default();
             let message = match lang {
                 Lang::En => format!(
-                    "the protocol block of CLAUDE.md was written by a later clawg ({by}, and this one is {this_version}), \
+                    "the protocol block of {file_name} was written by a later clawg ({by}, and this one is {this_version}), \
                     so it may hold rules this clawg does not know"
                 ),
                 Lang::Es => format!(
-                    "el bloque del protocolo de CLAUDE.md lo escribió un clawg posterior ({by}, y este es {this_version}), \
+                    "el bloque del protocolo de {file_name} lo escribió un clawg posterior ({by}, y este es {this_version}), \
                     así que puede traer reglas que este clawg no conoce"
                 ),
             };
-            Finding::new("protocol_block", Severity::Info, "newer", message).evidence(evidence(*written_by))
+            Finding::new(check_id, Severity::Info, "newer", message).evidence(evidence(*written_by))
         }
-        BlockState::Missing if !preferred => return Vec::new(),
+        BlockState::Missing if !emit_missing => return Vec::new(),
         BlockState::Missing => {
             let message = match lang {
-                Lang::En => {
-                    "CLAUDE.md has no clawg protocol block; the agent reads the preferred language only in the server's instructions"
-                }
-                Lang::Es => {
-                    "CLAUDE.md no tiene el bloque del protocolo de clawg; el agente lee el idioma preferido sólo en las \
+                Lang::En => format!(
+                    "{file_name} has no clawg protocol block; the agent reads the preferred language only in the server's instructions"
+                ),
+                Lang::Es => format!(
+                    "{file_name} no tiene el bloque del protocolo de clawg; el agente lee el idioma preferido sólo en las \
                      instrucciones del servidor"
-                }
+                ),
             };
-            Finding::new("protocol_block", Severity::Info, "not_installed", message).step(setup).evidence(json!({ "path": path }))
+            Finding::new(check_id, Severity::Info, "not_installed", message).step(setup).evidence(json!({ "path": path }))
         }
         BlockState::Unreadable(error) => {
             let message = match lang {
                 Lang::En => format!("cannot check the protocol block: {error}"),
                 Lang::Es => format!("no se puede revisar el bloque del protocolo: {error}"),
             };
-            Finding::new("protocol_block", Severity::Warn, "unreadable", message).evidence(json!({ "path": path }))
+            Finding::new(check_id, Severity::Warn, "unreadable", message).evidence(json!({ "path": path }))
         }
     };
     vec![finding]
@@ -1142,30 +1185,65 @@ const RUNS_IN_MESSAGE: usize = 5;
 /// Runs the evidence keeps in full, newest first.
 const RUNS_IN_EVIDENCE: usize = 20;
 
+/// Which clients whose session-start hook `doctor` checks have it installed for
+/// this profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InstalledHooks {
+    pub cursor: bool,
+    pub antigravity: bool,
+}
+
 /// The record of `clawg hook session-start`: `runs` oldest first, and whether
-/// this profile's Cursor hook is installed. Always `info`: several outcomes
-/// are no fault, and which are is not known yet. Without runs, an installed
-/// hook says none is recorded, which does not prove it never ran, since a line
-/// that cannot be written in time is left out; and no hook says nothing.
+/// this profile's Cursor hook is installed.
 pub fn hook_runs(lang: Lang, every_run: &[Run], hook_installed: bool, now_ms: i64, profile: Profile) -> Vec<Finding> {
+    hook_runs_for(lang, every_run, InstalledHooks { cursor: hook_installed, antigravity: false }, now_ms, profile)
+}
+
+/// The record of `clawg hook session-start`: `runs` oldest first, and which
+/// clients have their session-start hook installed. Always `info`: several
+/// outcomes are no fault, and which are is not known yet. Without runs, an
+/// installed hook says none is recorded, which does not prove it never ran,
+/// since a line that cannot be written in time is left out; and no hook says
+/// nothing.
+pub fn hook_runs_for(lang: Lang, every_run: &[Run], installed: InstalledHooks, now_ms: i64, profile: Profile) -> Vec<Finding> {
     let runs: Vec<Run> = every_run.iter().filter(|run| run.event == Event::SessionStart).cloned().collect();
     let mut by_event: BTreeMap<Event, BTreeMap<Outcome, usize>> = BTreeMap::new();
     for run in every_run {
         *by_event.entry(run.event).or_default().entry(run.outcome).or_default() += 1;
     }
     if runs.is_empty() {
-        if !hook_installed {
+        if !installed.cursor && !installed.antigravity {
             return Vec::new();
         }
-        let message = match lang {
-            Lang::En => "the Cursor hook is installed and no session start is recorded yet: open a new chat in Cursor \
+        let message = match (lang, installed.cursor, installed.antigravity) {
+            (Lang::En, true, false) => "the Cursor hook is installed and no session start is recorded yet: open a new chat in Cursor \
                          and run `clawg doctor` again. A missing line does not tell whether the hook ran, since writing \
                          it can fail without stopping the hook",
-            Lang::Es => "el hook de Cursor está instalado y todavía no hay ningún inicio de sesión registrado: abre un \
+            (Lang::Es, true, false) => "el hook de Cursor está instalado y todavía no hay ningún inicio de sesión registrado: abre un \
                          chat nuevo en Cursor y corre `clawg doctor` otra vez. Una línea que falta no dice si el hook \
                          corrió, porque escribirla puede fallar sin frenar el hook",
+            (Lang::En, false, true) => "the Antigravity hook is installed and no session start is recorded yet: open a new session in \
+                         Antigravity and run `clawg doctor` again. A missing line does not tell whether the hook ran, since \
+                         writing it can fail without stopping the hook",
+            (Lang::Es, false, true) => "el hook de Antigravity está instalado y todavía no hay ningún inicio de sesión registrado: abre \
+                         una sesión nueva en Antigravity y corre `clawg doctor` otra vez. Una línea que falta no dice si el \
+                         hook corrió, porque escribirla puede fallar sin frenar el hook",
+            (Lang::En, true, true) => "the Cursor and Antigravity hooks are installed and no session start is recorded yet: open a new \
+                         chat in Cursor or a new session in Antigravity and run `clawg doctor` again. A missing line does \
+                         not tell whether a hook ran, since writing it can fail without stopping the hook",
+            (Lang::Es, true, true) => "los hooks de Cursor y Antigravity están instalados y todavía no hay ningún inicio de sesión \
+                         registrado: abre un chat nuevo en Cursor o una sesión nueva en Antigravity y corre `clawg doctor` \
+                         otra vez. Una línea que falta no dice si un hook corrió, porque escribirla puede fallar sin frenar \
+                         el hook",
+            (_, false, false) => unreachable!("checked above"),
         };
-        let evidence = json!({ "cursor_hook_installed": true, "total": 0, "runs": [], "by_event": by_event });
+        let evidence = json!({
+            "cursor_hook_installed": installed.cursor,
+            "antigravity_hook_installed": installed.antigravity,
+            "total": 0,
+            "runs": [],
+            "by_event": by_event
+        });
         return vec![Finding::new("hooks.runs", Severity::Info, "not_run", message)
             .evidence(evidence)
             .step(with_profile("clawg doctor", profile))];
@@ -1182,7 +1260,13 @@ pub fn hook_runs(lang: Lang, every_run: &[Run], hook_installed: bool, now_ms: i6
         format!("{}  {}  {}  {}", age(lang, now_ms.saturating_sub(run.at_ms)), run.client, folder_name(lang, run), what_happened(lang, run))
     });
     let message = std::iter::once(heading).chain(lines).collect::<Vec<_>>().join("\n");
-    let evidence = json!({ "cursor_hook_installed": hook_installed, "total": runs.len(), "runs": newest, "by_event": by_event });
+    let evidence = json!({
+        "cursor_hook_installed": installed.cursor,
+        "antigravity_hook_installed": installed.antigravity,
+        "total": runs.len(),
+        "runs": newest,
+        "by_event": by_event
+    });
     vec![Finding::new("hooks.runs", Severity::Info, "recent", message).evidence(evidence)]
 }
 
@@ -1321,6 +1405,66 @@ pub fn stop_hook(lang: Lang, files: &[SettingsFile], profile: Profile) -> Vec<Fi
                 .evidence(json!({ "path": file.path }))
         })
         .collect()
+}
+
+/// Whether the profile's daemon runs and, as `daemon.json` says, on which
+/// TCP port: what the usage telemetry needs to arrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonPort {
+    NotRunning,
+    /// Running, with the TCP port it bound, `None` over its socket alone.
+    Running(Option<u16>),
+}
+
+/// The user `settings.json` among `files` that runs clawg for `profile`
+/// and whose usage telemetry cannot reach its daemon: the variables are
+/// missing and `--telemetry off` was not chosen (`clawg update` does not run
+/// `setup`), or they point at the profile's port and the running daemon is
+/// not on it. Always `info`.
+pub fn usage_telemetry(lang: Lang, files: &[SettingsFile], off_chosen: bool, daemon: DaemonPort, profile: Profile) -> Vec<Finding> {
+    let Some(file) = files.iter().find(|f| !f.local && crate::setup::runs_clawg_at_start(&f.text, profile)) else {
+        return Vec::new();
+    };
+    let path = file.path.display();
+    let ours = crate::setup::telemetry::endpoint(profile);
+    match crate::setup::telemetry::endpoint_in(&file.text) {
+        None if !off_chosen => {
+            let step = with_profile("clawg setup claude-code", profile);
+            let message = match lang {
+                Lang::En => format!(
+                    "{path} runs clawg but does not send it Claude Code's usage telemetry: `clawg usage` has no cost and \
+                     misses the requests outside the conversation until `{step}` turns it on"
+                ),
+                Lang::Es => format!(
+                    "{path} corre clawg pero no le manda la telemetría de uso de Claude Code: `clawg usage` no tiene el \
+                     costo ni ve las peticiones fuera de la conversación hasta que `{step}` la encienda"
+                ),
+            };
+            vec![Finding::new("usage_telemetry", Severity::Info, "not_installed", message)
+                .step(step)
+                .evidence(json!({ "path": file.path }))]
+        }
+        Some(endpoint) if endpoint == ours => {
+            let port = profile.default_port();
+            let DaemonPort::Running(bound) = daemon else { return Vec::new() };
+            if bound == Some(port) {
+                return Vec::new();
+            }
+            let message = match lang {
+                Lang::En => format!(
+                    "{path} sends Claude Code's usage telemetry to port {port}, and the running daemon is not on it: \
+                     the requests are lost until the daemon starts on the profile's port"
+                ),
+                Lang::Es => format!(
+                    "{path} manda la telemetría de uso de Claude Code al puerto {port}, y el daemon que corre no está en \
+                     él: las peticiones se pierden hasta que el daemon arranque en el puerto del perfil"
+                ),
+            };
+            vec![Finding::new("usage_telemetry", Severity::Info, "other_port", message)
+                .evidence(json!({ "path": file.path, "endpoint": endpoint, "daemon_port": bound }))]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// How long ago, in words, for a clock that may have gone back.
@@ -1967,6 +2111,7 @@ mod tests {
             freshness,
             written_by: written_by.map(|v| Version::parse(v).unwrap()),
         };
+        let ag_path = Path::new("/home/u/.gemini/config/GEMINI.md");
         for state in [
             installed(Freshness::Current, Some("0.88.0")),
             installed(Freshness::Stale, None),
@@ -1976,8 +2121,11 @@ mod tests {
         ] {
             for preferred in [true, false] {
                 all.extend(protocol_block(lang, &state, preferred, own, path, P));
+                all.extend(antigravity_protocol_block(lang, &state, preferred, true, own, ag_path, P));
             }
         }
+        all.extend(hook_runs_for(lang, &[], InstalledHooks { cursor: false, antigravity: true }, NOW, P));
+        all.extend(hook_runs_for(lang, &[], InstalledHooks { cursor: true, antigravity: true }, NOW, P));
         all.extend(outbox(lang, &failed, false, P));
         all.extend(outbox(lang, &OutboxFacts { pending: 1, failed: vec![] }, false, P));
         all.extend(outbox(lang, &OutboxFacts::default(), false, P));
@@ -2409,6 +2557,49 @@ mod tests {
         }
     }
 
+    fn with_telemetry(endpoint: Option<&str>) -> String {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&settings_of(json!({ "SessionStart": [{ "hooks": [clawg_hook("session-start", "dev")] }] }))).unwrap();
+        if let Some(endpoint) = endpoint {
+            value["env"] = json!({ "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": endpoint });
+        }
+        value.to_string()
+    }
+
+    #[test]
+    fn the_usage_telemetry_is_named_when_it_cannot_arrive() {
+        let user = |text: String| [settings("/home/u/.claude/settings.json", false, text)];
+        let ours = "http://127.0.0.1:27381/otlp/v1/logs";
+
+        let missing = usage_telemetry(L, &user(with_telemetry(None)), false, DaemonPort::NotRunning, P);
+        assert_eq!(kinds(&missing), [("usage_telemetry", Severity::Info, "not_installed")]);
+        assert_eq!(missing[0].safe_next_step.as_deref(), Some("clawg setup claude-code --profile dev"));
+        let es = usage_telemetry(Lang::Es, &user(with_telemetry(None)), false, DaemonPort::NotRunning, P);
+        assert!(es[0].message.contains("no le manda la telemetría"), "{}", es[0].message);
+        for lang in [L, Lang::Es] {
+            for (endpoint, daemon) in [(None, DaemonPort::NotRunning), (Some(ours), DaemonPort::Running(None))] {
+                let said = &usage_telemetry(lang, &user(with_telemetry(endpoint)), false, daemon, P)[0].message;
+                assert!(!said.contains("  "), "one space between words: {said}");
+            }
+        }
+
+        for daemon in [DaemonPort::Running(Some(40000)), DaemonPort::Running(None)] {
+            let elsewhere = usage_telemetry(L, &user(with_telemetry(Some(ours))), false, daemon, P);
+            assert_eq!(kinds(&elsewhere), [("usage_telemetry", Severity::Info, "other_port")], "{daemon:?}");
+            assert_eq!(elsewhere[0].safe_next_step, None);
+        }
+
+        let off = usage_telemetry(L, &user(with_telemetry(None)), true, DaemonPort::NotRunning, P);
+        let arriving = usage_telemetry(L, &user(with_telemetry(Some(ours))), false, DaemonPort::Running(Some(27381)), P);
+        let down = usage_telemetry(L, &user(with_telemetry(Some(ours))), false, DaemonPort::NotRunning, P);
+        let other_profile = usage_telemetry(L, &user(with_telemetry(Some("http://127.0.0.1:27380/otlp/v1/logs"))), false, DaemonPort::NotRunning, P);
+        let not_clawg = usage_telemetry(L, &user("{}".to_string()), false, DaemonPort::NotRunning, P);
+        let local = usage_telemetry(L, &[settings("/work/app/.claude/settings.local.json", true, with_telemetry(None))], false, DaemonPort::NotRunning, P);
+        for (name, quiet) in [("off", off), ("arriving", arriving), ("down", down), ("other profile", other_profile), ("not clawg", not_clawg), ("local", local)] {
+            assert_eq!(quiet, [], "{name}");
+        }
+    }
+
     #[test]
     fn a_settings_without_the_stop_hook_is_named() {
         let old = settings_of(json!({ "SessionStart": [{ "hooks": [clawg_hook("session-start", "dev")] }] }));
@@ -2453,5 +2644,72 @@ mod tests {
         let broken = UsageState::Unreadable("dañado".into());
         let said = usage_record(Lang::Es, &broken);
         assert_eq!(said[0].reason_code, "unreadable");
+    }
+
+    #[test]
+    fn an_installed_antigravity_hook_with_no_runs_is_reported() {
+        let none = InstalledHooks::default();
+        assert_eq!(hook_runs_for(L, &[], none, NOW, P), []);
+
+        let ag = InstalledHooks { cursor: false, antigravity: true };
+        let found = hook_runs_for(L, &[], ag, NOW, P);
+        assert_eq!(kinds(&found), [("hooks.runs", Severity::Info, "not_run")]);
+        assert!(found[0].message.contains("Antigravity"), "{}", found[0].message);
+        assert!(found[0].message.contains("does not tell whether the hook ran"), "{}", found[0].message);
+        assert_eq!(found[0].safe_next_step.as_deref(), Some("clawg doctor --profile dev"));
+        assert_eq!(found[0].evidence["cursor_hook_installed"], false);
+        assert_eq!(found[0].evidence["antigravity_hook_installed"], true);
+
+        let es = hook_runs_for(Lang::Es, &[], ag, NOW, P);
+        assert!(es[0].message.contains("Antigravity"), "{}", es[0].message);
+        assert!(es[0].message.contains("no dice si el hook corrió"), "{}", es[0].message);
+
+        let both = InstalledHooks { cursor: true, antigravity: true };
+        let found_both = hook_runs_for(L, &[], both, NOW, P);
+        assert!(found_both[0].message.contains("Cursor") && found_both[0].message.contains("Antigravity"), "{}", found_both[0].message);
+        assert_eq!(found_both[0].evidence["cursor_hook_installed"], true);
+        assert_eq!(found_both[0].evidence["antigravity_hook_installed"], true);
+    }
+
+    #[test]
+    fn antigravity_protocol_block_findings() {
+        let path = Path::new("/home/u/.gemini/config/GEMINI.md");
+        let own = Version::parse("0.110.0").unwrap();
+        let installed = |freshness, written_by: Option<&str>| BlockState::Installed {
+            freshness,
+            written_by: written_by.map(|v| Version::parse(v).unwrap()),
+        };
+        for preferred in [true, false] {
+            let ok = antigravity_protocol_block(L, &installed(Freshness::Current, Some("0.109.0")), preferred, false, own, path, P);
+            assert_eq!(kinds(&ok), [("antigravity.protocol_block", Severity::Ok, "healthy")]);
+            assert_eq!(ok[0].evidence, json!({ "path": path, "written_by": "0.109.0", "this_version": "0.110.0" }));
+            assert!(ok[0].message.contains("GEMINI.md"), "{}", ok[0].message);
+
+            let stale = antigravity_protocol_block(L, &installed(Freshness::Stale, None), preferred, false, own, path, P);
+            assert_eq!(kinds(&stale), [("antigravity.protocol_block", Severity::Warn, "stale")]);
+            assert_eq!(stale[0].safe_next_step.as_deref(), Some("clawg setup antigravity --profile dev"));
+            assert_eq!(stale[0].evidence, json!({ "path": path, "written_by": null, "this_version": "0.110.0" }));
+            assert!(stale[0].message.contains("GEMINI.md"), "{}", stale[0].message);
+            assert_eq!(stale[0].message.contains("preferred language"), preferred, "{}", stale[0].message);
+
+            let newer = antigravity_protocol_block(L, &installed(Freshness::Newer, Some("0.120.0")), preferred, false, own, path, P);
+            assert_eq!(kinds(&newer), [("antigravity.protocol_block", Severity::Info, "newer")]);
+            assert_eq!(newer[0].safe_next_step, None);
+            assert_eq!(newer[0].evidence["written_by"], "0.120.0");
+
+            let unreadable = antigravity_protocol_block(L, &BlockState::Unreadable("a lone marker".into()), preferred, false, own, path, P);
+            assert_eq!(kinds(&unreadable), [("antigravity.protocol_block", Severity::Warn, "unreadable")]);
+            assert_eq!(unreadable[0].evidence["path"], "/home/u/.gemini/config/GEMINI.md");
+        }
+
+        // Without Antigravity hook installed, a missing block never produces noise even with a preferred language.
+        assert!(antigravity_protocol_block(L, &BlockState::Missing, true, false, own, path, P).is_empty());
+        assert!(antigravity_protocol_block(L, &BlockState::Missing, false, false, own, path, P).is_empty());
+        assert!(antigravity_protocol_block(L, &BlockState::Missing, false, true, own, path, P).is_empty());
+
+        // With Antigravity hook installed AND a preferred language, missing block reports not_installed.
+        let missing = antigravity_protocol_block(L, &BlockState::Missing, true, true, own, path, P);
+        assert_eq!(kinds(&missing), [("antigravity.protocol_block", Severity::Info, "not_installed")]);
+        assert_eq!(missing[0].safe_next_step.as_deref(), Some("clawg setup antigravity --profile dev"));
     }
 }

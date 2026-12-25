@@ -12,6 +12,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// What one thread asked for since it started counting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -268,25 +269,38 @@ fn the_counter_sees_one_allocation_of_its_thread() {
     assert_eq!(after.peak, 1000);
 }
 
+/// Waits without asking for memory: where the standard library builds its locks
+/// on pthread, as on macOS, the first use of a `Mutex`, a `Condvar` or a
+/// `Barrier` allocates, and the thread that counts would count it.
+fn wait_for(step: &AtomicU8, value: u8) {
+    while step.load(Ordering::Acquire) != value {
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn the_counter_ignores_other_threads() {
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    const COUNTING: u8 = 1;
+    const ALLOCATED: u8 = 2;
+    const COUNTED: u8 = 3;
+
+    let step = std::sync::Arc::new(AtomicU8::new(0));
     let other = {
-        let barrier = barrier.clone();
+        let step = step.clone();
         std::thread::spawn(move || {
-            barrier.wait();
+            wait_for(&step, COUNTING);
             let buffer: Vec<u8> = black_box(Vec::with_capacity(1000));
-            barrier.wait();
-            barrier.wait();
+            step.store(ALLOCATED, Ordering::Release);
+            wait_for(&step, COUNTED);
             drop(buffer);
         })
     };
 
     start();
-    barrier.wait();
-    barrier.wait();
+    step.store(COUNTING, Ordering::Release);
+    wait_for(&step, ALLOCATED);
     let seen = stop();
-    barrier.wait();
+    step.store(COUNTED, Ordering::Release);
     other.join().expect("the other thread ends");
 
     assert_eq!(seen, Count::default());

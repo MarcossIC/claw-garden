@@ -160,6 +160,10 @@ impl Embedder for FailingEmbedder {
 /// test is about the wait running out.
 const SHORT_CONFIRM_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// How long a test waits for the ingest worker: the suite runs in parallel,
+/// and a loaded machine can take seconds to save what an idle one saves at once.
+const ROWS_BUDGET: Duration = Duration::from_secs(30);
+
 /// Swaps in a fresh, EMPTY embedder cell while moving every other handle
 /// across untouched — the cheapest way to reproduce a pre-bootstrap daemon
 /// without a second constructor in core.
@@ -423,19 +427,20 @@ impl Harness {
     ///
     /// Polling rather than sleeping a fixed interval: ingest does real work
     /// (chunk, embed, insert) whose duration is not something a test can
-    /// predict, and a fixed sleep is either flaky or slow. Bounded at ~2 s so a
-    /// genuinely stuck pipeline fails the test instead of hanging CI.
+    /// predict, and a fixed sleep is either flaky or slow. Bounded by
+    /// `ROWS_BUDGET` so a stuck pipeline fails the test instead of hanging CI.
     async fn wait_for_rows(&self, kind: &str, want: usize) -> Vec<Value> {
-        for _ in 0..40 {
+        let deadline = Instant::now() + ROWS_BUDGET;
+        loop {
             let (status, body) = self.get_json(&format!("/v1/memories?kind={kind}")).await;
             assert_eq!(status, 200, "list failed: {body}");
             let items = body["items"].as_array().cloned().unwrap_or_default();
             if items.len() >= want {
                 return items;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(Instant::now() < deadline, "ingest never produced {want} {kind} row(s) within {ROWS_BUDGET:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("ingest never produced {want} {kind} row(s) within 2 s");
     }
 }
 
@@ -1102,13 +1107,11 @@ async fn a_failed_save_is_retried_by_its_operation_id() {
     assert_eq!(body, json!({ "operation_id": "op-1", "agent_id": "a", "queued": true }));
     let rows = h.wait_for_rows("memory", 1).await;
     assert_eq!(rows[0]["summary"], "the release train leaves on tuesday");
-    for _ in 0..40 {
-        if outbox(&h).await.is_empty() {
-            break;
-        }
+    let deadline = Instant::now() + ROWS_BUDGET;
+    while !outbox(&h).await.is_empty() {
+        assert!(Instant::now() < deadline, "the retried save never left the outbox");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(outbox(&h).await.is_empty());
 
     let (status, body) = h.post_json("/v1/outbox/retry", json!({ "operation_id": "op-1" })).await;
     assert_eq!(status, 404, "{body}");
@@ -5774,6 +5777,8 @@ async fn a_batch_without_a_selection_or_a_target_is_400() {
 /// until that test checks it.
 const PROJECT_INPUTS: &[(&str, &str, Option<&str>)] = &[
     ("GET", "/health", None),
+    // A request's session finds the project it was registered for.
+    ("POST", "/otlp/v1/logs", None),
     ("POST", "/memories", Some("body.project_id")),
     ("GET", "/memories", Some("query.project")),
     ("POST", "/memories/move", Some("body.to_project")),
@@ -7331,6 +7336,186 @@ fn usage_row(id: &str, project: &str) -> clawg_core::usage::store::ResponseRow {
         client_version: None,
         tokens: Default::default(),
     }
+}
+
+// ── OpenTelemetry of Claude Code ───────────────────────────────────────────
+
+const OTLP_SECRET: &str = "otlp-secret-0123456789abcdef";
+
+/// An OTLP JSON logs body with one `api_request` of `session`, as Claude
+/// Code 2.1.341 sends it, account attributes included.
+fn otlp_body(request_id: &str, session: &str) -> Value {
+    let text = |key: &str, value: &str| json!({ "key": key, "value": { "stringValue": value } });
+    let int = |key: &str, value: u64| json!({ "key": key, "value": { "intValue": value } });
+    json!({ "resourceLogs": [{
+        "resource": { "attributes": [text("service.name", "claude-code")] },
+        "scopeLogs": [{
+            "scope": { "name": "com.anthropic.claude_code.events", "version": "2.1.341" },
+            "logRecords": [{
+                "timeUnixNano": "1796852935254000000",
+                "body": { "stringValue": "claude_code.api_request" },
+                "attributes": [
+                    text("session.id", session),
+                    text("user.email", "someone@example.com"),
+                    text("organization.id", "org-0000"),
+                    text("event.name", "api_request"),
+                    text("event.timestamp", "2026-12-09T21:48:55.254Z"),
+                    text("model", "claude-haiku-5-5"),
+                    int("input_tokens", 2),
+                    int("output_tokens", 4),
+                    int("cache_read_tokens", 28971),
+                    int("cache_creation_tokens", 0),
+                    int("cost_usd_micros", 292),
+                    text("request_id", request_id),
+                    text("query_source", "auxiliary")
+                ]
+            }]
+        }]
+    }]})
+}
+
+/// Sends `body` to the receiver of `h` with `secret`, as `content_type`.
+async fn post_otlp(h: &Harness, body: &Value, secret: Option<&str>, content_type: &str) -> u16 {
+    let mut request = h
+        .http
+        .post(h.url("/otlp/v1/logs"))
+        .header("content-type", content_type)
+        .body(body.to_string());
+    if let Some(secret) = secret {
+        request = request.bearer_auth(secret);
+    }
+    request.send().await.expect("request").status().as_u16()
+}
+
+fn api_requests_of(h: &Harness) -> Vec<clawg_core::usage::store::ApiRequestRow> {
+    use clawg_core::usage::store::{UsageDb, USAGE_FILE};
+    let path = h.ctx.runtime.base_dir.join(USAGE_FILE);
+    UsageDb::open_read_only(&path).expect("usage.db").api_requests_since(0).expect("api requests")
+}
+
+fn with_otlp_secret(h: &Harness) {
+    std::fs::write(clawg_core::paths::otlp_secret_file(&h.ctx.runtime.base_dir), format!("{OTLP_SECRET}\n"))
+        .expect("write the secret");
+}
+
+#[tokio::test]
+async fn otlp_logs_store_the_api_requests() {
+    let h = Harness::start_with_usage().await;
+    with_otlp_secret(&h);
+    let register = json!({ "agent_id": "claude-code", "project_id": "app", "session_id": "sess-otlp" });
+    assert_eq!(h.post_json("/v1/sessions", register).await.0, 204);
+
+    let status = post_otlp(&h, &otlp_body("req_1", "sess-otlp"), Some(OTLP_SECRET), "application/json").await;
+
+    assert_eq!(status, 200);
+    let rows = api_requests_of(&h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!((row.request_id.as_str(), row.session_id.as_str()), ("req_1", "sess-otlp"));
+    assert_eq!(row.project_id.as_deref(), Some("app"));
+    assert_eq!((row.cost_usd_micros, row.tokens.cache_read), (Some(292), Some(28971)));
+    assert_eq!(row.query_source.as_deref(), Some("auxiliary"));
+    let bytes = std::fs::read(h.ctx.runtime.base_dir.join(clawg_core::usage::store::USAGE_FILE)).expect("usage.db");
+    let kept = String::from_utf8_lossy(&bytes);
+    assert!(!kept.contains("someone@example.com") && !kept.contains("org-0000"), "an account reached usage.db");
+}
+
+#[tokio::test]
+async fn otlp_logs_that_cannot_be_kept_ask_to_be_sent_again() {
+    let h = Harness::start_with_usage().await;
+    with_otlp_secret(&h);
+    let usage = h.ctx.runtime.base_dir.join(clawg_core::usage::store::USAGE_FILE);
+    let other = rusqlite::Connection::open(&usage).expect("usage.db");
+    let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON api_request BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+    other.execute_batch(refuse).expect("a table that takes nothing");
+    let body = otlp_body("req_1", "sess-otlp");
+
+    assert_eq!(post_otlp(&h, &body, Some(OTLP_SECRET), "application/json").await, 503);
+    assert!(api_requests_of(&h).is_empty());
+
+    other.execute_batch("DROP TRIGGER refuse").expect("the table takes rows again");
+    assert_eq!(post_otlp(&h, &body, Some(OTLP_SECRET), "application/json").await, 200, "the batch sent again");
+    assert_eq!(api_requests_of(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn otlp_logs_are_taken_when_the_usage_is_not_kept() {
+    let h = Harness::start().await;
+    with_otlp_secret(&h);
+    let body = otlp_body("req_1", "sess-otlp");
+    assert_eq!(post_otlp(&h, &body, Some(OTLP_SECRET), "application/json").await, 200, "off by choice is no failure");
+}
+
+#[tokio::test]
+async fn otlp_logs_of_an_ended_session_keep_its_project() {
+    let h = Harness::start_with_usage().await;
+    h.ctx.runtime.metrics.set_writing(true);
+    with_otlp_secret(&h);
+    let (app, lib) = (registered(&h, "/work/app").await, registered(&h, "/work/lib").await);
+    let start = |session: &str, project: Option<&str>| {
+        json!({ "agent_id": "claude-code", "project_id": project, "session_id": session, "event": "start",
+                "source": "startup", "client": "claude-code" })
+    };
+    for (session, project) in [("sess-ended", Some(app.as_str())), ("sess-none", None)] {
+        assert_eq!(h.post_json("/v1/sessions", start(session, project)).await.0, 204);
+    }
+    h.ctx.sessions.forget("sess-ended");
+    h.ctx.runtime.metrics.sessions().end("sess-ended", 1_796_292_000_000, "logout");
+    let sent = |request: &'static str, session: &'static str| {
+        let h = &h;
+        async move { post_otlp(h, &otlp_body(request, session), Some(OTLP_SECRET), "application/json").await }
+    };
+
+    assert_eq!(sent("req_1", "sess-ended").await, 200);
+    assert_eq!(sent("req_2", "sess-none").await, 200);
+    assert_eq!(sent("req_3", "sess-unknown").await, 200);
+    let (status, answer) = h.post_json("/v1/projects/merge", json!({ "source": app, "target": lib })).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(sent("req_4", "sess-ended").await, 200);
+
+    let mut kept: Vec<_> = api_requests_of(&h).into_iter().map(|r| (r.request_id, r.project_id)).collect();
+    kept.sort();
+    let row = |request: &str, project: Option<&str>| (request.to_string(), project.map(str::to_string));
+    let expected = [row("req_1", Some(&lib)), row("req_2", None), row("req_3", None), row("req_4", Some(&lib))];
+    assert_eq!(kept, expected, "what came before the merge moved, and what comes after follows it");
+}
+
+#[tokio::test]
+async fn otlp_logs_without_the_secret_are_refused() {
+    let h = Harness::start_with_usage().await;
+    let body = otlp_body("req_1", "sess-otlp");
+    assert_eq!(post_otlp(&h, &body, Some(OTLP_SECRET), "application/json").await, 401, "no secret on disk");
+    with_otlp_secret(&h);
+
+    assert_eq!(post_otlp(&h, &body, None, "application/json").await, 401);
+    assert_eq!(post_otlp(&h, &body, Some("otlp-secret-wrong"), "application/json").await, 401);
+    assert_eq!(post_otlp(&h, &body, Some(&h.token), "application/json").await, 401, "the API token is not the secret");
+
+    assert!(api_requests_of(&h).is_empty());
+}
+
+#[tokio::test]
+async fn otlp_logs_refuse_protobuf_and_compression() {
+    let h = Harness::start_with_usage().await;
+    with_otlp_secret(&h);
+    let body = otlp_body("req_1", "sess-otlp");
+
+    assert_eq!(post_otlp(&h, &body, Some(OTLP_SECRET), "application/x-protobuf").await, 415);
+    let gzipped = h
+        .http
+        .post(h.url("/otlp/v1/logs"))
+        .bearer_auth(OTLP_SECRET)
+        .header("content-type", "application/json")
+        .header("content-encoding", "gzip")
+        .body(body.to_string())
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(gzipped.status().as_u16(), 415);
+    assert_eq!(post_otlp(&h, &json!("not logs"), Some(OTLP_SECRET), "application/json").await, 400);
+    assert_eq!(post_otlp(&h, &json!({ "resourceLogs": {} }), Some(OTLP_SECRET), "application/json").await, 400);
+
+    assert!(api_requests_of(&h).is_empty());
 }
 
 /// Waits until the responses of the usage record of `h` are `want`, by id

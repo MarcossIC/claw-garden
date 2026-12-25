@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use clawg_core::preferences::Lang;
-use clawg_core::usage::report::{report, By};
+use clawg_core::usage::report::{report, By, Requests};
 use clawg_core::usage::store::{UsageDb, UsageError, USAGE_FILE};
 
 use crate::cli::{UsageAction, UsageBy};
@@ -63,11 +63,22 @@ pub fn usage_report(
     });
     let from = since_ms.unwrap_or(i64::MIN);
     let responses = db.responses_since(from).map_err(failed)?;
+    // A request and the response that answered it are seconds apart, so
+    // either may fall just before the window the other is in.
+    let margin = from.saturating_sub(REQUEST_MARGIN_MS);
+    let requests = db.api_requests_since(margin).map_err(failed)?;
+    let links = db.response_requests_since(margin).map_err(failed)?;
+    let telemetry = Requests { requests: &requests, links: &links };
     let calls = db.calls_since(from).map_err(failed)?;
     let unread = db.unread(false).map_err(failed)?;
-    let summed = report(&responses, &calls, &unread, grouping(by), since_ms);
+    let summed =
+        report(&responses, telemetry, &calls, &unread, grouping(by), since_ms);
     serde_json::to_string_pretty(&summed).map_err(|e| e.to_string())
 }
+
+/// How far before the report's window its requests and their responses are
+/// read.
+const REQUEST_MARGIN_MS: i64 = 3_600_000;
 
 /// `usage.db` of `base_dir` open to read, or why it is not there.
 fn open(lang: Lang, base_dir: &Path) -> Result<UsageDb, String> {
@@ -129,6 +140,7 @@ fn import(
         "responses": added.responses,
         "calls": added.calls,
         "unread": added.unread,
+        "api_requests": added.api_requests,
     });
     serde_json::to_string_pretty(&body).map_err(|e| e.to_string())
 }

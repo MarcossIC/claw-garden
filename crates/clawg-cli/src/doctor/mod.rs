@@ -183,7 +183,11 @@ pub fn run(profile: Profile) -> Result<Report, DoctorError> {
     found.extend(checks::sharing(lang, sharing_error.as_deref(), profile));
     found.extend(checks::preferences(lang, &state, &preferences_path));
     found.extend(checks::usage_record(lang, &usage_state(&data_dir)));
+    let home = clawg_core::paths::home_dir();
+    let cursor_hook = crate::setup::cursor::hook_installed(home.as_deref(), profile);
+    let antigravity_hook = crate::setup::antigravity::hook_installed(home.as_deref(), profile);
     found.extend(protocol_block(language, profile));
+    found.extend(antigravity_protocol_block(language, antigravity_hook, profile));
     if let Some(facts) = &inspection.facts {
         let daemon_running = owner.as_ref().is_some_and(|o| o.holder == StoreHolder::Daemon);
         found.extend(checks::outbox(lang, &facts.outbox, daemon_running, profile));
@@ -215,8 +219,8 @@ pub fn run(profile: Profile) -> Result<Report, DoctorError> {
     let imported = inspection.facts.as_ref().map(|f| f.claude_code_imports.as_slice()).unwrap_or_default();
     found.extend(native_memory(lang, profile, imported));
     let runs = crate::hook_log::read_runs(&data_dir);
-    let cursor_hook = crate::setup::cursor::hook_installed(clawg_core::paths::home_dir().as_deref(), profile);
-    found.extend(checks::hook_runs(lang, &runs, cursor_hook, now_ms(), profile));
+    let installed = checks::InstalledHooks { cursor: cursor_hook, antigravity: antigravity_hook };
+    found.extend(checks::hook_runs_for(lang, &runs, installed, now_ms(), profile));
     let now = now_ms();
     let rules = crate::tool_failures::rules(&crate::tool_failures::read(&data_dir), now, crate::tool_failures::on_path);
     let instructions = if rules.is_empty() { Vec::new() } else { instruction_files() };
@@ -224,6 +228,12 @@ pub fn run(profile: Profile) -> Result<Report, DoctorError> {
     let settings = settings_files();
     found.extend(checks::tool_hooks(lang, &settings, profile));
     found.extend(checks::stop_hook(lang, &settings, profile));
+    let daemon = match owner.as_ref().is_some_and(|o| o.holder == StoreHolder::Daemon) {
+        true => checks::DaemonPort::Running(crate::daemon::lifecycle::read_state(&data_dir).and_then(|s| s.port)),
+        false => checks::DaemonPort::NotRunning,
+    };
+    let off_chosen = clawg_core::paths::usage_telemetry_off_file(&data_dir).is_file();
+    found.extend(checks::usage_telemetry(lang, &settings, off_chosen, daemon, profile));
 
     let summary = Summary::of(&found);
     Ok(Report {
@@ -310,16 +320,23 @@ fn instruction_files() -> Vec<(PathBuf, String)> {
     let home = clawg_core::paths::home_dir();
     let user = crate::setup::locations(home.as_deref(), std::env::var_os("CLAUDE_CONFIG_DIR")).ok().map(|(_, _, md)| md);
     let here = std::env::current_dir().ok().into_iter().flat_map(|dir| [dir.join("CLAUDE.md"), dir.join(".claude").join("CLAUDE.md")]);
+    read_each_once(user.into_iter().chain(here))
+}
+
+/// The files that read, each once and under the first path that named it.
+fn read_each_once(paths: impl Iterator<Item = PathBuf>) -> Vec<(PathBuf, String)> {
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut files = Vec::new();
-    for path in user.into_iter().chain(here) {
-        if seen.contains(&path) {
+    for path in paths {
+        // A home behind a symlink and the current folder spell one file two ways.
+        let file = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen.contains(&file) {
             continue;
         }
         if let Ok(text) = std::fs::read_to_string(&path) {
-            files.push((path.clone(), text));
+            files.push((path, text));
         }
-        seen.push(path);
+        seen.push(file);
     }
     files
 }
@@ -337,21 +354,13 @@ fn settings_files() -> Vec<checks::SettingsFile> {
         .collect()
 }
 
-/// The protocol block of the user `CLAUDE.md` `clawg setup claude-code`
-/// writes, against the one this binary would write for `language`, the
-/// preferred language if there is one.
-fn protocol_block(language: Option<Lang>, profile: Profile) -> Vec<Finding> {
-    let home = clawg_core::paths::home_dir();
-    let (Ok((_, _, path)), Ok(own)) =
-        (crate::setup::locations(home.as_deref(), std::env::var_os("CLAUDE_CONFIG_DIR")), crate::setup::own_version())
-    else {
-        return Vec::new();
-    };
-    let state = match std::fs::read_to_string(&path) {
+/// Reads the protocol block state of `path` against what this binary writes.
+fn read_block_state(path: &Path, language: Option<Lang>, own: crate::update::version::Version) -> checks::BlockState {
+    match std::fs::read_to_string(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => checks::BlockState::Missing,
         Err(e) => checks::BlockState::Unreadable(e.to_string()),
         Ok(text) => {
-            let file = crate::setup::File { path: path.clone(), text: Some(text) };
+            let file = crate::setup::File { path: path.to_path_buf(), text: Some(text) };
             match crate::setup::find_block(&file) {
                 Ok(Some((begin, end))) => {
                     let block = &file.text.as_deref().unwrap_or_default()[begin..end];
@@ -364,8 +373,33 @@ fn protocol_block(language: Option<Lang>, profile: Profile) -> Vec<Finding> {
                 Err(e) => checks::BlockState::Unreadable(e.to_string()),
             }
         }
+    }
+}
+
+/// The protocol block of the user `CLAUDE.md` `clawg setup claude-code`
+/// writes, against the one this binary would write for `language`, the
+/// preferred language if there is one.
+fn protocol_block(language: Option<Lang>, profile: Profile) -> Vec<Finding> {
+    let home = clawg_core::paths::home_dir();
+    let (Ok((_, _, path)), Ok(own)) =
+        (crate::setup::locations(home.as_deref(), std::env::var_os("CLAUDE_CONFIG_DIR")), crate::setup::own_version())
+    else {
+        return Vec::new();
     };
+    let state = read_block_state(&path, language, own);
     checks::protocol_block(language.unwrap_or(Lang::En), &state, language.is_some(), own, &path, profile)
+}
+
+/// The protocol block of `~/.gemini/config/GEMINI.md` `clawg setup antigravity`
+/// writes, checked with the same rules as `protocol_block` without adding noise
+/// when Antigravity is not installed.
+fn antigravity_protocol_block(language: Option<Lang>, hook_installed: bool, profile: Profile) -> Vec<Finding> {
+    let home = clawg_core::paths::home_dir();
+    let (Ok((_, _, path)), Ok(own)) = (crate::setup::antigravity::locations(home.as_deref()), crate::setup::own_version()) else {
+        return Vec::new();
+    };
+    let state = read_block_state(&path, language, own);
+    checks::antigravity_protocol_block(language.unwrap_or(Lang::En), &state, language.is_some(), hook_installed, own, &path, profile)
 }
 
 /// Claude Code's registration of this profile's server, from the file
@@ -439,6 +473,19 @@ mod tests {
     fn present(names: &[&str]) -> impl Fn(&Path) -> bool {
         let files: Vec<PathBuf> = names.iter().map(|n| exe(n)).collect();
         move |p| files.iter().any(|f| f == p)
+    }
+
+    #[test]
+    fn a_file_two_paths_reach_is_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let direct = dir.path().join("CLAUDE.md");
+        std::fs::write(&direct, "text").unwrap();
+        let roundabout = dir.path().join("sub").join("..").join("CLAUDE.md");
+
+        let files = read_each_once([direct.clone(), roundabout].into_iter());
+
+        assert_eq!(files, [(direct, "text".to_string())]);
     }
 
     #[test]

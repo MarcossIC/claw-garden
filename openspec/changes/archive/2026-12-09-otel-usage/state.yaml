@@ -1,0 +1,10 @@
+change: otel-usage
+objective: "4"
+depends_on: []
+phase: archive
+artifacts:
+  plan: done  # aprobado por la persona el 2026-12-09, con la telemetría encendida por defecto
+  apply: done  # 4ff45c85..1d337342
+  verify: done  # dos rondas de revisión y la comprobación final con dev en Verificación
+  archive: done  # 2026-12-09
+updated: 2026-12-09

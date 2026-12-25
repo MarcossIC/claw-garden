@@ -23,6 +23,10 @@ contadores siguen en [`specs/metrics`](../metrics/spec.md).
   sin `message.id`, modelo, hora o `usage` objeto, o que no es JSON.
 - **Llamada de clawg:** una llamada a una herramienta `mcp__clawg__*` o
   `mcp__clawg-dev__*`.
+- **Petición:** una petición de Claude Code a un modelo, nombrada por su
+  `request_id` (`req_…`), tal como la informa su telemetría en el evento
+  `claude_code.api_request`. La línea `assistant` del transcript que la
+  responde lleva el mismo valor en `requestId`.
 
 ## U1. Una respuesta se cuenta una vez
 
@@ -94,6 +98,16 @@ después de que su escritura en `usage.db` terminó, así un deshacer que se
 pide después encuentra lo que anotó su unión o su borrado. La tabla se suma al esquema 1: un archivo que no la tiene MUST
 abrirse con sus filas y recibirla.
 
+Las filas de `api_request` (U11) MUST anotarse con un tipo propio
+(`merge_request`, `delete_request`). Un clawg anterior a esa tabla deshace un
+cambio devolviendo las filas que conoce y olvidando todo lo anotado con
+`merge` o `delete`: con el tipo propio, las peticiones siguen anotadas. Al
+arrancar, el daemon MUST devolver lo que quedó anotado de cada unión o borrado
+que `memory.db` tiene como deshecho (`usage::projects::undone_changes`,
+`UsageDb::settle_undone`), en el orden en que se deshicieron, y en un empate
+los borrados antes que las uniones, salvo que el proyecto se haya vuelto a
+unir o a borrar.
+
 ## U6. La pasada
 
 El daemon MUST hacer una pasada al arrancar, cada minuto y al cerrarse una
@@ -138,7 +152,15 @@ por versión del cliente (`usage/report.rs`):
 - por día, hora o día de la semana, el tiempo MUST repartirse en cada hora
   local, así que una sesión que cruza la medianoche va a cada día;
 - los tokens de las llamadas de clawg MUST salir como estimados, los
-  caracteres entre 4, y el reporte MUST decirlo.
+  caracteres entre 4, y el reporte MUST decirlo;
+- el costo MUST salir en `cost_usd_micros`, por grupo y en total, como lo
+  estima la telemetría de Claude Code (U11), y el reporte MUST decir que es
+  una estimación (`cost`). Una respuesta del transcript MUST tomar el costo
+  de la petición que respondió, por `requestId`, y contarse una sola vez;
+  una petición sin línea del transcript MUST contarse como una respuesta
+  propia, con sus tokens, el proyecto de su sesión y su costo; una respuesta
+  sin petición MUST contar su costo como desconocido (`unknown_responses`),
+  nunca como 0.
 
 Sin `usage.db`, MUST salir con 1 nombrando `CLAWG_METRICS=off`, sin crear
 nada.
@@ -170,6 +192,44 @@ Si la última pasada encontró líneas no reconocidas, `clawg doctor` MUST
 avisarlo (`usage_record`, `warn`, `unread_responses`) con la versión del
 cliente que las escribió y cuántas son. Sin `usage.db` no da ningún hallazgo.
 
+## U11. La telemetría de Claude Code
+
+Claude Code manda su telemetría por OpenTelemetry (OTLP `http/json`) a
+`POST /otlp/v1/logs` del daemon (`crates/clawg-cli/src/daemon/api/otlp.rs`):
+
+- un pedido MUST traer `Authorization: Bearer <secreto>`, con el secreto de
+  `<data>/otlp-token`, y sin él, con otro o sin ese archivo MUST responder
+  401 sin guardar nada; el token de la API no lo abre;
+- un cuerpo que no es `application/json`, o con un `Content-Encoding` que no
+  es `identity`, MUST responder 415, y uno que no es JSON de logs, 400.
+  `resourceLogs`, `scopeLogs` y `logRecords` MUST ser listas: ausentes o
+  `null` valen como vacías, y con otro tipo el pedido MUST responder 400;
+- si el registro está encendido y no se pudo abrir, o la escritura falla,
+  MUST responder 503 con `retryable`, que un exportador OTLP reintenta. Con
+  el registro apagado (`CLAWG_METRICS=off`) MUST responder 200: no hay nada
+  que guardar;
+- de cada registro `claude_code.api_request` MUST guardarse una fila en la
+  tabla `api_request`, con su `request_id`, la sesión, el modelo, los cuatro
+  tokens, `cost_usd_micros` (o `cost_usd` en millonésimas, cuando falta),
+  `query_source` tal como llega, la hora del evento, la máquina y el proyecto
+  con que la sesión se registró en el daemon. De una sesión que ya terminó,
+  o que un daemon recién arrancado todavía no volvió a oír, el proyecto MUST
+  salir de su fila en el registro de sesiones, que sigue las uniones y los
+  borrados (`SessionLog::project_of`); sin registro ni fila, ninguno. El
+  proyecto MUST resolverse con `usage.db` ya tomada para escribir: una unión o
+  un borrado que llega a la vez mueve la fila o es lo que la fila ya lee;
+- de un registro MUST NOT guardarse ningún otro atributo: ni `user.email`,
+  `user.account_uuid`, `user.account_id`, `user.id`, `organization.id`, el
+  plan, el prompt ni la respuesta. Los registros de otros eventos MUST
+  ignorarse (`usage::otlp`);
+- un `request_id` ya guardado MUST NOT guardarse otra vez.
+
+La pasada (U6) MUST anotar el `requestId` de cada respuesta en
+`response_request`, en la misma transacción que la respuesta. Unir, borrar y
+deshacer (U5) mueven las peticiones como mueven las respuestas, y `clawg
+usage import` las suma cuando la copia las tiene; una copia de antes de ellas
+importa como siempre.
+
 ## Límites
 
 - El formato de los transcripts es interno de Claude Code y cambia entre sus
@@ -185,6 +245,9 @@ cliente que las escribió y cuántas son. Sin `usage.db` no da ningún hallazgo.
 - La pasada resuelve el proyecto de cada carpeta antes de escribir: una
   unión o un borrado que llega entre los dos momentos deja las filas de esa
   pasada con el id del proyecto anterior.
+- La telemetría que llega después de reiniciar el daemon, de una sesión que
+  terminó antes, se guarda sin proyecto: el registro de sesiones sólo recupera
+  las que quedaron abiertas.
 - Un clawg anterior a la anotación abre el archivo y la ignora: lo que ese
   clawg una o borre queda sin anotar, y deshacerlo después devuelve las
   memorias pero no el uso.
@@ -192,7 +255,8 @@ cliente que las escribió y cuántas son. Sin `usage.db` no da ningún hallazgo.
   el log como `warn` y no cambia la respuesta: la operación ya está en
   `memory.db`, y responderla como fallida invitaría a repetirla. La
   transacción de esa escritura no deja nada, así que esas filas quedan como
-  con un clawg anterior a la anotación.
+  con un clawg anterior a la anotación. Un deshacer que falló así se completa
+  en el arranque siguiente (U5).
 - Un proyecto borrado que vuelve por un save, sin deshacer el borrado, no
   recupera su uso.
 - Lo anotado de un borrado que se purgó queda en `project_change`, aunque ese
